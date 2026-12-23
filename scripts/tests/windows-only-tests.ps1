@@ -6,10 +6,11 @@
 #
 # WHY a manifest at all: every CI suite except `pester-scripts.yml` runs on
 # ubuntu-latest, so a test gated on the Windows platform was collected and
-# SKIPPED there and executed nowhere. On main 2bb5c255b (23/12) exactly two
-# groups lived like that:
+# SKIPPED there and executed nowhere. The one-time review sweep of main
+# 956657bc9 found a third group, invisible to the first marker net (#1949):
 #   - scripts/tests/test_iis49_hold_probe.py :: WindowsOnlyTests (9 tests),
-#   - packages/cli/src/channel/child-env.test.ts :: win32Only (2 tests).
+#   - packages/cli/src/channel/child-env.test.ts :: win32Only (2 tests),
+#   - packages/cli/src/team-failure-details.test.ts :: itWin32 (1 test).
 # The list below is the running answer; the guard in the runner reads the tree,
 # so a NEW group cannot be skipped in silence again.
 #
@@ -17,9 +18,13 @@
 #   Kind    'pytest' | 'bun'
 #   File    repository-relative path, forward slashes
 #   Group   the class name (pytest) / the alias name (bun)
-#   Titles  bun only: every describe title the alias is called with. The
-#           report names a suite by its title, so this is the group's identity
-#           on the wire; written ASCII here, compared by shape (below)
+#   Titles  bun only: every describe title the alias is called with, OR the
+#           titles of every direct file-level describe when Scope is 'file'.
+#           The latter runs the whole file because a ternary-gated it has no
+#           describe title of its own; its per-test verdict must also be read.
+#   Scope   bun only, optional: 'file' reads all direct describes of the file.
+#           The report names a suite by its title, so this is the group's
+#           identity on the wire; written ASCII here, compared by shape (below)
 #   Reason  mandatory; the runner prints it, so the job log says why
 #
 # A file that carries a Windows-only marker and is NOT listed goes red. A file
@@ -42,6 +47,14 @@ function Get-ClaudishWindowsOnlyTests {
             Group  = 'win32Only'
             Titles = @('childEnv - a `.cmd` shim is reached by bare name')
             Reason = 'a .cmd shim resolved by bare name once the child env spells the path variable PATH (#1684 signature 2, Bun 1.3.14 on a seat whose variable is spelled Path)'
+        }
+        [ordered]@{
+            Kind   = 'bun'
+            File   = 'packages/cli/src/team-failure-details.test.ts'
+            Group  = 'itWin32'
+            Scope  = 'file'
+            Titles = @('#538 failureDetails', '#538 formatTeamResult renders failure details', '#538 runModels settles with true values before publishing', '#646 win32 executable resolution')
+            Reason = 'a Windows seat with no claudish on PATH refuses naming every executable form the resolver looked for (#646); the alias gates its test through a win32 ternary'
         }
     )
 }
@@ -70,6 +83,13 @@ function Get-ClaudishWindowsOnlyTests {
 # A condition spelled otherwise (a bare boolean defined far away, a
 # multi-line call) is not seen by this net; the manifest is the record.
 #
+# Bun also has a ternary form (#1949):
+#   const itWin32 = process.platform === "win32" ? it : it.skip;
+# The operator is on ONE source line (the marker net is line based), and the
+# two arms must be the same Bun primitive. Local condition and callee aliases
+# are resolved in the file, bounded to eight indirections: no import or remote
+# lookup.
+#
 # One normalizer for a skip/runIf CONDITION, shared by the scanner and the
 # group liveness check. A condition is "negated" when it compares against
 # win32 or negates a Windows flag:
@@ -97,7 +117,10 @@ function Get-ClaudishWindowsOnlyMarkers {
         )
         bun = @(
             ('\.(?:runIf|includesIf)\(\s*(?![^,\n]*' + $negated + ')[^,\n]*(?i:win)'),
-            ('\.(?:skipIf|excludesIf)\(\s*(?=[^,\n]*' + $negated + ')[^,\n]*(?i:win)')
+            ('\.(?:skipIf|excludesIf)\(\s*(?=[^,\n]*' + $negated + ')[^,\n]*(?i:win)'),
+            # #1949: `cond ? it : it.skip`, including a local alias. The
+            # complete assignment is matched below, not by the line net alone.
+            ('(?:const|let|var)\s+[A-Za-z_$][\w$]*\s*=\s*(?![^?\n]*' + $negated + ')[^?\n]*(?i:win)[^?\n]*\?\s*[A-Za-z_$][\w$]*\s*:\s*[A-Za-z_$][\w$]*\.skip\b')
         )
     }
 }
@@ -123,6 +146,75 @@ function Get-ClaudishWindowsOnlyInstrumentFiles {
 function ConvertTo-ClaudishTitleShape {
     param([string]$Text)
     return ((($Text -replace '[^\p{L}\p{Nd}]+', ' ').Trim()).ToLowerInvariant())
+}
+
+function Get-ClaudishDeclarationLine {
+    param([string]$Text, [string]$Name)
+    $pattern = '(?:const|let|var)\s+(?<name>[A-Za-z_$][\w$]*)\s*=\s*(?<line>[^;\n]*)'
+    foreach ($m in [regex]::Matches($Text, $pattern)) {
+        if ($m.Groups['name'].Value -ceq $Name) { return $m.Groups['line'].Value.TrimEnd() }
+    }
+    return $null
+}
+
+# The marker net is regexes on one line, except a ternary whose platform flag
+# has a name that does not spell "win": resolve that name in the file instead
+# of demanding the word on the declaration line.
+function Find-ClaudishWindowsOnlyMarker {
+    param([string]$Kind, [string]$Text)
+    foreach ($pat in (Get-ClaudishWindowsOnlyMarkers)[$Kind]) {
+        if ($Text -match $pat) { return $pat }
+    }
+    if ($Kind -eq 'bun') {
+        $id = '[A-Za-z_$][\w$]*'
+        $rhs = '\?\s*' + $id + '\s*:\s*' + $id + '\.skip\b'
+        $pattern = '(?:const|let|var)\s+(?<name>' + $id + ')\s*=\s*(?<rhs>[^;\n]*)'
+        foreach ($m in [regex]::Matches($Text, $pattern)) {
+            if ($m.Groups['rhs'].Value -notmatch $rhs) { continue }
+            $name = $m.Groups['name'].Value
+            if (Test-ClaudishBunTernary -Text $Text -Name $name) { return "bun ternary alias $name" }
+        }
+    }
+    return $null
+}
+
+function Test-ClaudishBunTernary {
+    param([string]$Text, [string]$Name)
+    $id = '[A-Za-z_$][\w$]*'
+    $wanted = $Name
+    $fromBranch = $false
+    # A chain of aliases ends at the Bun primitives it, test or describe. A
+    # bound makes a cycle or a generated file fail closed instead of hanging.
+    for ($depth = 0; $depth -le 8; $depth++) {
+        $line = Get-ClaudishDeclarationLine -Text $Text -Name $wanted
+        if ($null -eq $line) { return $false }
+        $aliasOnly = [regex]::Match($line, '^(?<alias>' + $id + ')\s*;?\s*$')
+        if ($aliasOnly.Success) {
+            $alias = $aliasOnly.Groups['alias'].Value
+            if (@('it', 'test', 'describe') -ccontains $alias) { return $fromBranch }
+            $wanted = $alias
+            continue
+        }
+        $ternary = [regex]::Match($line, '^(?<condition>[^?]*)\?\s*(?<yes>' + $id + ')\s*:\s*(?<no>' + $id + ')\.skip\s*;?\s*$')
+        if (-not $ternary.Success) { return $false }
+        $condition = $ternary.Groups['condition'].Value.Trim()
+        # A platform flag defined in this file is followed, bounded. Its
+        # right-hand side is the expression that names the platform.
+        for ($hop = 0; $hop -le 8 -and $condition -match ('^' + $id + '$'); $hop++) {
+            $resolved = Get-ClaudishDeclarationLine -Text $Text -Name $condition
+            if ($null -eq $resolved) { return $false }
+            $condition = $resolved -replace ';\s*$', ''
+        }
+        if ($condition -notmatch '(?i:win32)' -or
+            $condition -match (Get-ClaudishNegationPattern)) { return $false }
+        $yes = $ternary.Groups['yes'].Value
+        $no = $ternary.Groups['no'].Value
+        if ($yes -cne $no) { return $false }
+        if (@('it', 'test', 'describe') -ccontains $yes) { return $true }
+        $fromBranch = $true
+        $wanted = $yes
+    }
+    return $false
 }
 
 # The group of an entry must be declared THROUGH a Windows-only marker, and
@@ -153,6 +245,9 @@ function Test-ClaudishWindowsOnlyGroup {
         # is the start of that line, not something preceded by a callee name.
         if ($decl.Groups['line'].Value -match ('^(?:describe|test|it|suite)' + $pat)) { $gated = $true }
     }
+    if (-not $gated) {
+        $gated = Test-ClaudishBunTernary -Text $Text -Name $Entry.Group
+    }
     if (-not $gated) { return $false }
     # NOT anchored at the line start: a describe title is written after the
     # alias with indentation, and two titles may sit on one line in a compact
@@ -160,6 +255,16 @@ function Test-ClaudishWindowsOnlyGroup {
     $called = @([regex]::Matches($Text, [regex]::Escape($Entry.Group) + '\s*\(\s*(["''])(.*?)\1') |
         ForEach-Object { ConvertTo-ClaudishTitleShape $_.Groups[2].Value } | Sort-Object -Unique)
     $declared = @(@($Entry.Titles) | ForEach-Object { ConvertTo-ClaudishTitleShape $_ } | Sort-Object -Unique)
+    # A ternary-gated it runs INSIDE ordinary describes, so its entry opts into
+    # the whole file: the report reads every direct file-level suite, while
+    # this check proves the alias has at least one call. A ternary describe
+    # keeps the ordinary exact-title rule.
+    if ($Entry.Scope -eq 'file') {
+        if ($called.Count -eq 0 -or $declared.Count -eq 0) { return $false }
+        $fileSuites = @([regex]::Matches($Text, '(?m)^\s*describe\s*\(\s*(["''])(.*?)\1') |
+            ForEach-Object { ConvertTo-ClaudishTitleShape $_.Groups[2].Value } | Sort-Object -Unique)
+        return ($fileSuites.Count -gt 0 -and @(Compare-Object $fileSuites $declared).Count -eq 0)
+    }
     if ($called.Count -eq 0 -or $declared.Count -eq 0) { return $false }
     return (@(Compare-Object $called $declared).Count -eq 0)
 }
@@ -203,13 +308,32 @@ function Read-ClaudishPytestGroup {
 }
 
 function Read-ClaudishBunGroup {
-    param([string]$XmlPath, [string[]]$Titles)
+    param([string]$XmlPath, [string[]]$Titles, [string]$Scope, [string]$File)
     if (-not $XmlPath -or -not (Test-Path -LiteralPath $XmlPath)) {
         return @{ Passed = 0; Skipped = 0; Failed = 0; Group = @(); Other = @('WINDOWS-ONLY-GROUP: no JUnit report was written - the run produced no verdict') }
     }
     [xml]$doc = [System.IO.File]::ReadAllText($XmlPath)
     $wanted = @($Titles | ForEach-Object { ConvertTo-ClaudishTitleShape $_ })
     $passed = 0; $skipped = 0; $failed = 0; $verdictLines = @()
+    $fileKey = ([string]$File).Replace('/', '\')
+    if ($Scope -eq 'file') {
+        # Match the file suite by NAME only: bun repeats the file attribute on
+        # every nested describe, so matching it too would count tests twice.
+        $roots = @($doc.SelectNodes('//testsuite') | Where-Object {
+            (([string]$_.name).Replace('/', '\')) -eq $fileKey
+        })
+        # Bun nests a file's describes in its file suite. Read ALL descendants:
+        # counting direct testcase children alone would hide the gated test.
+        $cases = @($roots | ForEach-Object { @($_.SelectNodes('.//testcase')) })
+        foreach ($tc in $cases) {
+            $name = [string]$tc.name
+            if ($tc.SelectSingleNode('failure') -or $tc.SelectSingleNode('error')) { $failed++; $v = 'FAILED' }
+            elseif ($tc.SelectSingleNode('skipped')) { $skipped++; $v = 'SKIPPED' }
+            else { $passed++; $v = 'PASSED' }
+            $verdictLines += ('{0} {1} :: {2}' -f $v, $tc.classname, $name)
+        }
+        return @{ Passed = $passed; Skipped = $skipped; Failed = $failed; Group = $verdictLines; Other = @() }
+    }
     # A testcase sits in every suite that contains it (file suite, describe
     # suite): reading the DIRECT children of the suites named by the manifest
     # counts each test once, and only the group's.

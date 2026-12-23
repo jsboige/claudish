@@ -45,7 +45,6 @@ if ($ListOnly) {
     return
 }
 
-$markers = Get-ClaudishWindowsOnlyMarkers
 $excludedFiles = @((Get-ClaudishWindowsOnlyInstrumentFiles) | ForEach-Object { Split-Path $_ -Leaf })
 
 # ---- the scan: every test file carrying a Windows-only marker, by relative path ----
@@ -77,12 +76,10 @@ foreach ($r in $scanRoots) {
         if ($excludedFiles -contains $f.Name) { continue }
         $scanned++
         $text = [System.IO.File]::ReadAllText($f.FullName)
-        foreach ($pat in $markers[$r.Kind]) {
-            if ($text -match $pat) {
-                $found[$rel] = $pat
-                $texts[$rel] = $text
-                break
-            }
+        $hit = Find-ClaudishWindowsOnlyMarker -Kind $r.Kind -Text $text
+        if ($hit) {
+            $found[$rel] = $hit
+            $texts[$rel] = $text
         }
     }
 }
@@ -158,7 +155,7 @@ foreach ($e in $entries) {
                 $out = & bun --no-env-file test --cwd $Root $e.File --reporter=junit "--reporter-outfile=$xml" 2>&1 | ForEach-Object { "$_" }
                 $code = $LASTEXITCODE
                 $out | ForEach-Object { Write-Host $_ }
-                $verdict = Read-ClaudishBunGroup -XmlPath $xml -Titles @($e.Titles)
+                $verdict = Read-ClaudishBunGroup -XmlPath $xml -Titles @($e.Titles) -Scope $e.Scope -File $e.File
             }
             finally {
                 if (Test-Path -LiteralPath $xml) { Remove-Item -LiteralPath $xml -Force }

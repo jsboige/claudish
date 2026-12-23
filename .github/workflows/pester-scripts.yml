@@ -166,9 +166,11 @@ jobs:
       # #1918: the Windows-only tests. Every other suite of this repo runs on
       # ubuntu-latest, where a group gated on the Windows platform is
       # collected and SKIPPED - executed nowhere until a seat started the
-      # suite by hand. Two groups lived like that on main 2bb5c255b:
-      # scripts/tests/test_iis49_hold_probe.py :: WindowsOnlyTests (9 tests)
-      # and packages/cli/src/channel/child-env.test.ts :: win32Only (2 tests).
+      # suite by hand. Three groups lived like that on main 956657bc9:
+      # scripts/tests/test_iis49_hold_probe.py :: WindowsOnlyTests (9 tests),
+      # packages/cli/src/channel/child-env.test.ts :: win32Only (2 tests), and
+      # packages/cli/src/team-failure-details.test.ts :: itWin32 (whole file,
+      # 12 tests; its gated test is declared through a win32 ternary).
       #
       # scripts/tests/ci-windows-only.ps1 runs the manifest of
       # scripts/tests/windows-only-tests.ps1 and READS each verdict: green
@@ -210,5 +212,5 @@ jobs:
           $t.Restart()
           ./scripts/tests/ci-windows-only.ps1
           $code = $LASTEXITCODE
-          Write-Host ("WINDOWS-ONLY-WALL: {0:n0} s (guard + both groups)" -f $t.Elapsed.TotalSeconds)
+          Write-Host ("WINDOWS-ONLY-WALL: {0:n0} s (guard + all three groups)" -f $t.Elapsed.TotalSeconds)
           exit $code
