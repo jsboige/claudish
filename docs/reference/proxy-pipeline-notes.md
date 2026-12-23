@@ -144,6 +144,83 @@ a thinking nominal.
 
 ---
 
+## Old-reasoning trim (#1877)
+
+A client sends its whole context back on every request, thinking blocks included. On the OpenAI
+wire the converter turns each block into `reasoning_content` on an assistant message, so the
+provider re-reads reasoning from earlier turns on every turn. Two measures (#1877 comments):
+**14–22 % of a request** on 18 captures of the hub's GLM requests (19→22/12); on the compaction
+band of 11 sessions of the po-2027 corpus (`glm-5.3-flash`), median 13,0 %, aggregate 14,5 %,
+6 of 11 requests ≥ 10 %. GLM ignores the field (table above), so there those tokens are paid for
+nothing.
+
+**Gate — `CLAUDISH_OLD_REASONING_TRIM=<share>:<keep>`** (env only, OFF by default, read per
+request; example `0.15:8` — the hub's ids state a 1 000 000-token window and clients there
+compact near 300 k, so a share of 0.7 would never engage; share strictly between 0 and 1, keep
+at least 1 — anything else is inert, announced once without being echoed). Unset or empty is the
+body sent without the module, byte for byte. Own module: `handlers/shared/old-reasoning-trim.ts`,
+called from `ComposedHandler.handle()` on the converted messages, right before the strict-schema
+strip (`omitReasoningContent`) — the same place as main's, for the same reason: only the
+converted messages carry the field.
+
+**List — `CLAUDISH_OLD_REASONING_TRIM_MODELS`**, served concretes in the #1751 pattern grammar
+(unset or empty = `glm*,qwen*`). A **never-list wins over any pattern** (AC4): `claude*`
+(native), `deepseek*` (its echo is required, #1208), `minimax*` (the #295 chain), `kimi*`,
+`moonshot*`, `codex*`, `gpt-*` each need their own proof. The matcher is also wired only on the
+**OpenAI wire**: the `zai` profile is Anthropic-compatible, where the history thinking strip
+already removes old blocks. (Main also spares a dialect with `preserveThinkingInHistory()`; this
+line has no such capability — its converter writes `reasoning_content` whenever a thinking block
+is present — and the models that need the echo are on the never-list above.)
+
+**The cut is a point in the assistant sequence, and it only moves forward.** Past `<share>` of the
+window, the reasoning of assistant messages numbered below `min(|A| − <keep>, B)` is left out —
+the field stays present and **empty** (AC5), a message that never carried it is never given one —
+and the rest of the message is untouched. `B` is the human boundary, read on the **incoming
+Anthropic request** where it is not ambiguous: the last `user` message that carries no
+`tool_result` block (`anthropicHumanBoundary`). A system reminder or an image beside a tool
+result is a `user` message on the converted wire, never a human turn. A cut message carries the
+same bytes on every later request, so the cached prefix is not rewritten between steps; the
+stored point is exactly what the wire carried (a step that would remove nothing is not taken),
+so **nothing after the current human turn is cut, ever** (AC3 — the current loop keeps its
+reasoning however long it is).
+
+**Steps.** The trigger is measured on the **incoming** request, which only grows in an append-only
+conversation — "passes the threshold again" is not observable there, so the pace is a request
+count: at least `MIN_REQUESTS_BETWEEN_CUTS` (10) requests of that conversation between two moves
+(a first cut owes no dwell; a step only happens when the point would strictly move). That is the
+value AC2 pins: ten growing requests past the share change the prefix at most once.
+
+**Window precedence** mirrors the context guard's (#674): stated (`getStatedContextLimit`) →
+declared (`getDeclaredContextLimit`, the registry the #565 census reads) → the model catalog's
+(`getModelContextWindow`). Port note (#641 lot C, this line): the handler carries no window
+option here, and the MEASURED twin (`getDerivedContextLimit`) feeds no decision on this line yet —
+its own landing row; when it lands it slots between the stated and the declared one, as on main.
+Measured 22/12: the catalog gives **1 000 000** tokens to `glm-5.3-flash`, `glm-5.3`,
+`qwen3.8-max`, `qwen3.6-plus` (absent: `glm-5.2`, `glm-5`, `glm-4.6`, `qwen3-coder-next`) — so
+`0.15:8` engages at **150 000** clamp-estimated tokens on those ids (`0.7:8` would wait for
+700 000, past the compaction our clients do near 300 k); the operator picks `<share>` knowingly.
+A model whose window nothing states is never trimmed and says so once per process.
+
+**State** is keyed by the session id the client sends (`extractSessionKey`, `metadata.user_id`),
+bounded at 256 conversations (oldest dropped, and its next cut is a superset — never a restored
+prefix). A request **without** a session id, or **shorter** than the conversation that earned the
+cut (a sub-agent shares its parent's id, #317; a compacted main is short again), is left untouched
+and leaves the state alone; a conversation that fell under the share loses its cut.
+
+**Accounting.** One `[ReasoningTrim]` line per step (AC7): `model= session= estTokensBefore=
+window= share= removedChars= messages= cut=<point>/<assistants>` — the clamp estimate, never
+request content. `input_tokens` is what the provider counted after the cut (AC6): nothing to do,
+the client delays its own compaction. Mutation proved on the seat (AC8): `MIN_REQUESTS_BETWEEN_CUTS
+= 0` turns AC2 red (S1 and S2), restored value green.
+
+**Before switching it on** (issue's own condition): the hub's env is fixed at create (#310), so
+arming is a drained recreate announced on `global` first; then one non-student session, 24 h
+before/after (compactions per 100 requests, cache-read share, rate of turns without a tool call).
+Revert = unset the variable, same gesture. Tests: `handlers/shared/old-reasoning-trim.test.ts`
+(unit) and `handlers/composed-handler-reasoning-trim.test.ts` (outbound wire).
+
+---
+
 ## Effort mapping onto an endpoint's own depth knob (#667)
 
 Claude Code sends its thinking level as `output_config.effort`
