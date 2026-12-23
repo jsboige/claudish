@@ -404,6 +404,15 @@ recovered silently.
    resolved step per session. Never-throws: any stream parse anomaly degrades to passthrough; the
    worst case is a missing notice, never a broken stream. Zero bytes on non-failover traffic. Tests:
    `handlers/shared/failover-stream-notice.test.ts`.
+   **The header channel (`/v1/chat/completions`, #229) is per RESPONSE instead** (#1840): every
+   substituted streamed response of a request that names a session carries `x-claudish-failover-notice`
+   — the active diversion, naming the step that actually served (`namedStreamNoticeTextForHeader`). The
+   per-session, per-step dedup described above bounds the in-content banner alone; a header response
+   leaves its mark untouched, so a session's first `/v1/messages` banner still fires after any number
+   of header responses. The one notice still keyed on a session there is the recovery note — once per
+   session, on either channel, no unit of the shared budget spent. A streamed request WITHOUT a
+   session still gets no notice on that channel: the anonymous walk notice of #1515 is not on this
+   line (forward-port #1912).
 
 3. **Recovery** (`buildFailoverNotice` / `buildStreamRecoveryText`, same two channels). When a role
    returns to nominal, a symmetric notice fires. Detection is the auto-arm TTL probe (no background

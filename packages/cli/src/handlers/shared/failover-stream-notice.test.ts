@@ -1,5 +1,18 @@
-import { describe, expect, it } from "bun:test";
+import { afterEach, describe, expect, it } from "bun:test";
 import {
+  type ServedStepRecord,
+  armFailover,
+  buildFailoverNotice,
+  initFailover,
+  isFailoverActive,
+  isRecovering,
+  onNominalSuccess,
+  resetFailoverForTests,
+  resolveFailoverTarget,
+} from "../../fork/failover.js";
+import {
+  NOTICE_HEADER,
+  applyFailoverNotices,
   noticeFromHeaderValue,
   noticePolicyForIngress,
   noticeToHeaderValue,
@@ -39,6 +52,26 @@ function chunkedStream(chunks: string[]): ReadableStream<Uint8Array> {
     },
   });
 }
+
+function streamFrom(text: string): ReadableStream<Uint8Array> {
+  return new ReadableStream({
+    start(controller) {
+      controller.enqueue(new TextEncoder().encode(text));
+      controller.close();
+    },
+  });
+}
+
+// A minimal text-only Anthropic SSE stream (one text block at index 0) — the
+// bytes a response carries when it has no notice to prepend.
+const TEXT_STREAM = [
+  `event: message_start\ndata: ${JSON.stringify({ type: "message_start", message: { id: "m1", content: [] } })}\n\n`,
+  `event: content_block_start\ndata: ${JSON.stringify({ type: "content_block_start", index: 0, content_block: { type: "text", text: "" } })}\n\n`,
+  `event: content_block_delta\ndata: ${JSON.stringify({ type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "Hello" } })}\n\n`,
+  `event: content_block_stop\ndata: ${JSON.stringify({ type: "content_block_stop", index: 0 })}\n\n`,
+  `event: message_delta\ndata: ${JSON.stringify({ type: "message_delta", delta: { stop_reason: "end_turn" } })}\n\n`,
+  `event: message_stop\ndata: ${JSON.stringify({ type: "message_stop" })}\n\n`,
+].join("");
 
 describe("prependNoticeToAnthropicStream — SSE boundary loop", () => {
   it("reassembles events whose \\n\\n boundary straddles two chunks, shifts indexes, leads with the notice", async () => {
@@ -145,5 +178,298 @@ describe("#229 — notice policy and header encoding", () => {
     const value = noticeToHeaderValue(notice);
     expect(value).toMatch(/^[A-Za-z0-9+/=]+$/);
     expect(noticeFromHeaderValue(value)).toBe(notice);
+  });
+});
+
+// ─── #1840: the header channel announces EVERY substituted streamed response ───
+//
+// Port of main's 3d8814908 to the v15 module (#641 lot B). The defect as this
+// line carries it, read in the code at 0770a0967: a /v1/chat/completions request
+// WITH a session took `consumeStreamNotice`, whose per-session, per-step dedup
+// answers null once the step is marked — so the SECOND streamed response a named
+// session got from a substitute carried no `x-claudish-failover-notice`. The
+// dedup exists for the in-content banner alone: a second banner would repeat in
+// the model's own history, while a response header is per-response metadata,
+// read by the client on each answer.
+//
+// Not on this line, so not pinned here: the walk record (#1515) and the
+// machine-nominal stand-in (#1490) that main's own pins cover — v15's
+// ServedStepRecord carries neither (forward-port tracked by #1912).
+describe("#1840 — the header channel carries the notice on EVERY substituted streamed response of a named session", () => {
+  const oai = noticePolicyForIngress("/v1/chat/completions");
+  const native = noticePolicyForIngress("/v1/messages");
+  const OPUS_CASCADE = {
+    CLAUDISH_FAILOVER_OPUS: "qwen-token-plan@qwen3.8-max>gc@glm-5.2>deepseek@deepseek-payg",
+    CLAUDISH_FAILOVER_OPUS_LABEL: "Qwen 3.8 Max>GLM-5.2>DeepSeek PAYG",
+    CLAUDISH_FAILOVER_OPUS_DIRECTION: "degraded>degraded>improved",
+    CLAUDISH_FAILOVER_AUTO: "1",
+  } as NodeJS.ProcessEnv;
+  const ARMED_REC: ServedStepRecord = {
+    role: "opus",
+    step: { target: "qwen-token-plan@qwen3.8-max", label: "Qwen 3.8 Max", direction: "degraded" },
+    stepIndex: 0,
+  };
+  const realNow = Date.now;
+  afterEach(() => {
+    Date.now = realNow;
+    resetFailoverForTests();
+  });
+  const sse = (): Response =>
+    new Response(streamFrom(TEXT_STREAM), {
+      status: 200,
+      headers: { "content-type": "text/event-stream" },
+    });
+  const headerText = (r: Response): string | null => {
+    const raw = r.headers.get(NOTICE_HEADER);
+    return raw === null ? null : noticeFromHeaderValue(raw);
+  };
+
+  /** Armed on a wall at a fixed instant, nothing else. */
+  function arm(): void {
+    Date.now = () => 1_000_000;
+    resetFailoverForTests();
+    initFailover(OPUS_CASCADE);
+    armFailover("opus", "weekly wall");
+    expect(isFailoverActive("opus")).toBe(true);
+  }
+
+  /** Armed on a wall at `t0`, nominal answers 11 min later: the role RECOVERS
+   * with the full budget of RECOVERY_CONDENSATIONS (3) notices. */
+  function armThenRecover(): void {
+    let clock = 1_000_000;
+    Date.now = () => clock;
+    resetFailoverForTests();
+    initFailover(OPUS_CASCADE);
+    armFailover("opus", "weekly wall");
+    clock += 11 * 60 * 1000;
+    isFailoverActive("opus");
+    onNominalSuccess("opus");
+    expect(isRecovering("opus")).toBe(true);
+  }
+
+  /** Spend the recovery budget through the builder itself and count how many
+   * notices it still holds — the only reading of `remaining` a test has. */
+  function recoveryNoticesLeft(): number {
+    let n = 0;
+    for (let i = 0; i < 10; i++) {
+      if (buildFailoverNotice("opus")?.includes("back on the nominal Opus")) n++;
+      else break;
+    }
+    return n;
+  }
+
+  // ── The acceptance's three pins ──
+
+  it("pin 1: header channel, NAMED session, armed cascade — two streamed responses BOTH carry the header naming the step; the body stays the model's", async () => {
+    arm();
+    const first = await applyFailoverNotices(
+      sse(),
+      "opus",
+      "sess-1840",
+      true,
+      oai,
+      undefined,
+      ARMED_REC
+    );
+    const second = await applyFailoverNotices(
+      sse(),
+      "opus",
+      "sess-1840",
+      true,
+      oai,
+      undefined,
+      ARMED_REC
+    );
+    const firstText = headerText(first);
+    const secondText = headerText(second);
+    expect(firstText).toContain("You are serving this session as Qwen 3.8 Max");
+    // positive control on the second response …
+    expect(secondText).toContain("You are serving this session as Qwen 3.8 Max");
+    // … then: the same facts, the same text
+    expect(secondText).toBe(firstText);
+    expect(await second.text()).toBe(TEXT_STREAM); // the header announces; the content is untouched
+    // The announcement changes nothing in the failover state.
+    expect(isFailoverActive("opus")).toBe(true);
+    expect(isRecovering("opus")).toBe(false);
+  });
+
+  it("pin 2: /v1/messages, the same sequence — the banner rides block 0 ONCE, never the header", async () => {
+    arm();
+    const first = await applyFailoverNotices(
+      sse(),
+      "opus",
+      "sess-1840-native",
+      true,
+      native,
+      undefined,
+      ARMED_REC
+    );
+    const firstBody = await first.text();
+    expect(firstBody).toContain("You are serving this session as Qwen 3.8 Max");
+    expect(firstBody).not.toBe(TEXT_STREAM);
+    expect(first.headers.get(NOTICE_HEADER)).toBeNull();
+    // The next turn of the same session, same step: the model's own bytes.
+    const second = await applyFailoverNotices(
+      sse(),
+      "opus",
+      "sess-1840-native",
+      true,
+      native,
+      undefined,
+      ARMED_REC
+    );
+    expect(await second.text()).toBe(TEXT_STREAM);
+    expect(second.headers.get(NOTICE_HEADER)).toBeNull();
+  });
+
+  it("pin 3: header channel, NAMED session, recovering role — the one per-session note, then nothing; no recovery unit spent", async () => {
+    armThenRecover();
+    const first = await applyFailoverNotices(sse(), "opus", "sess-1840-rec", true, oai);
+    expect(headerText(first)).toContain("back on the nominal Opus");
+    await first.text();
+    // Every later streamed response of that session: the nominal serves, the
+    // session has been told — nothing to say.
+    for (let i = 0; i < 5; i++) {
+      const r = await applyFailoverNotices(sse(), "opus", "sess-1840-rec", true, oai);
+      expect(headerText(r)).toBeNull();
+      await r.text();
+    }
+    // The recovery entry survives …
+    expect(isRecovering("opus")).toBe(true);
+    // … with its budget WHOLE: three notices, the fourth finds the entry gone.
+    expect(recoveryNoticesLeft()).toBe(3);
+    expect(isRecovering("opus")).toBe(false);
+  });
+
+  // ── What else the predicate covers ──
+
+  it("the recovery note's per-session mark is ONE for both channels: told on the header, the banner stays silent — and the reverse", async () => {
+    armThenRecover();
+    const viaHeader = headerText(
+      await applyFailoverNotices(sse(), "opus", "sess-1840-x1", true, oai)
+    );
+    expect(viaHeader).toContain("back on the nominal Opus");
+    const bannerAfter = await applyFailoverNotices(sse(), "opus", "sess-1840-x1", true, native);
+    expect(await bannerAfter.text()).toBe(TEXT_STREAM); // told already
+    expect(bannerAfter.headers.get(NOTICE_HEADER)).toBeNull();
+
+    const viaBanner = await applyFailoverNotices(sse(), "opus", "sess-1840-x2", true, native);
+    expect(await viaBanner.text()).toContain("back on the nominal Opus");
+    const headerAfter = headerText(
+      await applyFailoverNotices(sse(), "opus", "sess-1840-x2", true, oai)
+    );
+    expect(headerAfter).toBeNull();
+  });
+
+  // #431 CR B1: the loop's record names the step that actually served — the
+  // generic resolver cannot see a request-local skip.
+  it("the header names the step that ACTUALLY served (#431 CR B1), on every response", async () => {
+    arm();
+    // What the loop records when step 0 was skipped for this request: the
+    // resolver WITH the skip answers GLM-5.2; without it, it still names Qwen.
+    const skipped = resolveFailoverTarget("opus", undefined, new Set([0]));
+    expect(skipped.stepIndex).toBe(1);
+    const SERVED_GLM: ServedStepRecord = {
+      role: "opus",
+      step: skipped.step!,
+      stepIndex: skipped.stepIndex,
+    };
+    const first = headerText(
+      await applyFailoverNotices(
+        sse(),
+        "opus",
+        "sess-1840-served",
+        true,
+        oai,
+        undefined,
+        SERVED_GLM
+      )
+    );
+    const second = headerText(
+      await applyFailoverNotices(
+        sse(),
+        "opus",
+        "sess-1840-served",
+        true,
+        oai,
+        undefined,
+        SERVED_GLM
+      )
+    );
+    expect(first).toContain("You are serving this session as GLM-5.2");
+    expect(first).not.toContain("You are serving this session as Qwen 3.8 Max");
+    expect(second).toBe(first);
+  });
+
+  // The dedup belongs to the in-content banner alone: a header response must not
+  // mark the session, or it would silence the banner the agent loop still needs.
+  it("a header-channel response spends none of the banner's dedup: the session's first /v1/messages banner still fires — once", async () => {
+    arm();
+    for (let i = 0; i < 2; i++) {
+      const r = await applyFailoverNotices(
+        sse(),
+        "opus",
+        "sess-1840-mixed",
+        true,
+        oai,
+        undefined,
+        ARMED_REC
+      );
+      expect(headerText(r)).toContain("You are serving this session as Qwen 3.8 Max");
+      await r.text();
+    }
+    const banner = await applyFailoverNotices(
+      sse(),
+      "opus",
+      "sess-1840-mixed",
+      true,
+      native,
+      undefined,
+      ARMED_REC
+    );
+    const body = await banner.text();
+    expect(body).not.toBe(TEXT_STREAM);
+    expect(body).toContain("You are serving this session as Qwen 3.8 Max");
+    // … once: the next /v1/messages turn of that session is the model's own.
+    const again = await applyFailoverNotices(
+      sse(),
+      "opus",
+      "sess-1840-mixed",
+      true,
+      native,
+      undefined,
+      ARMED_REC
+    );
+    expect(await again.text()).toBe(TEXT_STREAM);
+  });
+
+  // The gate: no diversion, no recovery — nothing to announce. A record left by
+  // an arm that lifted before the notice ran is not a licence.
+  it("nothing armed and nothing recovering: the header channel stays silent, served record or not", async () => {
+    Date.now = () => 1_000_000;
+    resetFailoverForTests();
+    initFailover(OPUS_CASCADE);
+    expect(isFailoverActive("opus")).toBe(false);
+    const idle = await applyFailoverNotices(sse(), "opus", "sess-1840-idle", true, oai);
+    expect(headerText(idle)).toBeNull();
+    expect(await idle.text()).toBe(TEXT_STREAM);
+    const stale = await applyFailoverNotices(
+      sse(),
+      "opus",
+      "sess-1840-idle",
+      true,
+      oai,
+      undefined,
+      ARMED_REC
+    );
+    expect(headerText(stale)).toBeNull();
+    expect(await stale.text()).toBe(TEXT_STREAM);
+  });
+
+  it("no session on the header channel: still no streamed notice, armed or not", async () => {
+    arm();
+    const r = await applyFailoverNotices(sse(), "opus", null, true, oai, undefined, ARMED_REC);
+    expect(headerText(r)).toBeNull();
+    expect(await r.text()).toBe(TEXT_STREAM);
   });
 });

@@ -142,6 +142,11 @@ On this route a failover notice is **never** written into the
 content. It is set as the `x-claudish-failover-notice` response header, whose value is base64 of the
 UTF-8 notice text (header values are single-line ASCII; the notice is multi-line markdown). It is
 present on both the streaming and the non-streaming response, and a relay passes it through from the hub.
+On the streaming path it is present on **every** substituted response of a request that names a
+session (#1840): the per-session, per-step dedup belongs to the in-content banner of `/v1/messages`
+only. The recovery note stays per-session (once, on either channel, no budget unit spent). A streamed
+request without a session gets no notice on this channel here: the anonymous walk notice (#1515) is
+not on this line (forward-port #1912).
 
 Why: the notices exist for an agent in the loop, which recalibrates when told its model changed
 (#126). A programmatic consumer cannot, and for it a notice in the content IS the answer. Measured

@@ -26,6 +26,7 @@ import {
   appendFailoverNoticeToMessage,
   buildFailoverNotice,
   consumeStreamNotice,
+  namedStreamNoticeTextForHeader,
 } from "../../fork/failover.js";
 import { isClientGoneResponse } from "./client-gone.js";
 
@@ -237,7 +238,12 @@ export function carryNoticeHeader(from: Response, to: Response): Response {
  * `inContent: false` (the OpenAI-compatible ingress, #229): the content is left
  * EXACTLY the model's own — the notice rides the NOTICE_HEADER response header
  * instead, so an empty model output stays visibly empty for a programmatic
- * consumer instead of being masked by the notice-as-answer.
+ * consumer instead of being masked by the notice-as-answer. On that channel a
+ * substitution is announced on EVERY streamed response of a named session
+ * (#1840): the one-notice-per-step dedup above is the in-content banner's rule.
+ * A streamed request without a session still gets no notice there: nothing keys
+ * a recovery note, and the in-content banner keeps its no-session skip, where
+ * the dedup is the only thing bounding the storm.
  *
  * Centralized here (not in ComposedHandler) so it also covers NativeHandler
  * responses — the recovery case, where the nominal (Opus) is back, must be
@@ -265,7 +271,18 @@ export async function applyFailoverNotices(
   // `remaining -= 1`); nothing is announced for an answer nobody received.
   if (isClientGoneResponse(response)) return response;
   if (wantsStreaming) {
-    const text = consumeStreamNotice(role, sessionKey, nominalBucket, served);
+    // #1840: on the header channel a substitution is announced on EVERY streamed
+    // response — the per-session, per-step dedup of `consumeStreamNotice` bounds
+    // the in-content banner alone (there it is the only thing bounding the
+    // storm, and the banner keeps its no-session skip), and a header response
+    // leaves that mark whole. A recovery stays the one notice keyed on a
+    // session: announced to it once, never to an anonymous header. No session
+    // on that channel: nothing to say (`consumeStreamNotice`'s own skip).
+    const text = !policy.inContent
+      ? sessionKey === null
+        ? null
+        : namedStreamNoticeTextForHeader(role, sessionKey, nominalBucket, served)
+      : consumeStreamNotice(role, sessionKey, nominalBucket, served);
     if (!text) return response;
     if (!policy.inContent) {
       return responseWithNoticeHeader(response, text);
