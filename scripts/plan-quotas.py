@@ -255,9 +255,11 @@ def render_spend(rows, now, hours):
              '| sur | dépensé | par mois à ce rythme | solde à zéro vers |', '| --- | --- | --- | --- |']
     for width in sorted({hours, *SPEND_HOURS}):
         falls, covered = spent(rows, now, width)
-        if covered < width - LATE_START_H:  # the history starts inside: a wider window holds the same readings
-            lines.append(f'| {width:g} h (relevés sur {covered:.1f} h) | {falls:.2f} $ | — | — |')
-            break
+        if covered < width - LATE_START_H:
+            lines.append(f"| {width:g} h (relevés sur {covered:.1f} h) | {f'{falls:.2f} $' if covered else '—'} | — | — |")
+            if rows[0]['t'] >= now - dt.timedelta(hours=width):
+                break                       # the whole history is inside: a wider window holds the same readings
+            continue                        # a hole in the readings: a wider window can still be filled
         month = empty = '—'
         if width >= 24 and falls:
             month = f'{falls / covered * 720:.0f} $'

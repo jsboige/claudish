@@ -209,6 +209,12 @@ class PlanQuotas(unittest.TestCase):
         self.assertEqual(table((24, 100), (0, 100), hours=24)[0], '| 24 h | 0.00 $ | — | — |')
         self.assertEqual(len(table((24, 100), (0, 100), hours=24)), 2)
 
+    def test_a_hole_in_the_last_hours_does_not_hide_the_day(self):
+        table = q.render_spend(balances((24, 120), (4, 110), (0, 100)), NOW, 3)[5:]
+        day = (NOW + dt.timedelta(days=5)).strftime('%d/%m')
+        self.assertEqual(table, ['| 3 h (relevés sur 0.0 h) | — | — | — |', f'| 24 h | 20.00 $ | 600 $ | {day} |',
+                                 '| 168 h (relevés sur 24.0 h) | 20.00 $ | — | — |'])
+
     def test_a_low_balance_is_said(self):
         self.assertIn('SOLDE BAS', q.render_spend(balances((0, 59.99)), NOW, 3)[1])
         self.assertNotIn('SOLDE BAS', q.render_spend(balances((0, 60)), NOW, 3)[1])
