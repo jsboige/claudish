@@ -182,6 +182,7 @@ import {
   withBudgetRelease,
 } from "./handlers/shared/endpoint-token-budget.js";
 import {
+  NOTICE_CHANNEL_HEADER,
   applyFailoverNotices,
   carryNoticeHeader,
   noticePolicyForIngress,
@@ -3969,14 +3970,16 @@ export async function createProxyServer(
         );
         // Inject onset/recovery notices: in-content on this ingress (the
         // Claude Code agent loop), response header on /v1/chat/completions
-        // (#229). The wrap never throws — a thrown error would turn a working
-        // condensation into a failed one.
+        // (#229) — and on this ingress too for a request that asks for the
+        // header channel with `x-claudish-notice: header` (#1875). The wrap
+        // never throws — a thrown error would turn a working condensation into
+        // a failed one.
         const noticed = await applyFailoverNotices(
           response,
           requestRole,
           sessionKey,
           body.stream === true,
-          noticePolicyForIngress(c.req.path),
+          noticePolicyForIngress(c.req.path, c.req.header(NOTICE_CHANNEL_HEADER)),
           requestBucket,
           servedStepForNotices(c, requestRole) // #431 CR B1: name the step that served
         );
@@ -4202,7 +4205,10 @@ export async function createProxyServer(
       // programmatic (sk-agent, any AsyncOpenAI client) — the notice rides the
       // response header, NOT the content, so an empty model output stays
       // visibly empty instead of being masked by the notice-as-answer. The
-      // wrap never throws.
+      // route is the default channel (#1875); the requester's `x-claudish-notice`
+      // is read here like on the other ingress — it cannot move this route OFF
+      // the header channel, the call is the same on both for that reason.
+      // The wrap never throws.
       let response = withServedModelHeader(
         await handleWithCascade(c, anthropicBody, anthropicBody.model, openaiBucket)
       );
@@ -4211,7 +4217,7 @@ export async function createProxyServer(
         openaiRole,
         openaiSessionKey,
         wantsStream,
-        noticePolicyForIngress(c.req.path),
+        noticePolicyForIngress(c.req.path, c.req.header(NOTICE_CHANNEL_HEADER)),
         openaiBucket,
         servedStepForNotices(c, openaiRole) // #431 CR B1: name the step that served
       );

@@ -151,12 +151,18 @@ not on this line (forward-port #1912).
 Why: the notices exist for an agent in the loop, which recalibrates when told its model changed
 (#126). A programmatic consumer cannot, and for it a notice in the content IS the answer. Measured
 on 2026-09-23: a code-review step whose entire content was the recovery notice over an empty model
-output, so an empty-output guard never fired. The discriminator is the route
-(`noticePolicyForIngress` in `handlers/shared/failover-stream-notice.ts`) and deliberately not the
-user-agent, which drifts with client versions. `/v1/messages` keeps the in-content notice.
+output, so an empty-output guard never fired. The route is the default channel
+(`noticePolicyForIngress` in `handlers/shared/failover-stream-notice.ts`), chosen by an explicit
+contract rather than the user-agent, which drifts with client versions. `/v1/messages` keeps the
+in-content notice for the Claude Code agent loop; a programmatic client on `/v1/messages` asks for
+the header channel with `x-claudish-notice: header` (#1875) — same header, same content-untouched
+rule, streamed or not; any other value or its absence changes nothing. A STREAMED request without a
+session stays silent on this channel here (no walk notice, #1515, on this line — #1912); the
+non-streaming notice needs no session key.
 
-Route-level pin: `proxy-server-openai-notice.test.ts` (header present, content byte-clean, inert
-when nothing is armed).
+Route-level pins: `proxy-server-openai-notice.test.ts` (header present, content byte-clean, inert
+when nothing is armed) and `proxy-server-notice-header-channel.test.ts` (#1875, `/v1/messages`
+opt-in).
 
 ## Relay behavior
 

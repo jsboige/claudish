@@ -412,7 +412,9 @@ recovered silently.
    of header responses. The one notice still keyed on a session there is the recovery note — once per
    session, on either channel, no unit of the shared budget spent. A streamed request WITHOUT a
    session still gets no notice on that channel: the anonymous walk notice of #1515 is not on this
-   line (forward-port #1912).
+   line (forward-port #1912). Any client on EITHER ingress opts into this header channel with
+   `x-claudish-notice: header` (#1875) — the notice then goes to `x-claudish-failover-notice` and
+   never rides the content; other values, or no header, change nothing.
 
 3. **Recovery** (`buildFailoverNotice` / `buildStreamRecoveryText`, same two channels). When a role
    returns to nominal, a symmetric notice fires. Detection is the auto-arm TTL probe (no background
