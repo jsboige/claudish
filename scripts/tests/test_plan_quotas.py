@@ -1,0 +1,195 @@
+#!/usr/bin/env python3
+"""plan-quotas.py: the providers' payloads, the pace, the wall, and the resets that come early."""
+import contextlib
+import datetime as dt
+import importlib.util
+import io
+import json
+from pathlib import Path
+import subprocess
+import tempfile
+import unittest
+from unittest import mock
+
+spec = importlib.util.spec_from_file_location('plan_quotas', Path(__file__).resolve().parents[1] / 'plan-quotas.py')
+q = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(q)
+NOW = dt.datetime.now(dt.timezone.utc).replace(microsecond=0)
+
+
+def iso(hours):
+    return (NOW + dt.timedelta(hours=hours)).strftime('%Y-%m-%dT%H:%M:%SZ')
+
+
+def ms(hours):
+    return int((NOW + dt.timedelta(hours=hours)).timestamp() * 1000)
+
+
+def payloads():
+    return {
+        'zai': {'data': {'limits': [
+            {'type': 'TIME_LIMIT', 'unit': 5, 'number': 1, 'percentage': 3, 'nextResetTime': ms(500)},
+            {'type': 'TOKENS_LIMIT', 'unit': 3, 'number': 5, 'percentage': 62, 'nextResetTime': ms(2)}]}},
+        'minimax': {'model_remains': [
+            {'model_name': 'video', 'current_interval_used_percent': '20%', 'end_time': ms(9),
+             'current_weekly_used_percent': '3%', 'weekly_end_time': ms(99)},
+            {'model_name': 'general', 'current_interval_used_percent': '5%', 'end_time': ms(3),
+             'current_weekly_used_percent': '45%', 'weekly_end_time': ms(90)}]},
+        'kimi': {'usage': {'limit': '100', 'remaining': '100', 'resetTime': iso(120)[:-1] + '.184733Z'},
+                 'limits': [{'window': {'duration': 300, 'timeUnit': 'TIME_UNIT_MINUTE'},
+                             'detail': {'limit': '100', 'used': '5', 'remaining': '95', 'resetTime': iso(4)}}],
+                 'usages': {'limit_month_total': {'used_ratio': 0.6038, 'reset_time': iso(500)}}},
+        'openai': {'codexUsage': {'accounts': [
+            {'slot': 1, 'weeklyUsedPercent': 48, 'weeklyResetAt': ms(100) // 1000, 'observedAtMs': ms(-.1)}]}}}
+
+
+def rows(*points, plan='kimi', window='semaine', reset=100):
+    """[(hours ago, used), …] or [(hours ago, used, reset in hours), …] as loaded history."""
+    return [{'plan': plan, 'window': window, 'used': p[1], 'reset': iso(p[2] if len(p) > 2 else reset),
+             't': NOW - dt.timedelta(hours=p[0])} for p in points]
+
+
+class PlanQuotas(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.history = Path(temp.name) / 'sub/quotas.jsonl'
+
+    def run_main(self, answers, *argv):
+        out = io.StringIO()
+        ask = mock.Mock(side_effect=answers) if isinstance(answers, Exception) else mock.Mock(return_value=answers)
+        with mock.patch.object(q, 'ask', ask), contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+            code = q.main(['--history', str(self.history), *argv])
+        return code, out.getvalue()
+
+    def test_every_payload_becomes_its_gauges(self):
+        gauges, failed = q.normalise(payloads())
+        self.assertEqual(failed, {})
+        self.assertEqual([(g['plan'], g['window'], g['used'], g['reset']) for g in gauges], [
+            ('zai', '5 h', 62, iso(2)), ('minimax', '5 h', 5, iso(3)), ('minimax', 'semaine', 45, iso(90)),
+            ('kimi', '5 h', 5, iso(4)), ('kimi', 'semaine', 0, iso(120)), ('kimi', 'mois', 60.4, iso(500)),
+            ('openai', 'semaine', 48, iso(100))])
+
+    def test_a_plan_that_did_not_answer_is_named_and_the_others_stay(self):
+        answers = payloads()
+        answers['kimi'] = ValueError('HTTP 401')
+        answers['zai'] = {'data': {}}
+        del answers['minimax']
+        self.assertEqual(q.normalise({**payloads(), 'zai': {'data': {'limits': []}}})[1],
+                         {'zai': 'ValueError: no gauge in the answer'})
+        gauges, failed = q.normalise(answers)
+        self.assertEqual([g['plan'] for g in gauges], ['openai'])
+        self.assertEqual(set(failed), {'kimi', 'zai', 'minimax'})
+        self.assertIn('HTTP 401', failed['kimi'])
+
+    def test_an_openai_percent_without_its_reset_is_not_a_reading(self):
+        answers = payloads()
+        del answers['openai']['codexUsage']['accounts'][0]['weeklyResetAt']
+        gauges, failed = q.normalise(answers)
+        self.assertNotIn('openai', {g['plan'] for g in gauges})
+        self.assertIn('openai', failed)
+
+    def test_two_openai_accounts_are_two_lines(self):
+        answers = payloads()
+        accounts = answers['openai']['codexUsage']['accounts']
+        accounts.append({**accounts[0], 'slot': 2, 'weeklyUsedPercent': 7})
+        self.assertEqual([g['plan'] for g in q.normalise(answers)[0]][-2:], ['openai #1', 'openai #2'])
+
+    def test_instants_in_every_form_the_providers_use(self):
+        expected = dt.datetime(2026, 12, 28, 20, 8, 53, tzinfo=dt.timezone.utc)
+        for value in ('2026-12-28T20:08:53Z', '2026-12-28T21:08:53+01:00', expected.timestamp(),
+                      int(expected.timestamp() * 1000)):
+            self.assertEqual(q.instant(value), expected, value)
+        self.assertEqual(q.instant('2026-12-28T20:08:53.184733123Z').microsecond, 184733)
+        self.assertIsNone(q.instant(None))
+
+    def test_the_pace_leads_to_a_wall(self):
+        pace, wall = q.outlook(rows((2, 40), (1, 50), (0, 60)), NOW, 3)
+        self.assertAlmostEqual(pace, 10)
+        self.assertEqual(wall, NOW + dt.timedelta(hours=4))
+
+    def test_the_pace_reads_the_window_running_now_and_the_last_hours_only(self):
+        # A reset passed one hour ago: the points before it belong to another count.
+        self.assertAlmostEqual(q.outlook(rows((2, 0, -1), (1, 0), (0, 5)), NOW, 3)[0], 5)
+        # Same announced reset, but the counter went down: a gift starts another count too.
+        self.assertAlmostEqual(q.outlook(rows((2, 90), (1, 0), (0, 5)), NOW, 3)[0], 5)
+        # Four hours ago is outside three hours.
+        self.assertAlmostEqual(q.outlook(rows((4, 0), (2, 40), (0, 60)), NOW, 3)[0], 10)
+        # Kimi moves its own reset by a second: still the same window.
+        self.assertAlmostEqual(q.outlook(rows((1, 50, 100), (0, 60, 100.0003)), NOW, 3)[0], 10)
+
+    def test_a_short_or_flat_history_gives_no_wall(self):
+        self.assertEqual(q.outlook(rows((0, 60)), NOW, 3), (None, None))
+        self.assertEqual(q.outlook(rows((.2, 50), (0, 60)), NOW, 3), (None, None))
+        self.assertEqual(q.outlook(rows((1, 60), (0, 60)), NOW, 3), (0, None))
+
+    def test_the_reading_says_full_wall_or_holds(self):
+        def say(used, pace, wall_h, reset_h=10):
+            wall = None if wall_h is None else NOW + dt.timedelta(hours=wall_h)
+            return q.verdict({'used': used, 'reset': iso(reset_h)}, pace, wall, NOW)
+        self.assertTrue(say(100, 5, 0).startswith('PLEIN jusqu'))
+        self.assertIn('MUR vers', say(60, 10, 4))
+        self.assertIn('6 h avant la remise', say(60, 10, 4))
+        self.assertIn('tient', say(60, 1, 40))
+        self.assertIn('rythme inconnu', say(60, None, None))
+        self.assertIn('arrêt', say(60, 0, None))
+
+    def test_a_reset_before_its_time_is_told_from_an_announced_one(self):
+        self.assertEqual(len(q.early_resets(rows((2, 100, 120), (0, 0, 120)))), 1)
+        self.assertEqual(q.early_resets(rows((2, 100, -1), (0, 0, 120))), [])
+        self.assertEqual(q.early_resets(rows((2, 45), (0, 44))), [])   # one point down is rounding
+
+    def test_a_run_records_and_shows_what_the_history_knows(self):
+        self.history.parent.mkdir()
+        old = [{'ts': iso(-2), 'plan': 'kimi', 'window': 'semaine', 'used': 100.0, 'reset': iso(120)},
+               {'ts': iso(-2), 'plan': 'minimax', 'window': 'semaine', 'used': 35.0, 'reset': iso(90)},
+               {'ts': iso(-300), 'plan': 'zai', 'window': '5 h', 'used': 100.0, 'reset': iso(500)}]
+        self.history.write_text(''.join(json.dumps(r) + '\n' for r in old), encoding='utf-8')
+        code, text = self.run_main(payloads())
+        self.assertEqual(code, 0)
+        self.assertRegex(text, r'\| minimax \| semaine \| 45 % \| 5\.0 \|.*MUR vers')
+        self.assertIn('kimi, semaine : de 100 % à 0 %', text)
+        self.assertNotIn('- zai', text)                                # older than the seven days shown
+        self.assertEqual(len(self.history.read_text(encoding='utf-8').splitlines()), 3 + 7)
+
+    def test_a_torn_line_costs_itself_only(self):
+        self.history.parent.mkdir()
+        self.history.write_text('{"ts": "torn', encoding='utf-8')
+        self.run_main(payloads())
+        self.assertEqual(len(q.load(self.history, NOW - dt.timedelta(days=1))), 7)
+
+    def test_no_record_leaves_no_trace_and_json_is_json(self):
+        code, text = self.run_main(payloads(), '--no-record', '--json')
+        self.assertEqual((code, len(json.loads(text)['gauges'])), (0, 7))
+        self.assertFalse(self.history.exists())
+
+    def test_the_exit_code_tells_a_silent_plan_from_a_missing_hub(self):
+        answers = payloads()
+        answers['kimi'] = ValueError('HTTP 401')
+        code, text = self.run_main(answers)
+        self.assertEqual(code, 1)
+        self.assertIn('| kimi | — | — | — | — | **NON LU** : ValueError: HTTP 401 |', text)
+        code, text = self.run_main(OSError('docker : FileNotFoundError'))
+        self.assertEqual(code, 2)
+        self.assertIn('pas de hub', text)
+        with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+            q.main(['--hours', '0'])
+
+    def test_the_container_is_asked_once_and_its_refusal_is_a_missing_hub(self):
+        done = subprocess.CompletedProcess(
+            [], 0, '{"plan":"zai","payload":{"a":1}}\n{"plan":"kimi","error":"no key"}\n', '')
+        with mock.patch.object(q.subprocess, 'run', return_value=done) as run, \
+                mock.patch.object(q.urllib.request, 'urlopen', side_effect=OSError('refused')):
+            answers = q.ask('hub', 'http://x')
+        self.assertEqual(run.call_args.args[0][:5], ['docker', 'exec', 'hub', 'node', '-e'])
+        self.assertEqual(answers['zai'], {'a': 1})
+        self.assertEqual(str(answers['kimi']), 'no key')
+        self.assertIsInstance(answers['openai'], OSError)
+        for failure in (subprocess.CompletedProcess([], 1, '', '\nNo such container: hub\n'), FileNotFoundError()):
+            kind = 'side_effect' if isinstance(failure, Exception) else 'return_value'
+            with mock.patch.object(q.subprocess, 'run', **{kind: failure}), self.assertRaises(OSError):
+                q.ask('hub', 'http://x')
+
+
+if __name__ == '__main__':
+    unittest.main()
