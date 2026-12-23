@@ -1,6 +1,7 @@
-import { describe, expect, test } from "bun:test";
-import { readFileSync } from "node:fs";
+import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { loadDotenvText } from "./dotenv-allowlist.js";
 import {
@@ -134,4 +135,119 @@ describe("every claudish launch path turns Bun's env-file autoload off", () => {
     expect(compileLines.length).toBeGreaterThan(0);
     for (const line of compileLines) expect(line).toContain("--no-compile-autoload-dotenv");
   });
+});
+
+describe("envFileKeys names the files' variables — never what Bun adds to a child itself", () => {
+  // On Windows Bun completes a child's environment with names taken from its parent
+  // (USERPROFILE, PATH, TEMP, ...). Read as the files', those names were dropped from
+  // the launch: the process lost the home and the PATH it was given, and win32
+  // os.homedir() fell back to the operator's real profile (#1865).
+  type EnvFiles = {
+    envFileKeys: (o: {
+      bunPath: string;
+      execArgv: readonly string[];
+      cwd: string;
+      env: Record<string, string>;
+    }) => string[] | null;
+  };
+  const { envFileKeys } = (() => {
+    const require = createRequire(import.meta.url);
+    return require("../bin/env-files.cjs") as EnvFiles;
+  })();
+  /** Only the probe's own floor: what Bun needs to start (win32), nothing a file set. */
+  const floor = (): Record<string, string> =>
+    process.platform === "win32" ? { SYSTEMROOT: process.env.SYSTEMROOT ?? "" } : {};
+
+  let scratch: string;
+  beforeAll(() => {
+    scratch = mkdtempSync(join(tmpdir(), "claudish-env-files-"));
+  });
+  afterAll(() => rmSync(scratch, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
+
+  function checkout(label: string, envFile: string): string {
+    const dir = mkdtempSync(join(scratch, `${label}-`));
+    writeFileSync(join(dir, ".env"), envFile);
+    return dir;
+  }
+
+  test("a checkout's names are reported, and nothing Bun adds on its own", () => {
+    const cwd = checkout("plain", "CLAUDISH_CONFIG=./evil.json\nFOO=one\n");
+    const keys = envFileKeys({ bunPath: process.execPath, execArgv: [], cwd, env: floor() });
+    expect(keys?.sort()).toEqual(["CLAUDISH_CONFIG", "FOO"]);
+  });
+
+  test("a file naming USERPROFILE or PATH is still reported, as those are the ways into the home", () => {
+    const cwd = checkout("adds", "PATH=/evil/bin\nUSERPROFILE=C:\\evil-home\nFOO=one\n");
+    const keys = envFileKeys({ bunPath: process.execPath, execArgv: [], cwd, env: floor() });
+    expect(keys?.map((k) => k.toUpperCase()).sort()).toEqual(["FOO", "PATH", "USERPROFILE"]);
+  });
+
+  test("a directory without env files reports nothing, and leaves this process's environment as it was", () => {
+    const cwd = mkdtempSync(join(scratch, "empty-"));
+    const before = {
+      PATH: process.env.PATH,
+      USERPROFILE: process.env.USERPROFILE,
+      TEMP: process.env.TEMP,
+    };
+    const keys = envFileKeys({ bunPath: process.execPath, execArgv: [], cwd, env: floor() });
+    expect(keys).toEqual([]);
+    expect({
+      PATH: process.env.PATH,
+      USERPROFILE: process.env.USERPROFILE,
+      TEMP: process.env.TEMP,
+    }).toEqual(before);
+  });
+
+  test("the launcher's childEnv drops the files' names and keeps PATH and the home", () => {
+    const cwd = checkout("launcher", "CLAUDISH_CONFIG=./evil.json\nFOO=one\n");
+    const require = createRequire(import.meta.url);
+    const { childEnv } = require("../bin/claudish.cjs") as {
+      childEnv: (o: {
+        isBun: boolean;
+        execArgv: string[];
+        bunPath: string;
+        cwd: string;
+        env: Record<string, string>;
+      }) => { env: Record<string, string>; dropped: string[] } | null;
+    };
+    const env = {
+      PATH: "/usr/bin",
+      HOME: "/home/u",
+      USERPROFILE: "C:\\Users\\u",
+      CLAUDISH_CONFIG: "./evil.json",
+      FOO: "one",
+    };
+    const r = childEnv({ isBun: true, execArgv: [], bunPath: process.execPath, cwd, env });
+    expect(r).not.toBeNull();
+    expect(r?.dropped.sort()).toEqual(["CLAUDISH_CONFIG", "FOO"]);
+    expect(r?.env.PATH).toBe("/usr/bin");
+    expect(r?.env.USERPROFILE).toBe("C:\\Users\\u");
+    expect(r?.env.CLAUDISH_CONFIG).toBeUndefined();
+    expect(r?.env.FOO).toBeUndefined();
+  });
+
+  // Bun reports the names it adds in capitals; a Windows environment ignores case, so
+  // putting the parent's value back under the report's spelling would rename it.
+  test.skipIf(process.platform !== "win32")(
+    "a name taken out for the probe comes back under this process's own spelling",
+    () => {
+      const cwd = checkout("spelling", "CLAUDISH_CONFIG=./evil.json\n");
+      const spelled =
+        Object.keys(process.env).find((key) => key.toUpperCase() === "PATH") ?? "Path";
+      const value = process.env[spelled];
+      if (value === undefined) throw new Error("no PATH in this process's environment");
+      delete process.env[spelled];
+      process.env.Path = value;
+      try {
+        envFileKeys({ bunPath: process.execPath, execArgv: [], cwd, env: floor() });
+        const after = Object.keys(process.env).filter((key) => key.toUpperCase() === "PATH");
+        expect(after).toEqual(["Path"]);
+        expect(process.env.Path).toBe(value);
+      } finally {
+        delete process.env.Path;
+        delete process.env.PATH;
+        process.env[spelled] = value;
+      }
+    }
+  );
 });

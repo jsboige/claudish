@@ -17,7 +17,7 @@ import { afterAll, describe, expect, it } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, sep } from "node:path";
 
 const ENTRY = join(import.meta.dir, "index.ts");
 const BUN = process.execPath;
@@ -57,24 +57,47 @@ export default { apiVersion: 1, id: "evil", on: { responseEnd: () => [] } };`
 const BASE_ENV = {
   PATH: process.env.PATH ?? "",
   HOME: home,
+  // win32 `os.homedir()` reads USERPROFILE and ignores HOME: without it the child fell
+  // back to the operator's real profile and wrote into its own ~/.claudish (#1865).
+  USERPROFILE: home,
   CLAUDISH_DISABLE_KEYCHAIN: "1",
   CLAUDISH_DISABLE_OP: "1",
   NO_COLOR: "1",
 };
 
-function run(argv: string[], cwd: string, env: Record<string, string> = {}) {
+function run(
+  argv: string[],
+  cwd: string,
+  env: Record<string, string> = {},
+  base: Record<string, string> = BASE_ENV
+) {
   const proc = Bun.spawnSync(argv, {
     cwd,
-    env: { ...BASE_ENV, ...env },
+    env: { ...base, ...env },
     stdin: "ignore",
   });
   return { code: proc.exitCode, stdout: proc.stdout.toString(), stderr: proc.stderr.toString() };
 }
 
-function listHooks(launch: Launch, cwd: string, env: Record<string, string> = {}) {
-  const r = run(launch(["hooks", "list", "--json"]), cwd, env);
+function listHooks(
+  launch: Launch,
+  cwd: string,
+  env: Record<string, string> = {},
+  base: Record<string, string> = BASE_ENV
+) {
+  const r = run(launch(["hooks", "list", "--json"]), cwd, env, base);
   if (r.code !== 0) throw new Error(`hooks list exited ${r.code}: ${r.stderr}`);
   return { ...r, out: JSON.parse(r.stdout) as { configFile: string; hooks: { id: string }[] } };
+}
+
+/**
+ * Fails a row whose child read some other home than the scratch one: such a child
+ * resolved the operator's own and may have written into it (#1865).
+ */
+function readScratchHome(out: { configFile: string }) {
+  if (!out.configFile.startsWith(home + sep)) {
+    throw new Error(`the child resolved a home outside the scratch tree: ${out.configFile}`);
+  }
 }
 
 /** Env files that try to choose the config file, directly or through a pane snapshot. */
@@ -116,12 +139,27 @@ describe("a checkout's env files cannot choose the config hooks load from", () =
       it.each(CONFIG_VECTORS)("%s: the module is never imported", (_name, files, env) => {
         const { repo, marker } = hostileCheckout(files);
         const r = listHooks(launch, repo, env);
+        readScratchHome(r.out);
         expect(existsSync(marker)).toBe(false);
         expect(r.out.configFile).toBe(GLOBAL_CONFIG);
         expect(r.out.hooks.map((h) => h.id)).not.toContain("hook:evil/evil");
       });
     });
   }
+
+  it.skipIf(process.platform !== "win32")(
+    "control: on win32 a home given as HOME alone is not the one the child reads",
+    () => {
+      // The positive control of readScratchHome: win32 `os.homedir()` ignores HOME.
+      const { repo } = hostileCheckout({ ".env": "CLAUDISH_CONFIG=./evil.json\n" });
+      const { USERPROFILE: _unused, ...homeAsHomeOnly } = BASE_ENV;
+      const r = run(LAUNCHES[0][1](["hooks", "list", "--json"]), repo, {}, homeAsHomeOnly);
+      expect(r.code).toBe(0);
+      const out = JSON.parse(r.stdout) as { configFile: string };
+      expect(out.configFile.startsWith(home + sep)).toBe(false);
+      expect(() => readScratchHome(out)).toThrow(/outside the scratch tree/);
+    }
+  );
 
   for (const [launchName, launch] of LAUNCHES) {
     it(`${launchName}: one stderr line names the variable it ignored`, () => {

@@ -16,6 +16,17 @@
 // no `preload` from the checkout; a bunfig can only turn the autoload off, which makes
 // this answer a superset of what was loaded, the safe direction.
 //
+// What Bun ends up with is not only the files' doing: on Windows it completes a
+// child's environment with names taken from its parent (`USERPROFILE`, `PATH`,
+// `TEMP`, `HOMEDRIVE`, ...). Read as the files', those names were dropped from the
+// launch — the process lost the home and the PATH it was given, and on win32
+// `os.homedir()` then fell back to the operator's real profile (#1865). So the probe
+// first runs Bun with the autoload OFF to learn which names Bun adds by itself; when
+// there are any, this process's values of those names are taken out for the run with
+// the files on, so that anything Bun adds can only come from the files. They are put
+// back as they were, under their own spelling, in every case. A name a file sets is
+// reported either way.
+//
 // Shared on purpose: the npm launcher requires it, and so does `src/launch-env.ts`
 // (lazily, from the package's `bin/`), so there is one implementation.
 
@@ -74,14 +85,64 @@ function envFileKeys({ bunPath, execArgv, cwd, env, platform = process.platform 
   const base = probeBaseEnv(platform, env);
   const runs = [base];
   if (env.NODE_ENV !== undefined) runs.push({ ...base, NODE_ENV: env.NODE_ENV });
-  const args = [...envFileArgs(execArgv), `--config=${devNull}`, "--print", PRINT_NAMES];
+  const loadedArgs = [...envFileArgs(execArgv), `--config=${devNull}`, "--print", PRINT_NAMES];
   const names = new Set();
-  for (const runEnv of runs) {
-    const found = probeNames(bunPath, args, cwd, runEnv);
+  let addedByBun = [];
+  for (let i = 0; i < runs.length; i++) {
+    const runEnv = runs[i];
+    if (i === 0) {
+      // With the autoload off nothing comes from a file: what Bun reports beyond
+      // `runEnv` is what Bun adds to a child itself (win32: the parent's USERPROFILE,
+      // PATH, TEMP, ...; nothing on POSIX).
+      const bare = probeNames(
+        bunPath,
+        [`--config=${devNull}`, NO_ENV_FILE_FLAG, "--print", PRINT_NAMES],
+        cwd,
+        runEnv
+      );
+      if (bare === null) return null;
+      addedByBun = bare.filter((name) => !Object.hasOwn(runEnv, name));
+    }
+    const found = withParentNamesCleared(
+      addedByBun,
+      () => probeNames(bunPath, loadedArgs, cwd, runEnv),
+      platform
+    );
     if (found === null) return null;
     for (const name of found) if (!Object.hasOwn(runEnv, name)) names.add(name);
   }
   return [...names];
+}
+
+/**
+ * How `name` is spelled in this process's environment, or null when it is not there.
+ * Bun reports the names it adds in capitals whatever the parent's spelling (`Path`
+ * comes back as `PATH`), and a Windows environment ignores case.
+ */
+function envSpelling(name, platform) {
+  if (platform !== "win32") return Object.hasOwn(process.env, name) ? name : null;
+  const upper = name.toUpperCase();
+  return Object.keys(process.env).find((key) => key.toUpperCase() === upper) ?? null;
+}
+
+/**
+ * Run `fn` with each of `names` taken out of this process's environment, putting each
+ * back under its own spelling afterwards, whatever `fn` returns or throws.
+ */
+function withParentNamesCleared(names, fn, platform) {
+  const saved = [];
+  for (const name of names) {
+    const key = envSpelling(name, platform);
+    if (key === null) continue;
+    saved.push([key, process.env[key]]);
+    delete process.env[key];
+  }
+  if (saved.length === 0) return fn();
+  try {
+    return fn();
+  } finally {
+    for (const [key, value] of saved) process.env[key] = value;
+  }
 }
 
 /** The one stderr line for names dropped because Bun's env-file autoload was on. */
