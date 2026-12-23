@@ -28,6 +28,7 @@ import pathlib
 import re
 import sys
 import time
+from datetime import datetime, timezone
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 SCRIPT = REPO_ROOT / "scripts" / "fleet-revision-audit.py"
@@ -338,7 +339,10 @@ code, out, err = run_main(["--json"], probe)
 doc = json.loads(out)
 check("main: the defaults are the hub and the relay, each probed once", [s["seat"] for s in doc["seats"]] == ["hub", "relay"] and sorted(calls) == sorted([HUB, RELAY]), out)
 check("main: hub deployed + relay absent is exit 1", code == 1 and doc["exit"] == 1, f"{code} {out}")
-check("main --json: carries the reader clock (UTC) and the rows", re.match(r"^2026-\d\d-\d\dT\d\d:\d\d:\d\dZ$", doc["generatedAt"]) is not None and len(doc["seats"]) == 2, out)
+# Compared with the clock of the run, never with a year written here (#1934).
+_stamp = re.match(r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$", doc["generatedAt"])
+_drift = abs((datetime.now(timezone.utc) - datetime.fromisoformat(doc["generatedAt"].replace("Z", "+00:00"))).total_seconds()) if _stamp else None
+check("main --json: carries the reader clock (UTC) and the rows", _drift is not None and _drift < 300 and len(doc["seats"]) == 2, out)
 check("main --json: the default URLs are the documented ones", audit.DEFAULT_HUB == "http://192.168.0.50:3000" and audit.DEFAULT_RELAY == "http://192.168.0.46:3000", f"{audit.DEFAULT_HUB} {audit.DEFAULT_RELAY}")
 
 code, out, err = run_main(["--json", "--expect", SHORT], probe)

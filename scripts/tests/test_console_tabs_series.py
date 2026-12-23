@@ -475,7 +475,9 @@ def test_log_without_observed_at_still_stamps_now():
     _run(tabs.cmd_log, provider="kimi", field=["7d=100%"],
          observed_at=None, provenance=None, note=None)
     row = json.loads(Path(path).read_text(encoding="utf-8").splitlines()[-1])
-    assert row["ts"].endswith("Z") and row["ts"][:4] == "2026", row
+    assert row["ts"].endswith("Z"), row
+    seen = datetime.fromisoformat(row["ts"].replace("Z", "+00:00"))
+    assert abs(datetime.now(timezone.utc) - seen) < timedelta(minutes=5), row
     assert "provenance" not in row, row
 
 
@@ -1342,7 +1344,7 @@ def _both(local_rows, shared_text):
 
 
 def _table_lines(out):
-    return [l for l in out.splitlines() if l.startswith("2026-")]
+    return [l for l in out.splitlines() if re.match(r"\d{4}-\d\d-\d\dT", l)]
 
 
 def test_series_reads_both_ledgers_on_a_seat_holding_both():
