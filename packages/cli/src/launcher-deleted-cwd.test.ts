@@ -205,7 +205,11 @@ describe.skipIf(POSIX_ONLY)("launcher from a deleted working directory, on win32
   test("is skipped, not lost: `/bin/sh` runs no script here", () => {
     const answers = (argv: string[]): string => {
       try {
-        return Bun.spawnSync(argv, { stdin: "ignore", timeout: 10_000 }).stdout.toString();
+        return Bun.spawnSync(argv, {
+          env: ENV,
+          stdin: "ignore",
+          timeout: 10_000,
+        }).stdout.toString();
       } catch {
         return "";
       }
