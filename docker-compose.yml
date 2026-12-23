@@ -296,6 +296,7 @@ services:
       - CLAUDISH_FAILOVER_ARM_RETRY_AFTER_CEILING_MS=${CLAUDISH_FAILOVER_ARM_RETRY_AFTER_CEILING_MS:-}
       - CLAUDISH_FAILOVER_SESSION_DWELL_MS=${CLAUDISH_FAILOVER_SESSION_DWELL_MS:-}
       - CLAUDISH_FAILOVER_RECOVERY_GRACE_MS=${CLAUDISH_FAILOVER_RECOVERY_GRACE_MS:-}
+      - CLAUDISH_FAILOVER_YIELD_COOLDOWN_MS=${CLAUDISH_FAILOVER_YIELD_COOLDOWN_MS:-}
       # #822 — reset-TZ candidate discovery (Z.AI announces its reset in UTC+8);
       # compose line missing at merge, compose-env-coverage red on main. Same
       # initFailover startup read as the knobs above — a flip needs a recreate.
