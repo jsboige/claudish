@@ -715,6 +715,7 @@ Rules:
 - **Phase is derived from walls, re-read every attempt**: when the override's bucket wall lifts, the machine returns to its own nominal by itself — no gesture, no timer.
 - **Malformed piece / unknown role → one stderr warning and the piece is skipped** (`[Nominal] Ignoring malformed CLAUDISH_MACHINE_NOMINAL piece …`); the others still apply. One `[Nominal] machine override <role>@<machine> = <target>` line per accepted piece at startup.
 - **An unroutable override is skipped, not fatal** (#769 class): one `[Nominal] SKIP machine override …` line, and that machine is served by the fleet nominal (announced) for the request.
+- **An Anthropic target is written bare** (`sonnet@myia-po-2025=claude-sonnet-5-6`, #1916), never `anthropic@…`: the native lane then receives exactly that id, whatever the client spelled. It is served with the CLIENT's own Anthropic login. A request without one (a script or an SDK client on a claudish key) keeps the fleet nominal, unannounced, with one `[Nominal] SKIP machine nominal … (#1916)` line.
 - Order of precedence with the other mechanisms: a scoped inbound key's explicit pin (#1427) and an alias-only explicit `provider@model` (#1150 b) are untouched — the override applies to a role request, not to a model the client named as a model.
 - Read at proxy **startup** (like every failover knob): a flip needs a recreate (#310). Compose passes it through (`CLAUDISH_MACHINE_NOMINAL=${CLAUDISH_MACHINE_NOMINAL:-}`).
 
