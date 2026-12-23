@@ -99,8 +99,10 @@ NATIVE_NOMINAL_ROLES = ("opus",)
 # le haut"): the canon is the newest Sol id the hub routes; the older spellings still
 # route to it, but a seat carrying one is behind and gets its own flag, distinct
 # from the forbidden class.
-CANON_CUSTOM_OPTIONS = ("gpt-6.1-sol",)
-OBSOLETE_SOL_OPTIONS = ("gpt-5.6-sol", "gpt-6-sol")
+# Raised again on 23/12 (coordinator task, po-2026): the hub routes gpt-6.2-sol,
+# so gpt-6.1-sol joins the obsolete list and a seat still on it is flagged behind.
+CANON_CUSTOM_OPTIONS = ("gpt-6.2-sol",)
+OBSOLETE_SOL_OPTIONS = ("gpt-5.6-sol", "gpt-6-sol", "gpt-6.1-sol")
 # A canon description starts with "Rôle " and may still mention "Anthropic natif"
 # (fable's canon wording says exactly that, to deny it); a description NOT in the
 # canon shape that names Anthropic is the marketing drift ("Anthropic Fable 5.1
