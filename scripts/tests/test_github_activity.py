@@ -385,8 +385,8 @@ try:
     check("annee hors glissante -> vue parametree 2024",
           FETCH_CALLS == [("jsboige", 2024)], f"(got {FETCH_CALLS})")
     FETCH_CALLS.clear()
-    ga.fetch_window("jsboige", date(2026, 1, 1),
-                    datetime.now(timezone.utc).date())
+    today = datetime.now(timezone.utc).date()
+    ga.fetch_window("jsboige", date(today.year, 1, 1), today)
     check("annee civile courante incluse dans la glissante -> sans params",
           FETCH_CALLS == [("jsboige", None)], f"(got {FETCH_CALLS})")
 finally:
