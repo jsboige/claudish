@@ -179,7 +179,9 @@ stamp, no re-pin back to the nominal) and on a verified **earlier-step** recover
 grace (#619 — `stepRecoveredAt` stamp, re-pins at the recovered step; a step whose record a reset
 wiped inside a disarm-probe gap still stamps, #1826). `CLAUDISH_FAILOVER_YIELD_COOLDOWN_MS`
 (default 0, off) spaces recovery yields per role and session; a failed pinned step still escapes.
-The bounded record evicts the oldest entry when its per-role limit is reached. **#276 carve-out:** when the
+The bounded record evicts the oldest entry when its per-role limit is reached (512 entries; a
+re-recorded session moves to the end of that order — `failover.test.ts`, describe `#1825 — the
+recovery-yield record is bounded`). **#276 carve-out:** when the
 pinned step died of a NON-quota error, the yield does NOT re-pin — the dwell is forfeited for one
 dwell window (a tombstone covering the same request's sibling resolution), so the session rejoins
 the general resolution each request and returns to the nominal as soon as its bucket wall expires.
@@ -290,10 +292,14 @@ of records, always plural, counted before the switch-off return, a kept walk-mar
 the tail wording changed; the walk-mark guard removed outright ⇒ 5 (the review pin and the four
 #1124 bench pins).
 
-**Composition with #1825 (yield cooldown, not coded yet):** the cooldown suppresses REPEATED yields;
-this fix creates the FIRST one after a gap reset. The #1825 cooldown must not cover that first yield
-— a pin which just came back from the PAYG tail after a gap must not be held there by a cooldown
-written for flapping.
+**Composition with #1825 (yield cooldown — coded since #1900):** the cooldown suppresses REPEATED
+yields; this fix creates the FIRST one after a gap reset. The two do not special-case each other:
+`recoveryYieldAllowed` reads only the time since THIS session's last yield, on both yield branches.
+With `CLAUDISH_FAILOVER_YIELD_COOLDOWN_MS` above 0, a session that yielded less than one cooldown
+ago stays on its step **even after a gap reset** — the gap-erased record's first success still
+stamps #619, and the cooldown holds the yield; once the cooldown elapses the next resolution yields.
+With the knob at its default 0 nothing is recorded nor held, so the first yield after a gap yields at
+once. Pinned in `failover.test.ts` (describe `#1825 × #1826`).
 
 **An own-capacity step benches on its own short ladder — `!own` (#553 defect 2).** A step can declare
 itself OUR OWN capacity by a suffix on the target: `CLAUDISH_FAILOVER_HAIKU=vllm-myia@swift-1.5-27b:8!own>role:sonnet`.
