@@ -3,8 +3,8 @@
 providers' own APIs.
 
 No browser: z.ai, MiniMax, Kimi and DeepSeek are asked from inside the hub container, which already holds
-their keys; the key never leaves it. OpenAI comes from the hub's `/health` (`codexUsage`). Each run appends
-its readings to `~/.claudish/plan-quotas.jsonl`, and that history gives three things a single reading cannot:
+their keys; the key never leaves it. OpenAI and Anthropic come from the hub's `/health` (`codexUsage`,
+`anthropicUsage`), which reads them on the answers it relays. Each run appends its readings to `~/.claudish/plan-quotas.jsonl`, and that history gives three things a single reading cannot:
 the pace of the last hours with the time of the wall it leads to; a counter that went down before its
 announced reset (a gift from the provider, or a reset card); and the money spent on DeepSeek, which has no
 plan: the falls of its balance, whoever spent them (#1940).
@@ -140,13 +140,35 @@ def read_openai(health):
     return found
 
 
+def read_anthropic(health):
+    """`/health` keeps one reading per ACCESS TOKEN, and one login changes token several times a day: the freshest
+    reading of a window speaks for the account. Two resets still to come, read within the same hour, are two
+    accounts: no token says whose it is, so neither is shown rather than both under one name."""
+    names = {'5h': '5 h', '7d': 'semaine'}
+    held = {}
+    for token in (health.get('anthropicUsage') or {}).get('credentials') or []:
+        for window, read in token['windows'].items():
+            if read.get('utilization') is not None and read.get('resetAt') is not None:
+                held.setdefault(window, []).append((instant(token['readAtMs']['windows'][window]['utilization']), read))
+    found = []
+    for window, reads in held.items():
+        seen, last = max(reads, key=lambda r: r[0])
+        if any(seen - at < dt.timedelta(hours=1) and instant(read['resetAt']) > seen
+               and not same_reset(read['resetAt'], last['resetAt']) for at, read in reads):
+            found.append({'plan': 'anthropic', 'error': f'{window}: two resets to come, so two accounts'})
+            continue
+        found.append(dict(gauge('anthropic', names.get(window, window), 100 * last['utilization'], last['resetAt']),
+                          seen=seen.strftime('%Y-%m-%dT%H:%M:%SZ')))
+    return found
+
+
 def read_deepseek(payload):
     dollars = next(b for b in payload['balance_infos'] if b['currency'] == 'USD')
     return [{'plan': 'deepseek', 'window': 'solde', 'balance': float(dollars['total_balance'])}]
 
 
-READERS = {'zai': read_zai, 'minimax': read_minimax, 'kimi': read_kimi, 'openai': read_openai,
-           'deepseek': read_deepseek}
+READERS = {'zai': read_zai, 'minimax': read_minimax, 'kimi': read_kimi, 'anthropic': read_anthropic,
+           'openai': read_openai, 'deepseek': read_deepseek}
 
 
 def ask(container, health_url):
@@ -165,9 +187,9 @@ def ask(container, health_url):
         answers[row['plan']] = ValueError(row['error']) if 'error' in row else row['payload']
     try:
         with urllib.request.urlopen(health_url, timeout=10) as response:
-            answers['openai'] = json.load(response)
+            answers['openai'] = answers['anthropic'] = json.load(response)
     except (OSError, ValueError) as error:
-        answers['openai'] = error
+        answers['openai'] = answers['anthropic'] = error
     return answers
 
 
@@ -276,6 +298,8 @@ def clock(moment, now):
 
 def verdict(last, pace, wall, now):
     reset = instant(last['reset'])
+    if reset and reset <= now:              # a gauge read on the answers stays as it was until the next answer
+        return 'remise à zéro passée : plus rien lu depuis'
     if last['used'] >= 100:
         return f'PLEIN jusqu\'à {clock(reset, now)}'
     if pace is None:

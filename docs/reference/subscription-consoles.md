@@ -63,9 +63,14 @@ the patched version; until then each coordinator cycle publishes (≤ 8 h). Chec
 ## The plans' quotas without a browser
 
 `python scripts/plan-quotas.py`, on the hub seat, answers "how full is each plan, and when does it hit its
-wall" in about three seconds, for z.ai, MiniMax, Kimi and OpenAI. The first three are asked through their own
-API from inside the hub container, which already holds the keys: no key is printed or leaves it. OpenAI comes
-from the hub's `/health` (`codexUsage`).
+wall" in about three seconds, for z.ai, MiniMax, Kimi, OpenAI and Anthropic. The first three are asked through
+their own API from inside the hub container, which already holds the keys: no key is printed or leaves it. OpenAI
+and Anthropic come from the hub's `/health` (`codexUsage`, `anthropicUsage` #1876).
+
+Those two are read on the answers the hub relays, so the line says when (`vu à 21:04Z`); after a weekly reset it
+says `remise à zéro passée : plus rien lu depuis` until the next answer. `/health` keeps one Anthropic reading per
+access token, and a login changes token several times a day: the freshest one is shown. Two different resets to
+come, read within the same hour, mean two accounts; the line is then `NON LU` rather than a mix of both.
 
 One line per plan and window: percent used, points per hour, the announced reset, and the reading: `MUR vers
 18:40Z, 12 h avant la remise à zéro`, `tient jusqu'à la remise à zéro`, or `PLEIN`. Each run appends to
@@ -98,8 +103,8 @@ that never cross the hub included; `lane-saturation.py` says which seat. Four li
   still shown; they are left out only when the whole history already fits in the narrower one;
 - the balance moves when DeepSeek bills, not at the call: two equal readings a few minutes apart prove nothing.
 
-What it does not see: Anthropic (no API for a subscription's gauge: the console stays the source), Qwen and
-Mistral, and OpenAI's five-hour window. The consoles below remain the reference for those, and for the other
+What it does not see: Qwen and Mistral; OpenAI's five-hour window, and Anthropic's when the answers do not
+carry it (23/12: they did not). The consoles below remain the reference for those, and for the other
 balances.
 
 ## The console profile

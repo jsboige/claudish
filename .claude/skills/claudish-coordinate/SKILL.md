@@ -176,7 +176,7 @@ Ce qui entre dans la file : `docs/reference/coordination-program.md`. Contexte e
 
 ### Phase 4b — Consoles fournisseurs (1 relevé/jour suffit)
 
-`python scripts/plan-quotas.py` : rythme et mur de chaque forfait (#1938). Anthropic et soldes :
+`python scripts/plan-quotas.py` : rythme et mur de chaque forfait, Anthropic compris (#1938). Soldes :
 `python scripts/console-tabs.py series` (consoles en **lecture seule**). La passe quotidienne
 (`provider-consoles-reader.py`, valide selon reference.md, puis `console-tabs.py publish`) reste sur ai-01,
 worker depuis le 05/12 : un grain récurrent de sa file. Chiffres d'usage, **dashboard interne seulement** ;
