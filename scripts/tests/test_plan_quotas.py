@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""plan-quotas.py: the providers' payloads, the pace, the wall, and the resets that come early."""
+"""plan-quotas.py: the providers' payloads, the pace, the wall, the resets that come early, DeepSeek's spend."""
 import contextlib
 import datetime as dt
 import importlib.util
@@ -40,13 +40,20 @@ def payloads():
                              'detail': {'limit': '100', 'used': '5', 'remaining': '95', 'resetTime': iso(4)}}],
                  'usages': {'limit_month_total': {'used_ratio': 0.6038, 'reset_time': iso(500)}}},
         'openai': {'codexUsage': {'accounts': [
-            {'slot': 1, 'weeklyUsedPercent': 48, 'weeklyResetAt': ms(100) // 1000, 'observedAtMs': ms(-.1)}]}}}
+            {'slot': 1, 'weeklyUsedPercent': 48, 'weeklyResetAt': ms(100) // 1000, 'observedAtMs': ms(-.1)}]}},
+        'deepseek': {'is_available': True, 'balance_infos': [
+            {'currency': 'CNY', 'total_balance': '7.00'}, {'currency': 'USD', 'total_balance': '500.00'}]}}
 
 
 def rows(*points, plan='kimi', window='semaine', reset=100):
     """[(hours ago, used), …] or [(hours ago, used, reset in hours), …] as loaded history."""
     return [{'plan': plan, 'window': window, 'used': p[1], 'reset': iso(p[2] if len(p) > 2 else reset),
              't': NOW - dt.timedelta(hours=p[0])} for p in points]
+
+
+def balances(*points):
+    """[(hours ago, dollars), …] as loaded history."""
+    return [{'plan': 'deepseek', 'window': 'solde', 'balance': b, 't': NOW - dt.timedelta(hours=h)} for h, b in points]
 
 
 class PlanQuotas(unittest.TestCase):
@@ -67,6 +74,7 @@ class PlanQuotas(unittest.TestCase):
     def test_every_payload_becomes_its_gauges(self):
         gauges, failed = q.normalise(payloads())
         self.assertEqual(failed, {})
+        self.assertEqual(gauges.pop(), {'plan': 'deepseek', 'window': 'solde', 'balance': 500})
         self.assertEqual([(g['plan'], g['window'], g['used'], g['reset']) for g in gauges], [
             ('zai', '5 h', 62, iso(2)), ('minimax', '5 h', 5, iso(3)), ('minimax', 'semaine', 45, iso(90)),
             ('kimi', '5 h', 5, iso(4)), ('kimi', 'semaine', 0, iso(120)), ('kimi', 'mois', 60.4, iso(500)),
@@ -92,7 +100,7 @@ class PlanQuotas(unittest.TestCase):
         self.assertEqual(q.normalise({**payloads(), 'zai': {'data': {'limits': []}}})[1],
                          {'zai': 'ValueError: no gauge in the answer'})
         gauges, failed = q.normalise(answers)
-        self.assertEqual([g['plan'] for g in gauges], ['openai'])
+        self.assertEqual([g['plan'] for g in gauges], ['openai', 'deepseek'])
         self.assertEqual(set(failed), {'kimi', 'zai', 'minimax'})
         self.assertIn('HTTP 401', failed['kimi'])
 
@@ -107,14 +115,14 @@ class PlanQuotas(unittest.TestCase):
         answers = payloads()
         accounts = answers['openai']['codexUsage']['accounts']
         accounts.append({**accounts[0], 'slot': 2, 'weeklyUsedPercent': 7})
-        self.assertEqual([g['plan'] for g in q.normalise(answers)[0]][-2:], ['openai #1', 'openai #2'])
+        self.assertEqual([g['plan'] for g in q.normalise(answers)[0]][-3:-1], ['openai #1', 'openai #2'])
 
     def test_an_openai_account_without_its_reset_is_named_beside_the_one_that_answered(self):
         answers = payloads()
         accounts = answers['openai']['codexUsage']['accounts']
         accounts.append({**accounts[0], 'slot': 2, 'weeklyResetAt': None})
         gauges, failed = q.normalise(answers)
-        self.assertEqual([g['plan'] for g in gauges][-1], 'openai #1')
+        self.assertEqual([g['plan'] for g in gauges][-2:], ['openai #1', 'deepseek'])
         self.assertEqual(list(failed), ['openai #2'])
         code, text = self.run_main(answers)
         self.assertEqual(code, 1)
@@ -134,8 +142,9 @@ class PlanQuotas(unittest.TestCase):
             q.instant('2026-12-28T20:08:53')
 
     def test_the_pace_leads_to_a_wall(self):
-        pace, wall = q.outlook(rows((2, 40), (1, 50), (0, 60)), NOW, 3)
+        pace, wall, covered = q.outlook(rows((2, 40), (1, 50), (0, 60)), NOW, 3)
         self.assertAlmostEqual(pace, 10)
+        self.assertAlmostEqual(covered, 2)
         self.assertEqual(wall, NOW + dt.timedelta(hours=4))
 
     def test_the_pace_reads_the_window_running_now_and_the_last_hours_only(self):
@@ -149,9 +158,23 @@ class PlanQuotas(unittest.TestCase):
         self.assertAlmostEqual(q.outlook(rows((1, 50, 100), (0, 60, 100.0003)), NOW, 3)[0], 10)
 
     def test_a_short_or_flat_history_gives_no_wall(self):
-        self.assertEqual(q.outlook(rows((0, 60)), NOW, 3), (None, None))
-        self.assertEqual(q.outlook(rows((.2, 50), (0, 60)), NOW, 3), (None, None))
-        self.assertEqual(q.outlook(rows((1, 60), (0, 60)), NOW, 3), (0, None))
+        self.assertEqual(q.outlook(rows((0, 60)), NOW, 3), (None, None, None))
+        self.assertEqual(q.outlook(rows((.2, 50), (0, 60)), NOW, 3), (None, None, None))
+        self.assertEqual(q.outlook(rows((1, 60), (0, 60)), NOW, 3)[:2], (0, None))
+
+    def test_a_week_is_judged_on_a_day_and_five_hours_on_the_last_three(self):
+        def line(window, *points, hours=None):
+            history = [{**r, 'plan': 'p', 'window': window} for r in rows(*points)]
+            return q.render([{'plan': 'p', 'window': window, **{k: history[-1][k] for k in ('used', 'reset')}}],
+                            {}, history, NOW, hours).splitlines()[4]
+        # A burst two days ago, then a slow day that ends on three busy hours.
+        burst = ((48, 0), (24, 40), (3, 43), (0, 52))
+        for window in ('semaine', 'mois'):
+            self.assertIn('| 0.5 (sur 24 h) |', line(window, *burst))
+        self.assertIn('| 3.0 (sur 3 h) |', line('5 h', *burst))
+        self.assertIn('| 3.0 (sur 3 h) |', line('semaine', *burst, hours=3))
+        # A history younger than the day says how much of it was read.
+        self.assertIn('| 2.0 (sur 4 h) |', line('mois', (4, 60), (0, 68)))
 
     def test_the_reading_says_full_wall_or_holds(self):
         def say(used, pace, wall_h, reset_h=10):
@@ -169,28 +192,59 @@ class PlanQuotas(unittest.TestCase):
         self.assertEqual(q.early_resets(rows((2, 100, -1), (0, 0, 120))), [])
         self.assertEqual(q.early_resets(rows((2, 45), (0, 44))), [])   # one point down is rounding
 
+    def test_a_top_up_is_not_a_spend_and_older_readings_are_out(self):
+        history = balances((30, 900), (20, 100), (10, 90), (9, 590), (0, 570))
+        self.assertEqual(q.spent(history, NOW, 24), (30, 20))
+        self.assertEqual(q.spent(history, NOW, 40)[0], 830)
+
+    def test_the_month_comes_from_a_covered_day_only(self):
+        def table(*points, hours=3):
+            return q.render_spend(balances(*points), NOW, hours)[5:]
+        day = (NOW + dt.timedelta(days=5)).strftime('%d/%m')
+        self.assertEqual(table((24, 120), (3, 101), (0, 100)), [
+            '| 3 h | 1.00 $ | — | — |', f'| 24 h | 20.00 $ | 600 $ | {day} |', '| 168 h (relevés sur 24.0 h) | 20.00 $ | — | — |'])
+        self.assertEqual(table((12, 110), (3, 101), (0, 100))[1:], ['| 24 h (relevés sur 12.0 h) | 10.00 $ | — | — |'])
+        self.assertEqual(table((22.9, 110), (3, 101), (0, 100))[1], '| 24 h (relevés sur 22.9 h) | 10.00 $ | — | — |')
+        self.assertIn('| 24 h | 10.00 $ | 313 $ |', table((23, 110), (3, 101), (0, 100))[1])
+        self.assertEqual(table((24, 100), (0, 100), hours=24)[0], '| 24 h | 0.00 $ | — | — |')
+        self.assertEqual(len(table((24, 100), (0, 100), hours=24)), 2)
+
+    def test_a_hole_in_the_last_hours_does_not_hide_the_day(self):
+        table = q.render_spend(balances((24, 120), (4, 110), (0, 100)), NOW, 3)[5:]
+        day = (NOW + dt.timedelta(days=5)).strftime('%d/%m')
+        self.assertEqual(table, ['| 3 h (relevés sur 0.0 h) | — | — | — |', f'| 24 h | 20.00 $ | 600 $ | {day} |',
+                                 '| 168 h (relevés sur 24.0 h) | 20.00 $ | — | — |'])
+
+    def test_a_low_balance_is_said(self):
+        self.assertIn('SOLDE BAS', q.render_spend(balances((0, 59.99)), NOW, 3)[1])
+        self.assertNotIn('SOLDE BAS', q.render_spend(balances((0, 60)), NOW, 3)[1])
+
     def test_a_run_records_and_shows_what_the_history_knows(self):
         self.history.parent.mkdir()
         old = [{'ts': iso(-2), 'plan': 'kimi', 'window': 'semaine', 'used': 100.0, 'reset': iso(120)},
                {'ts': iso(-2), 'plan': 'minimax', 'window': 'semaine', 'used': 35.0, 'reset': iso(90)},
+               {'ts': iso(-2.5), 'plan': 'deepseek', 'window': 'solde', 'balance': 501.25},
                {'ts': iso(-300), 'plan': 'zai', 'window': '5 h', 'used': 100.0, 'reset': iso(500)}]
         self.history.write_text(''.join(json.dumps(r) + '\n' for r in old), encoding='utf-8')
         code, text = self.run_main(payloads())
         self.assertEqual(code, 0)
-        self.assertRegex(text, r'\| minimax \| semaine \| 45 % \| 5\.0 \|.*MUR vers')
+        self.assertRegex(text, r'\| minimax \| semaine \| 45 % \| 5\.0 \(sur 2 h\) \|.*MUR vers')
         self.assertIn('kimi, semaine : de 100 % à 0 %', text)
         self.assertNotIn('- zai', text)                                # older than the seven days shown
-        self.assertEqual(len(self.history.read_text(encoding='utf-8').splitlines()), 3 + 7)
+        self.assertIn('solde 500.00 $\n', text)
+        self.assertRegex(text, r'\| 3 h \| 1\.25 \$ \| — \| — \|\n\| 24 h \(relevés sur 2\.5 h\)')
+        self.assertNotIn('| deepseek |', text)                          # money has its own table
+        self.assertEqual(len(self.history.read_text(encoding='utf-8').splitlines()), 4 + 8)
 
     def test_a_torn_line_costs_itself_only(self):
         self.history.parent.mkdir()
         self.history.write_text('{"ts": "torn', encoding='utf-8')
         self.run_main(payloads())
-        self.assertEqual(len(q.load(self.history, NOW - dt.timedelta(days=1))), 7)
+        self.assertEqual(len(q.load(self.history, NOW - dt.timedelta(days=1))), 8)
 
     def test_no_record_leaves_no_trace_and_json_is_json(self):
         code, text = self.run_main(payloads(), '--no-record', '--json')
-        self.assertEqual((code, len(json.loads(text)['gauges'])), (0, 7))
+        self.assertEqual((code, len(json.loads(text)['gauges'])), (0, 8))
         self.assertFalse(self.history.exists())
 
     def test_the_exit_code_tells_a_silent_plan_from_a_missing_hub(self):

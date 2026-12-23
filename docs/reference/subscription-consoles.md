@@ -67,15 +67,18 @@ wall" in about three seconds, for z.ai, MiniMax, Kimi and OpenAI. The first thre
 API from inside the hub container, which already holds the keys: no key is printed or leaves it. OpenAI comes
 from the hub's `/health` (`codexUsage`).
 
-One line per plan and window: percent used, points per hour over the last three hours (`--hours`), the
-announced reset, and the reading: `MUR vers 18:40Z, 12 h avant la remise à zéro`, `tient jusqu'à la remise à
-zéro`, or `PLEIN`. Each run appends to `~/.claudish/plan-quotas.jsonl` (machine-local, never committed). Two
+One line per plan and window: percent used, points per hour, the announced reset, and the reading: `MUR vers
+18:40Z, 12 h avant la remise à zéro`, `tient jusqu'à la remise à zéro`, or `PLEIN`. Each run appends to
+`~/.claudish/plan-quotas.jsonl` (machine-local, never committed). Two
 things need that history:
 
 - **the pace**, which stops at the start of the running window and needs 20 minutes between two readings. The
   task `ClaudishPlanQuotas` therefore reads every 30 minutes; register it with
   `scripts/register-lane-board-task.ps1 -Script D:\dev\claudish\scripts\plan-quotas.py -TaskName
-  ClaudishPlanQuotas -EveryMinutes 30 -AtMinute 3`, `-WhatIf` first;
+  ClaudishPlanQuotas -EveryMinutes 30 -AtMinute 3`, `-WhatIf` first. **A week or a month is judged on the last
+  24 hours, a five-hour window on the last three** (`--hours` forces one width). Never divide the percentage by
+  the time since the reset: the average keeps an old burst alive (23/12, Anthropic: 2.1 points per hour since the
+  reset, 0.8 over the last six hours). The line says how many hours were really read: `0.9 (sur 24 h)`;
 - **a counter that went down before its announced reset**, listed for seven days: a gift from the provider, or
   a reset card. On 23/12 a plan's week was emptied five days early (#1938) and nothing said so.
 
@@ -83,8 +86,21 @@ Exit 1 names the plan that did not answer, or whose answer changed shape, down t
 (`openai #2`) while its neighbour is read; exit 2 means no hub here. An OpenAI percent without its reset is
 refused: a hub image older than #1858 reads the empty slot and says 0 %.
 
+**DeepSeek has no plan, so the same run reads its balance** (#1940) and shows it in a table of its own: dollars
+spent over the pace window, 24 h and 7 days, the month that rhythm leads to, and the day the balance reaches
+zero. The spend is the sum of the falls between two readings, so it holds every consumer of the account, those
+that never cross the hub included; `lane-saturation.py` says which seat. Four limits:
+
+- a rise is a top-up and counts for nothing, and what was spent between the two readings around it is lost;
+- the month and the zero date need the 24 h window filled. A window is filled when its first reading comes at most
+  one hour late (the task reads every half hour), so 23 h of readings is the least that extrapolates;
+- a window that is not filled says how many hours it holds. After a hole in the readings, the wider windows are
+  still shown; they are left out only when the whole history already fits in the narrower one;
+- the balance moves when DeepSeek bills, not at the call: two equal readings a few minutes apart prove nothing.
+
 What it does not see: Anthropic (no API for a subscription's gauge: the console stays the source), Qwen and
-Mistral, and OpenAI's five-hour window. The consoles below remain the reference for those, and for balances.
+Mistral, and OpenAI's five-hour window. The consoles below remain the reference for those, and for the other
+balances.
 
 ## The console profile
 
