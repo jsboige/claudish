@@ -5112,3 +5112,175 @@ describe("#1883 — a short rolling window never climbs the ladder", () => {
     expect(horizonMin()).toBe(30);
   });
 });
+
+// #1825 — the recovery-yield record's bounds, and its composition with the #1826
+// gap reset. The route pins Y1–Y4 (proxy-server-dwell-pin-route.test.ts) cover
+// the cooldown itself; these drive the module directly so the record can be
+// filled (513 sessions) at one instant and the eviction order read back through
+// the cooldown.
+describe("#1825 — the recovery-yield record is bounded (512 per role)", () => {
+  const ENV = {
+    CLAUDISH_FAILOVER_SONNET: "s0-ep@fake-s0>s1-ep@fake-s1",
+    CLAUDISH_FAILOVER_AUTO: "1",
+    CLAUDISH_FAILOVER_RECOVERY_GRACE_MS: "1",
+    CLAUDISH_FAILOVER_YIELD_COOLDOWN_MS: "3600000", // 1 h — the clock moves 11 min per batch
+  } as NodeJS.ProcessEnv;
+  const realNow = Date.now;
+  let clock = 1_000_000;
+
+  beforeEach(() => {
+    clock = 1_000_000;
+    Date.now = () => clock;
+    initFailover(ENV);
+  });
+  afterEach(() => {
+    Date.now = realNow;
+  });
+
+  /** Arm, pin every listed session at step 0, serve the nominal past the
+   * grace: each session the cooldown allows yields NOW, a few ms apart, in the
+   * order given. Returns each session's stepIndex: -1 = yielded (recorded),
+   * 0 = held by the cooldown (its record is still live). */
+  function yieldBatch(sessions: string[]): number[] {
+    expect(armFailover("sonnet", "wall")).toBe(true);
+    for (const s of sessions) {
+      expect(resolveFailoverTargetForSession("sonnet", s).stepIndex).toBe(0);
+    }
+    clock += 9 * 60_000; // one resolve renews the pin for a full dwell
+    for (const s of sessions) {
+      expect(resolveFailoverTargetForSession("sonnet", s).stepIndex).toBe(0);
+    }
+    clock += 2 * 60_000; // +11 min: the wall TTL (10 min) elapsed, the pins live (until +19)
+    onNominalSuccess("sonnet");
+    clock += 2; // past the 1 ms grace
+    const out = sessions.map((s) => {
+      const stepIndex = resolveFailoverTargetForSession("sonnet", s).stepIndex;
+      clock += 1;
+      return stepIndex;
+    });
+    // The first onNominalSuccess probed the expired wall (isFailoverActive →
+    // isBucketWalled), which records the disarm escalation AFTER the success
+    // cleared it — a second success clears it again, so the next batch arms
+    // for the base 10 min instead of the escalated 20.
+    onNominalSuccess("sonnet");
+    return out;
+  }
+
+  it("513 sessions: the oldest record is evicted at the cap, the rest stay held", () => {
+    const sessions = Array.from({ length: 513 }, (_, i) => `cap-${String(i).padStart(3, "0")}`);
+    expect(yieldBatch(sessions).every((i) => i === -1)).toBe(true); // 513 yields → 512 kept
+
+    // cap-512, recorded last, is still held; cap-000, the oldest, was evicted
+    // and yields again even inside the 1 h cooldown — its re-record evicts
+    // cap-001, now the oldest, while cap-512 stays.
+    expect(yieldBatch(["cap-512"])).toEqual([0]);
+    expect(yieldBatch(["cap-000"])).toEqual([-1]);
+    expect(yieldBatch(["cap-001"])).toEqual([-1]);
+    expect(yieldBatch(["cap-512"])).toEqual([0]);
+  });
+
+  it("a re-recorded session moves to the end of the eviction order — it is not the one evicted", () => {
+    expect(yieldBatch(["sess-A"])).toEqual([-1]); // recorded
+    clock += 3_600_000; // past A's 1 h cooldown
+    expect(yieldBatch(["sess-X", "sess-A"])).toEqual([-1, -1]); // X recorded, then A RE-recorded
+    const fillers = Array.from({ length: 510 }, (_, i) => `fill-${String(i).padStart(3, "0")}`);
+    expect(yieldBatch(fillers).every((i) => i === -1)).toBe(true); // 512 entries — at the cap
+    expect(yieldBatch(["sess-Z"])).toEqual([-1]); // the 513th → evicts the oldest entry
+
+    // With the refresh the oldest is sess-X (recorded before A's re-record) →
+    // evicted; sess-A stays on record → held by the cooldown. Without it A
+    // would still be first and be the one evicted: both expectations flip.
+    expect(yieldBatch(["sess-A"])).toEqual([0]);
+    expect(yieldBatch(["sess-X"])).toEqual([-1]);
+  });
+});
+
+describe("#1825 × #1826 — the cooldown covers a recovery yield after a gap reset", () => {
+  const ENV = {
+    CLAUDISH_FAILOVER_SONNET: "s0-ep@fake-s0>s1-ep@fake-s1>s2-ep@fake-s2",
+    CLAUDISH_FAILOVER_AUTO: "1",
+    CLAUDISH_FAILOVER_RECOVERY_GRACE_MS: "1",
+    CLAUDISH_FAILOVER_YIELD_COOLDOWN_MS: "3600000",
+  } as NodeJS.ProcessEnv;
+  const BUCKET = "glm-coding";
+  const realNow = Date.now;
+  let clock = 1_000_000;
+
+  beforeEach(() => {
+    clock = 1_000_000;
+    Date.now = () => clock;
+    initFailover(ENV);
+  });
+  afterEach(() => {
+    Date.now = realNow;
+  });
+
+  /** A first recorded yield for `session`: armed on BUCKET, pinned at step 0,
+   * the wall's TTL lapses, the nominal's recovery is served → the session
+   * yields to the nominal and is on record. Returns the instant of the yield. */
+  function firstYield(session: string): number {
+    expect(armFailover("sonnet", "walled", BUCKET)).toBe(true);
+    expect(resolveFailoverTargetForSession("sonnet", session, BUCKET).stepIndex).toBe(0);
+    clock += 9 * 60_000;
+    expect(resolveFailoverTargetForSession("sonnet", session, BUCKET).stepIndex).toBe(0); // renew
+    clock += 2 * 60_000; // +11 min: the wall TTL (10 min) elapsed
+    onNominalSuccess("sonnet", BUCKET);
+    clock += 2; // past the 1 ms grace
+    expect(resolveFailoverTargetForSession("sonnet", session, BUCKET).stepIndex).toBe(-1);
+    // Clears the disarm escalation the probe inside the first success recorded
+    // (isBucketWalled on the expired wall) — the next arm is a base-TTL wall.
+    onNominalSuccess("sonnet", BUCKET);
+    return clock;
+  }
+
+  it("a session that yielded less than one cooldown ago stays on its step after a gap reset; it yields once the cooldown elapses", () => {
+    const session = "sess-comp";
+    const recordedAt = firstYield(session);
+    expect(getSessionDwellPinForTests("sonnet", session)).toBeNull();
+
+    // The walled episode of #1826 in the same bucket: pinned at 0, walks to 1, then the PAYG tail.
+    expect(armFailover("sonnet", "walled", BUCKET)).toBe(true);
+    expect(resolveFailoverTargetForSession("sonnet", session, BUCKET).stepIndex).toBe(0);
+    markStepFailed("sonnet", 0, "step 0 walled");
+    expect(resolveFailoverTargetForSession("sonnet", session, BUCKET).stepIndex).toBe(1);
+    markStepFailed("sonnet", 1, "step 1 walled");
+    expect(resolveFailoverTargetForSession("sonnet", session, BUCKET).stepIndex).toBe(2);
+    expect(getSessionDwellPinForTests("sonnet", session)?.stepIndex).toBe(2);
+
+    // Ride the tail across the arm TTL (each resolve renews the pin) → the gap opens.
+    for (let i = 0; i < 3; i++) {
+      clock += 3 * 60_000;
+      expect(resolveFailoverTargetForSession("sonnet", session, BUCKET).stepIndex).toBe(2);
+    }
+    clock += 7 * 60_000 + 1_000; // +10 min: the arm TTL elapsed
+    onNominalSuccess("sonnet", "terra"); // a sibling bucket's success inside the gap → resetAllStepFailures
+    expect(armFailover("sonnet", "still refused", BUCKET)).toBe(true);
+    markStepFailed("sonnet", 0, "step 0 still walled");
+    clock += 2_000;
+    resetStepSuccess("sonnet", 1); // step 1's FIRST success since the gap → the #619 stamp lands (#1826)
+
+    // Past the grace the yield WOULD fire (#1826's own pin proves it) — the
+    // cooldown holds it: same instant, inside the 1 h window since recordedAt.
+    clock += 2;
+    expect(clock - recordedAt).toBeLessThan(3_600_000);
+    expect(resolveFailoverTargetForSession("sonnet", session, BUCKET).stepIndex).toBe(2);
+    expect(getSessionDwellPinForTests("sonnet", session)?.stepIndex).toBe(2);
+
+    // The pin stays live (renewed every 8 min) while the cooldown runs out.
+    for (;;) {
+      const next = clock + 8 * 60_000;
+      if (next - recordedAt >= 3_600_000) break;
+      clock = next;
+      expect(resolveFailoverTargetForSession("sonnet", session, BUCKET).stepIndex).toBe(2);
+    }
+    clock = recordedAt + 3_600_000; // the cooldown's edge — the pin (renewed) is still live
+    clock += 2;
+    // Re-armed (a yield re-resolves; the walk must be live), step 0 still down:
+    // the yield lands on the recovered step 1 and re-pins there.
+    markStepFailed("sonnet", 0, "step 0 still walled");
+    expect(armFailover("sonnet", "still refused", BUCKET)).toBe(true);
+    const back = resolveFailoverTargetForSession("sonnet", session, BUCKET);
+    expect(back.stepIndex).toBe(1);
+    expect(getSessionDwellPinForTests("sonnet", session)?.stepIndex).toBe(1);
+  });
+});
