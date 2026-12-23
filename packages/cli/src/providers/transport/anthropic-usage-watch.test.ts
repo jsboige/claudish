@@ -30,10 +30,13 @@ import {
 import {
   ANTHROPIC_USAGE_PREFIX,
   type AnthropicUsageCredentialHealth,
+  announcedWallResetFor,
   anthropicUsageCredentialDigest,
   anthropicUsageCredentialKeysForTests,
   anthropicUsageHealth,
+  nativeAnnouncedWallReset,
   nativeRefusalFields,
+  noteAnnouncedWallReset,
   observeAnthropicUsage,
   parseAnthropicUsageHeaders,
   recordAnthropicUsage,
@@ -681,5 +684,185 @@ describe("#1876 AC 5 — the observer never fails a request", () => {
     expect(() =>
       recordAnthropicUsage(reader(ANTHROPIC_USAGE_REFUSAL_5H_SYNTHETIC), DIGEST, REFUSED)
     ).not.toThrow();
+  });
+});
+
+// #1905 — the reset a native 429 announces, handed to the cascade loop. The
+// wall itself is failover.ts's (armFailover, #875 shorten only); what is pinned
+// here is the reading and the hand-off. Every refusal set below is SYNTHETIC:
+// no real 429 has been recorded.
+//
+// Mutations this block must kill:
+//   - read the other window's reset (AC 6) => "gives the 5 h reset, not the 7 d one";
+//   - the wall's reading diverges from the durable line's => "the same reading";
+//   - status check dropped => "any other status gives null";
+//   - a missing reset turned into a Date => "no reset ... gives null";
+//   - a note that names no reset keeps the old one => "clears the earlier note";
+//   - `undefined` turned into a Date => "nothing noted reads as undefined";
+//   - try/catch removed => "a reader that throws".
+describe("#1905 — the announced reset of a native 429", () => {
+  const FIVE_H_RESET = 1797926400; // 2026-12-22T08:00:00Z, the synthetic refusal's
+  const SEVEN_D_RESET = 1798160400; // 2026-12-25T01:00:00Z
+  const dateOf = (epochSeconds: number) => new Date(epochSeconds * 1000);
+  const newRequest = () => new Request("https://example.invalid/v1/messages", { method: "POST" });
+  const throwing = {
+    get: () => {
+      throw new Error("boom");
+    },
+  };
+  /** A synthetic refusal whose claim is the 7 d window: both resets differ. */
+  const REFUSAL_7D_SYNTHETIC: Record<string, string> = {
+    ...ANTHROPIC_USAGE_REFUSAL_5H_SYNTHETIC,
+    "anthropic-ratelimit-unified-representative-claim": "seven_day",
+    "anthropic-ratelimit-unified-reset": String(SEVEN_D_RESET),
+  };
+
+  describe("the reading (nativeAnnouncedWallReset)", () => {
+    test("a 429 whose claim is five_hour gives the 5 h reset, not the 7 d one", () => {
+      expect(
+        nativeAnnouncedWallReset(REFUSED, reader(ANTHROPIC_USAGE_REFUSAL_5H_SYNTHETIC))
+      ).toEqual(dateOf(FIVE_H_RESET));
+      expect(
+        nativeAnnouncedWallReset(
+          REFUSED,
+          reader(ANTHROPIC_USAGE_REFUSAL_5H_SYNTHETIC)
+        )!.toISOString()
+      ).toBe("2026-12-22T08:00:00.000Z");
+    });
+
+    test("a 429 whose claim is seven_day gives the 7 d reset, not the 5 h one", () => {
+      expect(nativeAnnouncedWallReset(REFUSED, reader(REFUSAL_7D_SYNTHETIC))).toEqual(
+        dateOf(SEVEN_D_RESET)
+      );
+    });
+
+    test("a 429 whose claim is a window with no gauge gives the top-level reset", () => {
+      expect(
+        nativeAnnouncedWallReset(REFUSED, reader(ANTHROPIC_USAGE_REFUSAL_OTHER_CLAIM_SYNTHETIC))
+      ).toEqual(dateOf(SEVEN_D_RESET));
+    });
+
+    test("without a claim, the window whose status says rejected names the reset", () => {
+      const headers: Record<string, string> = {
+        "anthropic-ratelimit-unified-5h-reset": String(FIVE_H_RESET),
+        "anthropic-ratelimit-unified-5h-status": "rejected",
+        "anthropic-ratelimit-unified-7d-reset": String(SEVEN_D_RESET),
+        "anthropic-ratelimit-unified-reset": String(SEVEN_D_RESET),
+      };
+      expect(nativeAnnouncedWallReset(REFUSED, reader(headers))).toEqual(dateOf(FIVE_H_RESET));
+    });
+
+    test("the wall's time and the durable line's reset are the same reading, on every set", () => {
+      const sets = [
+        ANTHROPIC_USAGE_REFUSAL_5H_SYNTHETIC,
+        REFUSAL_7D_SYNTHETIC,
+        ANTHROPIC_USAGE_REFUSAL_OTHER_CLAIM_SYNTHETIC,
+        ANTHROPIC_USAGE_BOTH_WINDOWS_SYNTHETIC,
+        ANTHROPIC_USAGE_RECORDED,
+        {},
+      ];
+      for (const set of sets) {
+        const line = nativeRefusalFields(REFUSED, reader(set)) as {
+          rateLimitResetAt: number | null;
+        };
+        const wall = nativeAnnouncedWallReset(REFUSED, reader(set));
+        if (line.rateLimitResetAt === null) expect(wall).toBeNull();
+        else expect(wall?.getTime()).toBe(line.rateLimitResetAt * 1000);
+      }
+    });
+
+    test("any other status gives null, whatever the headers say", () => {
+      expect(nativeAnnouncedWallReset(OK, reader(ANTHROPIC_USAGE_REFUSAL_5H_SYNTHETIC))).toBeNull();
+      expect(
+        nativeAnnouncedWallReset(402, reader(ANTHROPIC_USAGE_REFUSAL_5H_SYNTHETIC))
+      ).toBeNull();
+      expect(
+        nativeAnnouncedWallReset(503, reader(ANTHROPIC_USAGE_REFUSAL_5H_SYNTHETIC))
+      ).toBeNull();
+    });
+
+    test("a 429 without headers, or with gauges but no reset, gives null — never a Date", () => {
+      expect(nativeAnnouncedWallReset(REFUSED, reader({}))).toBeNull();
+      expect(
+        nativeAnnouncedWallReset(
+          REFUSED,
+          reader({ "anthropic-ratelimit-unified-5h-utilization": "1" })
+        )
+      ).toBeNull();
+      expect(
+        nativeAnnouncedWallReset(
+          REFUSED,
+          reader({ "anthropic-ratelimit-unified-representative-claim": "five_hour" })
+        )
+      ).toBeNull();
+    });
+
+    test("a reader that throws gives null, never a throw", () => {
+      expect(nativeAnnouncedWallReset(REFUSED, throwing)).toBeNull();
+      expect(nativeAnnouncedWallReset(REFUSED, { get: () => 42 as unknown as string })).toBeNull();
+    });
+  });
+
+  describe("the hand-off (noteAnnouncedWallReset / announcedWallResetFor)", () => {
+    test("a noted reset is read back on the same request object only", () => {
+      const request = newRequest();
+      noteAnnouncedWallReset(request, REFUSED, reader(ANTHROPIC_USAGE_REFUSAL_5H_SYNTHETIC));
+      expect(announcedWallResetFor(request)).toEqual(dateOf(FIVE_H_RESET));
+      expect(announcedWallResetFor(newRequest())).toBeUndefined();
+    });
+
+    test("nothing noted reads as undefined — never a Date, never a throw", () => {
+      expect(announcedWallResetFor(newRequest())).toBeUndefined();
+      expect(announcedWallResetFor(undefined)).toBeUndefined();
+      expect(announcedWallResetFor(null)).toBeUndefined();
+      expect(announcedWallResetFor(42 as unknown as object)).toBeUndefined();
+    });
+
+    test("a refusal that names no reset clears the earlier note of the same request", () => {
+      const request = newRequest();
+      noteAnnouncedWallReset(request, REFUSED, reader(ANTHROPIC_USAGE_REFUSAL_5H_SYNTHETIC));
+      expect(announcedWallResetFor(request)).toBeDefined();
+      noteAnnouncedWallReset(request, REFUSED, reader({}));
+      expect(announcedWallResetFor(request)).toBeUndefined();
+    });
+
+    test("a served answer clears the note too: a 200 after the refusal is not a refusal", () => {
+      const request = newRequest();
+      noteAnnouncedWallReset(request, REFUSED, reader(ANTHROPIC_USAGE_REFUSAL_5H_SYNTHETIC));
+      noteAnnouncedWallReset(request, OK, reader(ANTHROPIC_USAGE_REFUSAL_5H_SYNTHETIC));
+      expect(announcedWallResetFor(request)).toBeUndefined();
+    });
+
+    test("a later refusal's reset replaces the earlier one: each arm reads its own refusal", () => {
+      const request = newRequest();
+      noteAnnouncedWallReset(request, REFUSED, reader(ANTHROPIC_USAGE_REFUSAL_5H_SYNTHETIC));
+      noteAnnouncedWallReset(request, REFUSED, reader(REFUSAL_7D_SYNTHETIC));
+      expect(announcedWallResetFor(request)).toEqual(dateOf(SEVEN_D_RESET));
+    });
+
+    test("a reader that throws never propagates, and the note then reads as none", () => {
+      const request = newRequest();
+      noteAnnouncedWallReset(request, REFUSED, reader(ANTHROPIC_USAGE_REFUSAL_5H_SYNTHETIC));
+      expect(() => noteAnnouncedWallReset(request, REFUSED, throwing)).not.toThrow();
+      expect(announcedWallResetFor(request)).toBeUndefined();
+    });
+
+    test("a request that is not an object is ignored, and never throws", () => {
+      const refused = reader(ANTHROPIC_USAGE_REFUSAL_5H_SYNTHETIC);
+      expect(() => noteAnnouncedWallReset(undefined, REFUSED, refused)).not.toThrow();
+      expect(() => noteAnnouncedWallReset(null, REFUSED, refused)).not.toThrow();
+      expect(() => noteAnnouncedWallReset(42 as unknown as object, REFUSED, refused)).not.toThrow();
+      expect(() =>
+        noteAnnouncedWallReset("req" as unknown as object, REFUSED, refused)
+      ).not.toThrow();
+    });
+
+    test("the hand-off writes no line and no /health field of its own", () => {
+      const { lines } = captured();
+      const request = newRequest();
+      noteAnnouncedWallReset(request, REFUSED, reader(ANTHROPIC_USAGE_REFUSAL_5H_SYNTHETIC));
+      expect(lines).toEqual([]);
+      expect(anthropicUsageHealth()).toEqual({ credentials: [] });
+    });
   });
 });

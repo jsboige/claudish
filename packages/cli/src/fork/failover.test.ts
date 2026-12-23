@@ -2457,6 +2457,205 @@ describe("#875 — the bucket wall lifts at the announced reset", () => {
   });
 });
 
+// #1905 — a refusal can announce its reset somewhere its body does not say. A
+// native 429 keeps it in its `anthropic-ratelimit-*` headers, and
+// parseResetAtFromBody answers undefined for Anthropic's cap body. Measured
+// 22/12 (from #1876): five blind probes (06:10, 06:40, 07:20, 08:00, 08:50Z)
+// for a window that reopened at 08:57Z. The announced reset now reaches the
+// wall as onNominalRefusal's last argument; armFailover applies the #875 rule
+// to it — shorten only, never lengthen.
+describe("#1905 — a reset announced outside the body bounds the wall", () => {
+  const ENV = {
+    CLAUDISH_FAILOVER_OPUS: "ds@deepseek-v4-flash",
+    CLAUDISH_FAILOVER_OPUS_LABEL: "DeepSeek",
+    CLAUDISH_FAILOVER_AUTO: "1",
+    CLAUDISH_FAILOVER_ARM_AFTER: "1",
+  } as NodeJS.ProcessEnv;
+  // The 22/12 native cap body: it names no reset.
+  const NATIVE_CAP = JSON.stringify({
+    type: "error",
+    error: {
+      type: "rate_limit_error",
+      message: "This request would exceed your account's rate limit. Please try again later.",
+    },
+  });
+  const BUCKET = nativeBucketFor("claude-opus-5");
+  // The 22/12 episode's last rung: armed 08:40Z on the 40-min rung.
+  const AT_ARM = Date.UTC(2026, 11, 22, 8, 40, 0);
+  const WINDOW_RESET = Date.UTC(2026, 11, 22, 8, 57, 0);
+  const sec = (n: number) => n * 1000;
+  const min = (n: number) => n * 60 * 1000;
+
+  const realNow = Date.now;
+  let clock = 0;
+
+  beforeEach(() => {
+    Date.now = () => clock;
+  });
+  afterEach(() => {
+    Date.now = realNow;
+  });
+
+  /** Two reset-less disarms, so the next arm sits on the 40-min rung, landing at AT_ARM. */
+  function escalateToTopRung(): void {
+    clock = AT_ARM - min(32);
+    expect(armFailover("opus", "wall", BUCKET)).toBe(true); // 10 min
+    clock += min(11);
+    expect(isFailoverActive("opus", BUCKET)).toBe(false); // disarm #1
+    expect(armFailover("opus", "still walled", BUCKET)).toBe(true); // 20 min
+    clock += min(21);
+    expect(isFailoverActive("opus", BUCKET)).toBe(false); // disarm #2 — now at AT_ARM
+  }
+
+  const refuse = (announced?: Date, body: string = NATIVE_CAP) =>
+    onNominalRefusal("opus", "HTTP 429 from claude-opus-5", null, body, BUCKET, announced);
+
+  const captureStderr = (fn: () => void): string[] => {
+    const lines: string[] = [];
+    const realWrite = process.stderr.write.bind(process.stderr);
+    type StderrWrite = typeof process.stderr.write;
+    const writer = process.stderr as unknown as { write: StderrWrite };
+    writer.write = ((chunk: string | Uint8Array) => {
+      lines.push(String(chunk));
+      return true;
+    }) as StderrWrite;
+    try {
+      fn();
+    } finally {
+      writer.write = realWrite;
+    }
+    return lines;
+  };
+
+  it("the cap body names no reset: the wall had nothing to read before", () => {
+    expect(isQuotaExhaustion(429, NATIVE_CAP)).toBe(true);
+    expect(parseResetAtFromBody(NATIVE_CAP)).toBeUndefined();
+  });
+
+  it("the measured case in native dress: reset 17 min ahead on the 40-min rung → lifts at reset + 30 s, not at 09:20", () => {
+    initFailover({ ...ENV });
+    escalateToTopRung();
+    expect(refuse(new Date(WINDOW_RESET)).outcome).toBe("armed");
+    clock = WINDOW_RESET + sec(29);
+    expect(isFailoverActive("opus", BUCKET)).toBe(true);
+    clock += sec(2); // 08:57:31Z — the rung would have benched the nominal until 09:20Z
+    expect(isFailoverActive("opus", BUCKET)).toBe(false);
+  });
+
+  it("the wall is the bucket's, as before: the native bucket is walled, no other is", () => {
+    initFailover({ ...ENV });
+    clock = AT_ARM;
+    expect(refuse(new Date(clock + min(4))).outcome).toBe("armed");
+    expect(isBucketWalled(BUCKET)).toBe(true);
+    expect(isBucketWalled("*")).toBe(false); // the role-wide bucket is untouched
+    expect(isFailoverActive("opus", BUCKET)).toBe(true);
+    expect(isFailoverActive("opus", nativeBucketFor("claude-sonnet-5"))).toBe(false); // another nominal's meter
+  });
+
+  it("a reset further off than the rung never LENGTHENS the wall", () => {
+    initFailover({ ...ENV });
+    clock = AT_ARM;
+    expect(refuse(new Date(clock + min(120))).outcome).toBe("armed");
+    clock += min(9) + sec(59);
+    expect(isFailoverActive("opus", BUCKET)).toBe(true);
+    clock += sec(2); // the 10-min rung's early probe is kept
+    expect(isFailoverActive("opus", BUCKET)).toBe(false);
+  });
+
+  it("a reset already PAST leaves the ladder (no 30-s re-probe loop)", () => {
+    initFailover({ ...ENV });
+    clock = AT_ARM;
+    expect(refuse(new Date(clock - min(1))).outcome).toBe("armed");
+    clock += min(9) + sec(59);
+    expect(isFailoverActive("opus", BUCKET)).toBe(true);
+    clock += sec(2);
+    expect(isFailoverActive("opus", BUCKET)).toBe(false);
+  });
+
+  it("body first: a body that names a reset keeps today's reading — the announced one is not read", () => {
+    initFailover({ ...ENV });
+    // The body's form carries no year: both the clock and the body take the real one.
+    const year = new Date().getUTCFullYear();
+    clock = Date.UTC(year, 10, 5, 10, 33, 4);
+    const body = JSON.stringify({ error: { message: "The quota will reset at 11-05 10:35:00 UTC" } });
+    const bodyReset = parseResetAtFromBody(body)!.getTime();
+    const announced = new Date(clock + min(9)); // 10:42:04 — not before the body's 10:35:00
+    expect(announced.getTime()).toBeGreaterThan(bodyReset);
+    expect(refuse(announced, body).outcome).toBe("armed");
+    clock = bodyReset + sec(29);
+    expect(isFailoverActive("opus", BUCKET)).toBe(true);
+    clock += sec(2); // lifted at the BODY's reset + 30 s
+    expect(isFailoverActive("opus", BUCKET)).toBe(false);
+  });
+
+  it("no announced reset: the ladder, exactly as before (omitted and undefined alike)", () => {
+    initFailover({ ...ENV });
+    clock = AT_ARM;
+    expect(refuse().outcome).toBe("armed");
+    clock += min(9) + sec(59);
+    expect(isFailoverActive("opus", BUCKET)).toBe(true);
+    clock += sec(2);
+    expect(isFailoverActive("opus", BUCKET)).toBe(false);
+    // A fresh episode for the explicit `undefined`: the same ladder.
+    initFailover({ ...ENV });
+    clock = AT_ARM;
+    expect(refuse(undefined).outcome).toBe("armed");
+    clock += min(9) + sec(59);
+    expect(isFailoverActive("opus", BUCKET)).toBe(true);
+    clock += sec(2);
+    expect(isFailoverActive("opus", BUCKET)).toBe(false);
+  });
+
+  it("the #875 kill switch covers the announced reset: ladder only", () => {
+    initFailover({ ...ENV, CLAUDISH_FAILOVER_WALL_TTL_FROM_RESET: "0" } as NodeJS.ProcessEnv);
+    escalateToTopRung();
+    expect(refuse(new Date(WINDOW_RESET)).outcome).toBe("armed");
+    clock = WINDOW_RESET + sec(31);
+    expect(isFailoverActive("opus", BUCKET)).toBe(true); // the whole 40-min rung
+  });
+
+  it("the ARMED line names the announced reset and the rung it cut", () => {
+    initFailover({ ...ENV });
+    escalateToTopRung();
+    const lines = captureStderr(() => {
+      expect(refuse(new Date(WINDOW_RESET)).outcome).toBe("armed");
+    });
+    const armed = lines.filter((l) => l.includes("[Failover] ARMED bucket"));
+    expect(armed).toHaveLength(1);
+    expect(armed[0]).toContain(`lifts at the announced reset ${new Date(WINDOW_RESET).toISOString()} + 30s`);
+    expect(armed[0]).toContain("ladder step was 40min");
+  });
+
+  it("a reset further off leaves no `lifts at` on the ARMED line", () => {
+    initFailover({ ...ENV });
+    clock = AT_ARM;
+    const lines = captureStderr(() => {
+      expect(refuse(new Date(clock + min(120))).outcome).toBe("armed");
+    });
+    expect(lines.filter((l) => l.includes("lifts at the announced reset"))).toEqual([]);
+  });
+
+  it("a burst is still a burst: a short retry-after never arms, announced reset or not", () => {
+    initFailover({ ...ENV });
+    clock = AT_ARM;
+    const v = onNominalRefusal("opus", "HTTP 429", "30", NATIVE_CAP, BUCKET, new Date(clock + min(4)));
+    expect(v.outcome).toBe("burst");
+    expect(isFailoverActive("opus", BUCKET)).toBe(false);
+  });
+
+  it("under ARM_AFTER=2 the refusal that ARMS is the one whose reset is read", () => {
+    initFailover({ ...ENV, CLAUDISH_FAILOVER_ARM_AFTER: "2" } as NodeJS.ProcessEnv);
+    clock = AT_ARM;
+    // First qualifying refusal: grace. Its reset must not leak into the arm.
+    expect(refuse(new Date(clock + min(2))).outcome).toBe("grace");
+    expect(refuse(new Date(clock + min(6))).outcome).toBe("armed");
+    clock += min(6) + sec(29);
+    expect(isFailoverActive("opus", BUCKET)).toBe(true);
+    clock += sec(2);
+    expect(isFailoverActive("opus", BUCKET)).toBe(false);
+  });
+});
+
 // #91 point 4 — per-session dwell. Every provider switch re-colds the prompt
 // cache at BOTH ends; the role-level dampers (points 1-3) bound how often
 // switches happen, this bounds how often ONE CONVERSATION rides them: a session

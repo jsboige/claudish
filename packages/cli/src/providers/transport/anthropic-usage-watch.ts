@@ -14,8 +14,10 @@
  * headers already on the wire, keeps the last reading per credential in
  * memory, writes one `[AnthropicUsage]` line when a window crosses 50 / 80 /
  * 95 % and one per native 429 naming the window. It decides nothing: no
- * route, no refusal, no skip, no mark. Point 6 of the issue (shorten a wall
- * on the announced reset, #875) is NOT here — left to a second pull request.
+ * route, no refusal, no skip, no mark, no TTL. The one thing it hands on is
+ * the reset a native 429 announces (#1905): the native handler notes it on
+ * the request, the cascade loop reads it, and `armFailover` alone decides
+ * whether it shortens the wall (#875).
  *
  * Five rules, each pinned in anthropic-usage-watch.test.ts:
  *   - keyed by a DIGEST of the credential the native handler authenticates
@@ -259,6 +261,58 @@ export function nativeRefusalFields(
   } catch {
     return UNKNOWN_REFUSAL;
   }
+}
+
+/**
+ * #1905 — the reset a native 429 announces for the window that refused, as
+ * the time the wall may lift at (`armFailover`'s `resetAt`, #875: shorten
+ * only). The same reading as `rateLimitResetAt` on the durable line, so the
+ * line and the wall never disagree. null for any other status, for a refusal
+ * whose headers carry no reset, for a reader that throws: the caller then
+ * arms on the ladder, exactly as before.
+ */
+export function nativeAnnouncedWallReset(httpStatus: number, response: HeaderReader): Date | null {
+  if (httpStatus !== NATIVE_REFUSAL_STATUS) return null;
+  try {
+    const epochSeconds = refusalResetAt(parseAnthropicUsageHeaders(response));
+    return epochSeconds === null ? null : new Date(epochSeconds * 1000);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * #1905 — the hand-off between the native handler, which sees the headers,
+ * and the cascade loop, which arms the wall: a `WeakMap` on the request's own
+ * `Request` object (the pattern of `servedStepRecords` in failover.ts).
+ *
+ * Nothing rides the response — no header, no body, no log line: the answer
+ * to the client stays byte for byte the upstream's — and the entry dies with
+ * the request. A refusal that announces no reset CLEARS an earlier note of
+ * the same request (its pin may have been restored and the body resent):
+ * every arm reads its own refusal. Never throws.
+ */
+const announcedWallResets = new WeakMap<object, Date>();
+
+export function noteAnnouncedWallReset(
+  request: object | null | undefined,
+  httpStatus: number,
+  response: HeaderReader
+): void {
+  if (request === null || request === undefined || typeof request !== "object") return;
+  try {
+    const resetAt = nativeAnnouncedWallReset(httpStatus, response);
+    if (resetAt) announcedWallResets.set(request, resetAt);
+    else announcedWallResets.delete(request);
+  } catch {
+    // fail-open: the wall arms on the ladder
+  }
+}
+
+/** #1905 — the reset this request's native refusal announced; `undefined` when none did. */
+export function announcedWallResetFor(request: object | null | undefined): Date | undefined {
+  if (request === null || request === undefined || typeof request !== "object") return undefined;
+  return announcedWallResets.get(request);
 }
 
 interface WindowState {

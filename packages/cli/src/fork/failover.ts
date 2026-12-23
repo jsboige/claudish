@@ -2587,13 +2587,21 @@ function armRefusalCause(role: FailoverRole, bucket: string): string {
  *     the caller surfaces the 429 (the client ladder retries; a nominal
  *     success clears the run via onNominalSuccess);
  *  4. threshold met → armFailover fires, "armed".
+ *
+ * `announcedReset` (#1905) is a lift time the refusal carried somewhere the
+ * body does not say — a native 429 keeps it in its `anthropic-ratelimit-*`
+ * headers, and `parseResetAtFromBody` reads bodies. The body stays first: the
+ * announced reset is read only when the body names none, so every provider
+ * that announces in its body arms exactly as before. `armFailover` applies
+ * the #875 rule to either: shorten only, never lengthen.
  */
 export function onNominalRefusal(
   role: FailoverRole,
   reason: string,
   retryAfterHeader: string | null,
   errBody: string,
-  bucket: string = LEGACY_ROLE_WIDE_BUCKET
+  bucket: string = LEGACY_ROLE_WIDE_BUCKET,
+  announcedReset?: Date
 ): NominalRefusalVerdict {
   if (isFailoverActive(role, bucket)) return { outcome: "armed" };
   const burst = burstRetryAfterMs(retryAfterHeader, errBody);
@@ -2608,7 +2616,9 @@ export function onNominalRefusal(
   if (count >= armAfterRefusals) {
     nominalRefusals.delete(bucket);
     // #875: the refusal's own announced reset bounds the wall (shorten only).
-    if (armFailover(role, reason, bucket, parseResetAtFromBody(errBody))) return { outcome: "armed" };
+    if (armFailover(role, reason, bucket, parseResetAtFromBody(errBody) ?? announcedReset)) {
+      return { outcome: "armed" };
+    }
     // autoArmEnabled off or unconfigured rule: behave like the old call site —
     // not armed, not active, the caller surfaces the raw response.
     //
