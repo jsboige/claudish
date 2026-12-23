@@ -200,7 +200,7 @@ window). On those 66:
   - **the cap was reached** — 8 (12.1 %) end on `max_tokens` with no text and no tool call; the
     whole output went to reasoning (17 128–36 742 reasoning chars; `max_tokens` 4 096, 6 400 or
     8 000). On this ingress the client sees `finish_reason: "length"` and `content: null` — the
-    shape described in §Response translators above;
+    shape described in §Response translators below;
   - **`end_turn` with `output_tokens: 0`** — 38 (57.6 %) end `end_turn` after a thinking block
     only, no text, no tool call, and the provider's own usage reports `output_tokens: 0` (at
     `message_start` and `message_delta`), after 413–26 566 reasoning chars (median 7 030). Here
