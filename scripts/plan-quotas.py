@@ -59,12 +59,15 @@ const PLANS = [
 
 
 def instant(value):
-    """A provider's reset time as an aware datetime: ISO text, or epoch seconds or milliseconds."""
+    """A provider's reset time in UTC, whatever zone it was written in: ISO text, or epoch seconds or milliseconds."""
     if isinstance(value, bool) or value in (None, ''):
         return None
     if isinstance(value, (int, float)):
         return dt.datetime.fromtimestamp(value / 1000 if value > 1e11 else value, UTC)
-    return dt.datetime.fromisoformat(value)
+    moment = dt.datetime.fromisoformat(value)
+    if moment.tzinfo is None:
+        raise ValueError(f'no time zone in {value!r}')
+    return moment.astimezone(UTC)
 
 
 def percent(value):
@@ -113,14 +116,13 @@ def read_openai(health):
     accounts = (health.get('codexUsage') or {}).get('accounts') or []
     found = []
     for account in accounts:
+        name = 'openai' if len(accounts) == 1 else f"openai #{account['slot']}"
         # No reset beside the percent: the hub read the empty slot and says 0 % whatever the week is (#1857).
         if account.get('weeklyUsedPercent') is None or account.get('weeklyResetAt') is None:
+            found.append({'plan': name, 'error': '/health publishes no weekly reading with its reset'})
             continue
-        name = 'openai' if len(accounts) == 1 else f"openai #{account['slot']}"
         found.append(dict(gauge(name, 'semaine', percent(account['weeklyUsedPercent']), account.get('weeklyResetAt')),
                           seen=instant(account.get('observedAtMs')).strftime('%Y-%m-%dT%H:%M:%SZ')))
-    if not found:
-        raise ValueError('/health publishes no weekly reading with its reset')
     return found
 
 
@@ -160,7 +162,11 @@ def normalise(answers):
             got = reader(answer)
             if not got:
                 raise ValueError('no gauge in the answer')
-            gauges += got
+            for one in got:
+                if 'error' in one:          # one account of a plan can fail while its neighbour answers
+                    failed[one['plan']] = one['error']
+                else:
+                    gauges.append(one)
         except (KeyError, TypeError, ValueError, AttributeError, StopIteration, ZeroDivisionError, OSError) as error:
             failed[plan] = f'{type(error).__name__}: {error}'[:160]
     return gauges, failed

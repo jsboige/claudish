@@ -97,6 +97,18 @@ class PlanQuotas(unittest.TestCase):
         accounts.append({**accounts[0], 'slot': 2, 'weeklyUsedPercent': 7})
         self.assertEqual([g['plan'] for g in q.normalise(answers)[0]][-2:], ['openai #1', 'openai #2'])
 
+    def test_an_openai_account_without_its_reset_is_named_beside_the_one_that_answered(self):
+        answers = payloads()
+        accounts = answers['openai']['codexUsage']['accounts']
+        accounts.append({**accounts[0], 'slot': 2, 'weeklyResetAt': None})
+        gauges, failed = q.normalise(answers)
+        self.assertEqual([g['plan'] for g in gauges][-1], 'openai #1')
+        self.assertEqual(list(failed), ['openai #2'])
+        code, text = self.run_main(answers)
+        self.assertEqual(code, 1)
+        self.assertIn('| openai #2 | — | — | — | — | **NON LU**', text)
+        self.assertEqual(q.normalise({**payloads(), 'openai': {}})[1], {'openai': 'ValueError: no gauge in the answer'})
+
     def test_instants_in_every_form_the_providers_use(self):
         expected = dt.datetime(2026, 12, 28, 20, 8, 53, tzinfo=dt.timezone.utc)
         for value in ('2026-12-28T20:08:53Z', '2026-12-28T21:08:53+01:00', expected.timestamp(),
@@ -104,6 +116,10 @@ class PlanQuotas(unittest.TestCase):
             self.assertEqual(q.instant(value), expected, value)
         self.assertEqual(q.instant('2026-12-28T20:08:53.184733123Z').microsecond, 184733)
         self.assertIsNone(q.instant(None))
+        # Two aware datetimes are equal across zones, so only the text shows a zone that was not converted.
+        self.assertEqual(q.gauge('kimi', 'mois', 1, '2026-12-28T21:08:53+01:00')['reset'], '2026-12-28T20:08:53Z')
+        with self.assertRaises(ValueError):
+            q.instant('2026-12-28T20:08:53')
 
     def test_the_pace_leads_to_a_wall(self):
         pace, wall = q.outlook(rows((2, 40), (1, 50), (0, 60)), NOW, 3)

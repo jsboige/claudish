@@ -79,8 +79,9 @@ things need that history:
 - **a counter that went down before its announced reset**, listed for seven days: a gift from the provider, or
   a reset card. On 23/12 a plan's week was emptied five days early (#1938) and nothing said so.
 
-Exit 1 names the plan that did not answer, or whose answer changed shape; exit 2 means no hub here. An OpenAI
-percent without its reset is refused: a hub image older than #1858 reads the empty slot and says 0 %.
+Exit 1 names the plan that did not answer, or whose answer changed shape, down to the one OpenAI account
+(`openai #2`) while its neighbour is read; exit 2 means no hub here. An OpenAI percent without its reset is
+refused: a hub image older than #1858 reads the empty slot and says 0 %.
 
 What it does not see: Anthropic (no API for a subscription's gauge: the console stays the source), Qwen and
 Mistral, and OpenAI's five-hour window. The consoles below remain the reference for those, and for balances.
