@@ -122,7 +122,7 @@ class PlanQuotas(unittest.TestCase):
         accounts = answers['openai']['codexUsage']['accounts']
         accounts.append({**accounts[0], 'slot': 2, 'weeklyResetAt': None})
         gauges, failed = q.normalise(answers)
-        self.assertEqual([g['plan'] for g in gauges][-1], 'openai #1')
+        self.assertEqual([g['plan'] for g in gauges][-2:], ['openai #1', 'deepseek'])
         self.assertEqual(list(failed), ['openai #2'])
         code, text = self.run_main(answers)
         self.assertEqual(code, 1)
