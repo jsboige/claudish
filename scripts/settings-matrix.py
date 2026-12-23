@@ -47,7 +47,7 @@ import subprocess
 
 DEFAULT_MACHINES = [
     "myia-ai-01", "myia-po-2023", "myia-po-2024", "myia-po-2025",
-    "myia-po-2027", "myia-po-2028", "myia-web1", "myia-web2",
+    "myia-po-2026", "myia-po-2027", "myia-po-2028", "myia-web1", "myia-web2",
 ]
 # A present, non-empty value here makes the client send a credential of its own
 # choosing instead of its Anthropic login: the #296 shape-B class (po-2028, 20/10).
@@ -63,8 +63,11 @@ CREDENTIAL_KEYS = ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN")
 # accompagné celle des coûts"). The value is `<<preserve-local>>` in the global
 # canon, so Deploy does not carry it: each seat edits its own file, and this
 # flag is how a seat still on 250000 / 330000 gets seen.
+# Raised on 23/12 to 240000, ai-01 unchanged (user 05:02Z, after editing the
+# seats: "C'est bon ai-01 reste a 300k, et tous les autres sont allignes a
+# 240k x 95%") -- fewer condensations in a loop, still under 262 144.
 CANON = {
-    "env.CLAUDE_CODE_AUTO_COMPACT_WINDOW": {"*": "230000", "myia-ai-01": "300000"},
+    "env.CLAUDE_CODE_AUTO_COMPACT_WINDOW": {"*": "240000", "myia-ai-01": "300000"},
 }
 # Values compared across the fleet; any divergence is listed.
 COMPARED = (
