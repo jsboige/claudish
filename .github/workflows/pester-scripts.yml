@@ -11,6 +11,15 @@
 # scripts/lib/**), package.json (the test:scripts* entries live there) and this
 # workflow file. A packages/cli-only PR does not pay for a Pester run.
 #
+# Python files are taken back out (`!scripts/**/*.py`, AFTER `scripts/**`: the
+# last matching pattern wins). No Pester file runs one - the interpreter is a stub
+# wherever a script calls Python - and `scripts-tests` in test.yml owns them.
+# One is put back, `lane-matrix.py`: on main, compress-captures.ps1 looks for it on
+# disk, so renaming it must run the suite. That lookup is not ported to v15 yet: the
+# line guards nothing here until it is, and is kept so that the port needs no CI edit.
+# Measured on main on 23/12: 457 of 1730 hosted-runner minutes over 3 h, jobs waiting
+# 50-65 min, and 147 of 280 runs of the 14 days before had no other file to test.
+#
 # The matrix axis names the INTERPRETER; steps pick their lane via
 # `if: matrix.shell == ...` with a LITERAL `shell:` — the matrix context is
 # not available in `shell:` itself (GitHub context-availability table), which
@@ -25,12 +34,16 @@ on:
   pull_request:
     paths:
       - 'scripts/**'
+      - '!scripts/**/*.py'
+      - 'scripts/lane-matrix.py'
       - 'package.json'
       - '.github/workflows/pester-scripts.yml'
   push:
     branches: [main]
     paths:
       - 'scripts/**'
+      - '!scripts/**/*.py'
+      - 'scripts/lane-matrix.py'
       - 'package.json'
       - '.github/workflows/pester-scripts.yml'
   workflow_dispatch:
