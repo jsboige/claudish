@@ -14,7 +14,7 @@ from unittest import mock
 spec = importlib.util.spec_from_file_location('plan_quotas', Path(__file__).resolve().parents[1] / 'plan-quotas.py')
 q = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(q)
-NOW = dt.datetime.now(dt.timezone.utc).replace(microsecond=0)
+NOW = None  # setUp: the run reads the real clock, and the suite can reach a test minutes after the import
 
 
 def iso(hours):
@@ -51,6 +51,8 @@ def rows(*points, plan='kimi', window='semaine', reset=100):
 
 class PlanQuotas(unittest.TestCase):
     def setUp(self):
+        global NOW
+        NOW = dt.datetime.now(dt.timezone.utc).replace(microsecond=0)
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.history = Path(temp.name) / 'sub/quotas.jsonl'
