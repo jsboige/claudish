@@ -338,6 +338,10 @@ describe("#1124 — a WALK-MARK bench survives the nominal's recovery", () => {
 // (`earliestWalledReprobeAt`), because that is what an operator reads: the
 // readers themselves adjudicate servability by TTL at read time, so
 // servability alone cannot see the count.
+//
+// Since #1826 the horizon can no longer tell a record KEPT whole from one erased
+// with its count kept (`erasedCount`): (1b) and (4) below read the record itself
+// (#1913).
 describe("#1631 — a WALK-MARK bench climbs its ladder", () => {
   const realNow = Date.now;
   let clock = 1_000_000;
