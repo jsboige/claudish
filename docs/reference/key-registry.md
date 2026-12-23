@@ -21,4 +21,6 @@ One JSON file in the shared folder, beside the vault: `claudish-keys/registry.js
 
 After a change of `inboundKeys`, run it with `--record`: it writes the scope and the fingerprint, drops the keys the hub no longer has, and keeps the four fields a person fills in. It then names those still empty.
 
+**Never pass a key value as an argument.** The tool takes two paths and one switch; anything else is refused by the argument parser, which repeats it on the screen. The names of the keys, their models and their concurrency are printed as they are: never put a value in a name.
+
 What it does not see: whether a consumer uses its key. That is the `inbound_key` field of the usage ledger (`docs/reference/usage-ledger.md`). A key whose value comes from the container's environment, and not from the config, is recorded as such, without a fingerprint.
