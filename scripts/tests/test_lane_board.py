@@ -452,5 +452,87 @@ class BoardTests(unittest.TestCase):
         self.assertEqual(set(seats),{'m:(workspace illisible: .tmp)','m:?abc','m:wt-9 (worktree?)'})
         self.assertEqual(seats['m:wt-9 (worktree?)']['declared']['verdict'],'match')
 
+    @staticmethod
+    def _post(ts, author, content):
+        return f'### [{ts}] {author}\n[msg: {author}:ic-test]\n[tags: DONE]\n\n{content}\n\n---\n\n'
+
+    @staticmethod
+    def _dashboards(tmp, files):
+        root = Path(tmp) / 'dashboards'
+        for rel, text in files.items():
+            p = root / rel
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(text, encoding='utf-8')
+        return root
+
+    def test_handover_post_reads_as_off_for_handover_not_silent(self):
+        # #1762: myia-po-2026:CoursIA-3 went off 22/12 18:09Z on the handover the user asked for; its
+        # last dashboard post is [HANDOVER][DONE] at 21:22:18Z, and the board read the lane
+        # "silencieuse" (lane-board.md 23/12 07:23Z). The newest post of the seat being [HANDOVER],
+        # the seat gets its own state; a [HANDOVER] of another seat on the same workspace file is not
+        # this seat's, and an absent dashboards directory leaves the silent flag as before.
+        import tempfile
+        seat = 'myia-po-2026:CoursIA-3'
+        now = dt.datetime(2026, 12, 23, 7, 23, tzinfo=dt.timezone.utc)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self._dashboards(tmp, {
+                'workspace-CoursIA-3.md': self._post('2026-12-23T03:52:16.124Z', 'myia-po-2028|CoursIA-3', '[HANDOVER][SECRETARY] passation de l\'autre siège'),
+                'archive/workspace-CoursIA-3-2026-12-22T21-22-51.md': self._post('2026-12-22T12:41:16.356Z', 'myia-po-2026|CoursIA-3', '[INFO] travail'),
+                'archive/workspace-CoursIA-3-2026-12-23T03-24-55.md': self._post('2026-12-22T21:22:18.998Z', 'myia-po-2026|CoursIA-3', '[HANDOVER][DONE] myia-po-2026:CoursIA-3 — 22/12\n\nClôture de session à la demande du user.'),
+            })
+            self.assertEqual(b.handover_seats([seat], now, root), {seat: '2026-12-22T21:22:18Z'})
+            self.assertEqual(b.handover_seats([seat], now, root / 'absent'), {})
+        page = '11,41 * * * * (30 min) · tirs 18 · mismatch'
+        board = {'generated_utc': now.isoformat(), 'sources': 'test',
+                 'flags': {'silencieuse': [], 'éteinte pour passation': [seat]},
+                 'lanes': {seat: {'last_minutes': 541, 'cron_display': page, 'handover_utc': '2026-12-22T21:22:18Z'}}}
+        md, ht = b.render(board)
+        self.assertIn('éteinte pour passation : myia-po-2026:CoursIA-3 (HANDOVER 2026-12-22T21:22:18Z)', md)
+        self.assertNotIn('silencieuse : myia-po-2026:CoursIA-3', md)
+        self.assertIn(f'| {seat} | 541 min | {page} | 2026-12-22T21:22:18Z |', md)
+
+    def test_a_post_after_the_handover_leaves_the_lane_silent(self):
+        # Only the newest post of the seat decides: a [REPRISE] after the [HANDOVER] (or any later
+        # post) is a lane whose session came back, so silence is silence again.
+        import tempfile
+        seat = 'myia-po-2026:CoursIA-3'
+        now = dt.datetime(2026, 12, 23, 7, 23, tzinfo=dt.timezone.utc)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self._dashboards(tmp, {
+                'workspace-CoursIA-3.md': self._post('2026-12-22T23:00:00Z', 'myia-po-2026|CoursIA-3', '[REPRISE] session neuve'),
+                'archive/workspace-CoursIA-3-2026-12-23T03-24-55.md': self._post('2026-12-22T21:22:18.998Z', 'myia-po-2026|CoursIA-3', '[HANDOVER][DONE] clôture'),
+            })
+            self.assertEqual(b.handover_seats([seat], now, root), {})
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self._dashboards(tmp, {
+                'archive/workspace-CoursIA-3-2026-12-23T03-24-55.md':
+                    self._post('2026-12-22T21:22:18.998Z', 'myia-po-2026|CoursIA-3', '[HANDOVER][DONE] clôture')
+                    + self._post('2026-12-22T22:10:00Z', 'myia-po-2026|CoursIA-1', '[INFO] autre lane')
+                    + self._post('2026-12-22T23:30:00Z', 'myia-po-2026|CoursIA-3', '[DONE] reprise du travail'),
+            })
+            self.assertEqual(b.handover_seats([seat], now, root), {})
+
+    def test_the_machine_dashboard_does_not_stop_the_scan_on_a_stale_post(self):
+        # Measured on the live shared state 23/12 06:37Z: machine-myia-po-2026.md still holds the
+        # seat's 20:46:04Z post while its 21:22:18Z [HANDOVER] is in the workspace archive. Only the
+        # workspace dashboard is read; its live+archives are one time-ordered series.
+        import tempfile
+        seat = 'myia-po-2026:CoursIA-3'
+        now = dt.datetime(2026, 12, 23, 7, 23, tzinfo=dt.timezone.utc)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self._dashboards(tmp, {
+                'machine-myia-po-2026.md': self._post('2026-12-22T20:46:04.369Z', 'myia-po-2026|CoursIA-3', '[INFO] post resté au tableau machine'),
+                'workspace-CoursIA-3.md': self._post('2026-12-23T03:52:16.124Z', 'myia-po-2028|CoursIA-3', '[INFO] autre siège'),
+                'archive/workspace-CoursIA-3-2026-12-23T03-24-55.md': self._post('2026-12-22T21:22:18.998Z', 'myia-po-2026|CoursIA-3', '[HANDOVER][DONE] clôture'),
+            })
+            self.assertEqual(b.handover_seats([seat], now, root), {seat: '2026-12-22T21:22:18Z'})
+
+    def test_silent_or_off_for_handover_are_two_states(self):
+        # #1762 AC: the board must tell a lane off for handover from a silent one (one flag each).
+        seat = 'myia-po-2026:CoursIA-3'
+        self.assertEqual(b.silent_flags(['m:a', seat], {seat: '2026-12-22T21:22:18Z'}),
+                         {'silencieuse': ['m:a'], 'éteinte pour passation': [seat]})
+        self.assertEqual(b.silent_flags([seat], {}), {'silencieuse': [seat], 'éteinte pour passation': []})
+
 
 if __name__ == '__main__': unittest.main()

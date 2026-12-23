@@ -8,6 +8,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import re
 import statistics
 import subprocess
 import sys
@@ -41,6 +42,12 @@ SESSION_FOLDS = {
     # 081bae3a 21/12 00:32 -> 08:28, 12c1afc4 21/12 08:43 -> ; CoursIA held by 6bff5877 then 92834d6a.
     ('myia-po-2024', '081bae3a'): 'CoursIA-2',
 }
+# A lane that closed its cron for a handover is not a silent lane (#1762): the handover command makes
+# `[HANDOVER]` on the seat's workspace dashboard the last write of the session that closes. Read from
+# the RooSync shared-state dashboards (live + archive); an absent directory keeps yesterday's reading.
+DASHBOARDS_DIR = Path(os.environ.get('ROOSYNC_SHARED_PATH') or 'G:/Mon Drive/Synchronisation/RooSync/.shared-state') / 'dashboards'
+POST_HEADER_RE = re.compile(r'^### \[(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z)\] ([A-Za-z0-9_.\-]+)\|([A-Za-z0-9_./:\- ]*?)\s*$', re.M)
+ARCHIVE_STAMP_RE = re.compile(r'-(\d{4}-\d{2}-\d{2}T\d{2})-(\d{2})-(\d{2})\.md$')
 spec = importlib.util.spec_from_file_location('lane_table', ROOT / 'lib/lane_table.py')
 lane_table = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(lane_table)
@@ -53,6 +60,72 @@ def timestamp(value):
         return t.astimezone(UTC) if t.tzinfo else None
     except (ValueError, TypeError, AttributeError):
         return None
+
+
+def handover_seats(seats, now, dashboards_dir=None):
+    """{seat: iso} for each seat whose newest dashboard post is a `[HANDOVER]` (#1762).
+
+    The handover command (global harness) posts `[HANDOVER]` on the seat's workspace dashboard as
+    the last write of the session that closes. That lane then makes no request for more than 2
+    periods and read `silencieuse` (myia-po-2026:CoursIA-3, 22/12 18:09Z, a handover the user
+    asked for). Only `workspace-<workspace>.md` is read: its archive files are the older slices of
+    that one dashboard, so live then archives by condensation stamp IS newest-first (the machine
+    dashboard holds this seat's 20:46Z post while its 21:22Z [HANDOVER] sits in the workspace
+    archive: it would stop the scan on a stale post). The scan stops at the first file holding a
+    post of the seat; `[HANDOVER]` in its newest post means off for handover, any other post
+    leaves the lane silent."""
+    root = Path(dashboards_dir) if dashboards_dir is not None else DASHBOARDS_DIR
+    try:
+        live_names = set(os.listdir(root)) if root.is_dir() else set()
+        archive_dir = root / 'archive'
+        archive_names = os.listdir(archive_dir) if archive_dir.is_dir() else []
+    except OSError:
+        return {}
+    archives = collections.defaultdict(list)
+    for name in archive_names:
+        m = ARCHIVE_STAMP_RE.search(name)
+        if not m: continue
+        try:
+            stamp = dt.datetime.fromisoformat(f'{m.group(1)}:{m.group(2)}:{m.group(3)}+00:00')
+        except ValueError:
+            continue
+        archives[name[:-len(m.group(0))]].append((stamp, name))
+    result = {}
+    for seat in seats:
+        machine, _, workspace = seat.partition(':')
+        if not machine or not workspace: continue
+        candidates = []
+        prefix = 'workspace-' + workspace
+        if prefix + '.md' in live_names:
+            candidates.append((True, dt.datetime.max.replace(tzinfo=UTC), root / (prefix + '.md')))
+        for stamp, name in archives.get(prefix, []):
+            candidates.append((False, stamp, archive_dir / name))
+        candidates.sort(key=lambda c: (c[0], c[1]), reverse=True)
+        for _, _, path in candidates:
+            try:
+                text = path.read_text(encoding='utf-8', errors='replace')
+            except OSError:
+                continue
+            matches = list(POST_HEADER_RE.finditer(text))
+            newest = None
+            for i, m in enumerate(matches):
+                if m.group(2) != machine or m.group(3).strip() != workspace: continue
+                t = timestamp(m.group(1))
+                if t is None: continue
+                end = matches[i + 1].start() if i + 1 < len(matches) else len(text)
+                if newest is None or t > newest[0]:
+                    newest = (t, '[HANDOVER]' in text[m.end():end][:400])
+            if newest is not None:
+                if newest[1]: result[seat] = newest[0].strftime('%Y-%m-%dT%H:%M:%SZ')
+                break
+    return result
+
+
+def silent_flags(silent, handover):
+    """#1762: a quiet lane is either off for handover -- its newest dashboard post is [HANDOVER]
+    (see handover_seats) -- or silent; the two never overlap, each has its own alert line."""
+    return {'silencieuse': [s for s in silent if s not in handover],
+            'éteinte pour passation': [s for s in silent if s in handover]}
 
 
 def atomic(path, text):
@@ -348,10 +421,14 @@ def render(board):
         intro.append('Poids PAYG = part de la lane dans les tokens PAYG de la flotte sur la même fenêtre (entrée hors cache + écriture de cache + sortie ; lectures de cache exclues ; aucun prix) ; '
                      f"flotte : 3 h {tok(fleet_payg.get('3h'))}, 24 h {tok(fleet_payg.get('24h'))}"
                      + ((' ; 24 h, premières lanes : '+', '.join(f'{seat} {weight(r)}' for seat,r in top)) if top else ''))
-    alert_lines=[name+' : '+(', '.join(seats) if seats else 'aucune') for name,seats in flags.items() if seats or name == 'PAYG ≥ 30 % (1 h)'] or ['Aucune alerte détectée']
+    def flag_line(name,seats):
+        if name=='éteinte pour passation':
+            return name+' : '+', '.join(f"{s} (HANDOVER {lanes.get(s,{}).get('handover_utc','?')})" for s in seats)
+        return name+' : '+(', '.join(seats) if seats else 'aucune')
+    alert_lines=[flag_line(name,seats) for name,seats in flags.items() if seats or name == 'PAYG ≥ 30 % (1 h)'] or ['Aucune alerte détectée']
     sm,shm=table(sh,summary)
     dm,dh=table(['Lane','Requêtes 24 h','Contexte 24 h','Cache 24 h','Sous-agent 24 h','Cron 24 h','Erreurs 24 h','Sessions actives 1 h','Pulse'],details)
-    im,ih=table(['Lane inactive','Dernière req.','Cron déclaré'],[[seat, ('%.0f min' % r['last_minutes']) if r.get('last_minutes') is not None else 'inconnu',r.get('cron_display','—')] for seat,r in inactive])
+    im,ih=table(['Lane inactive','Dernière req.','Cron déclaré','Passation'],[[seat, ('%.0f min' % r['last_minutes']) if r.get('last_minutes') is not None else 'inconnu',r.get('cron_display','—'),r.get('handover_utc') or '—'] for seat,r in inactive])
     fm,fh=table(['Fournisseur','Modèle','Requêtes','Sortie','Plan'],[[v['provider'],v['model'],v['requests'],tok(v['out']),v['plan']] for v in board.get('fleet',[])])
     def last(values, n=12):
         return ('… ' if len(values) > n else '') + ' '.join(str(v) for v in values[-n:]) if values else '—'
@@ -718,6 +795,7 @@ def main():
     p.add_argument('--hours', type=float, choices=[24], default=24, help='consumption window is fixed at 24 hours')
     p.add_argument('--out-dir', type=Path, default=HOME/'lane-board')
     p.add_argument('--publish-dir', type=Path, default=Path('G:/Mon Drive/Backups-Cloud/claudish/lane-board'))
+    p.add_argument('--dashboards-dir', type=Path, default=DASHBOARDS_DIR, help='RooSync shared-state dashboards, read for the [HANDOVER] posts of silent lanes (#1762)')
     args = p.parse_args()
     if args.hours <= 0:
         p.error('hours must be positive')
@@ -772,8 +850,18 @@ def main():
         cache_seats={key.split(':',1)[0]+':'+fold(key.split(':',1)[0],value.get('workspace'),key.split(':',1)[1]) for key,value in cache.items() if ':' in key and isinstance(value,dict) and value.get('workspace')}
         for seat in set(declared.get('seats',{})) | set(prod) | cache_seats:
             lanes.setdefault(seat,{'requests':0,'payg_share':None,'last_minutes':None,'models':[],'recent':{}})
-        flags={name:[] for name in ('THRASH','SAT','PAYG ≥ 30 % (1 h)','split-brain','silencieuse')}
+        flags={name:[] for name in ('THRASH','SAT','PAYG ≥ 30 % (1 h)','split-brain','silencieuse','éteinte pour passation')}
         payg_seats=payg_alerts(rows,cache,now)
+        # Silent seats only: the dashboard files are read when there is at least one to tell apart.
+        silent=[seat for seat,r in lanes.items()
+                if isinstance(r.get('last_minutes'),(int,float))
+                and isinstance(((declared.get('seats',{}).get(seat,{}) or {}).get('nominal') or {}).get('period_min'),(int,float))
+                and ((declared.get('seats',{}).get(seat,{}) or {}).get('nominal') or {}).get('period_min')>0
+                and r['last_minutes']>2*((declared.get('seats',{}).get(seat,{}) or {}).get('nominal') or {}).get('period_min')]
+        handover={}
+        if silent:
+            t=time.monotonic(); handover=handover_seats(silent,now,args.dashboards_dir); timings['passation']=time.monotonic()-t
+        flags.update(silent_flags(silent,handover))
         fleet=collections.defaultdict(lambda: {'requests':0,'out':0})
         for r in rows:
             key=(r.get('provider') or '?',r.get('model_served') or '?'); fleet[key]['requests']+=1; fleet[key]['out']+=int(r.get('out') or 0)
@@ -793,7 +881,8 @@ def main():
             r['productivity_display']=f"{pr.get('commits_7d',0)} commits · {pr.get('pr_7d',0)} PR" + (' (partiel)' if 'indisponible' in gh_status else '')
             r['pulse_display']=(str(pulse_reading['since'].date())+' : '+str(pulse_reading['byAuthor'].get(seat,0))+' messages tous tags ; DONE/BLOCKED inconnus') if pulse_reading else 'indisponible'
             rec=r.get('recent',{}); last=r.get('last_minutes')
-            conditions={'THRASH':rec.get('thrash_count',0)>0,'SAT':rec.get('sat_count',0)>0,'PAYG ≥ 30 % (1 h)':seat in payg_seats,'split-brain':rec.get('cron_sessions',0)>=2,'silencieuse':isinstance(last,(int,float)) and isinstance(period,(int,float)) and period>0 and last>2*period}
+            if seat in handover: r['handover_utc']=handover[seat]
+            conditions={'THRASH':rec.get('thrash_count',0)>0,'SAT':rec.get('sat_count',0)>0,'PAYG ≥ 30 % (1 h)':seat in payg_seats,'split-brain':rec.get('cron_sessions',0)>=2}
             for name,yes in conditions.items():
                 if yes: flags[name].append(seat)
         last_ledger=max((r['_time'] for r in rows),default=None)
