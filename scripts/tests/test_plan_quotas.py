@@ -72,6 +72,18 @@ class PlanQuotas(unittest.TestCase):
             ('kimi', '5 h', 5, iso(4)), ('kimi', 'semaine', 0, iso(120)), ('kimi', 'mois', 60.4, iso(500)),
             ('openai', 'semaine', 48, iso(100))])
 
+    def test_a_full_kimi_window_comes_without_its_remaining(self):
+        answers = payloads()
+        detail = answers['kimi']['limits'][0]['detail']
+        detail.update(used='100')
+        del detail['remaining']
+        self.assertEqual([(g['window'], g['used']) for g in q.read_kimi(answers['kimi'])],
+                         [('5 h', 100), ('semaine', 0), ('mois', 60.4)])
+        del detail['used']                      # neither of the two: not a reading, and never 0 % or 100 %
+        gauges, failed = q.normalise(answers)
+        self.assertNotIn('kimi', {g['plan'] for g in gauges})
+        self.assertIn('kimi', failed)
+
     def test_a_plan_that_did_not_answer_is_named_and_the_others_stay(self):
         answers = payloads()
         answers['kimi'] = ValueError('HTTP 401')

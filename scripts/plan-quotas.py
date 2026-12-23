@@ -97,8 +97,10 @@ def read_minimax(payload):
 
 
 def read_kimi(payload):
-    def used(block):                        # `used` is absent while nothing is
-        return 100 * (1 - float(block['remaining']) / float(block['limit']))
+    def used(block):                        # the provider leaves out the one of `used` and `remaining` that is zero
+        if 'remaining' in block:
+            return 100 * (1 - float(block['remaining']) / float(block['limit']))
+        return 100 * float(block['used']) / float(block['limit'])
     found = []
     for limit in payload['limits']:
         window = limit['window']
