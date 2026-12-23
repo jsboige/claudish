@@ -280,10 +280,16 @@ def cmd_log(args) -> int:
 # No bare `N %` pattern, deliberately (review #834): a page that prints only a USAGE
 # percentage would land its figure in the same `pct` column the "restants" form fills —
 # a silently mislabelled number. Such a page falls to NON INTERPRÉTÉ instead.
+
+# The relative countdown a console prints ("Resets in 4 d 17 hr", "Réinitialisation dans
+# 1 j et 19 h"). Named once: the generic line pattern reads it on a page without named
+# blocks, and the MiniMax weekly block reads it through its own block only (#1920).
+RESET_COUNTDOWN = re.compile(
+    r"(?:r[ée]initialisation|reset)[^\n]{0,40}?(?:dans|in)\s+([0-9]+\s*[jhd]\s*(?:et\s*)?[0-9]*\s*h?)", re.I)
+
 FIELD_PATTERNS = [
     ("pct", re.compile(r"(\d+(?:[.,]\d+)?)\s*%\s*(?:restants?|remaining)", re.I)),
-    ("reset", re.compile(
-        r"(?:r[ée]initialisation|reset)[^\n]{0,40}?(?:dans|in)\s+([0-9]+\s*[jhd]\s*(?:et\s*)?[0-9]*\s*h?)", re.I)),
+    ("reset", RESET_COUNTDOWN),
     ("credits", re.compile(r"([0-9][0-9\s.,]{2,}?)\s*cr[ée]dits?", re.I)),
     # USD in both UI shapes of the same console (#1163): the English UI prints
     # "$12.04" (symbol first, dot decimal), the French UI "5,67 $US" (symbol after,
@@ -347,6 +353,65 @@ JOINED_PATTERNS = [
 # `used` is read through it ONLY — see extract().
 CLAUDE_USAGE_BLOCK_OPEN = re.compile(r"^Votre utilisation\s*$", re.I | re.M)
 
+# MiniMax's plan page names its blocks (#1920), in this order: "5-hour limit" with its
+# own "Resets in …" and "Total quota 100% · N% used" lines, then "Weekly limit" with
+# its own two, then "Bonus video credits". The generic line patterns kept the FIRST
+# `N % used` and the FIRST `Resets in …` — the 5-HOUR ones — and `series` printed them
+# as the weekly share. While a named block opens the page, `used` and `reset` are the
+# WEEKLY block's, read through it only (absent when its figure cannot be read), and the
+# 5-hour figure is its own key, `used_5h` — never `used`.
+MINIMAX_HOURLY_BLOCK = re.compile(r"^5-hour limit\s*$", re.I | re.M)
+MINIMAX_WEEKLY_BLOCK = re.compile(r"^Weekly limit\s*$", re.I | re.M)
+# Where a block stops: the page's next block title, or a section that starts another one.
+MINIMAX_BLOCK_STOPS = (
+    re.compile(r"^Bonus video credits\s*$", re.I),
+    re.compile(r"^MiniMax Usage Details\s*$", re.I),
+    re.compile(r"^Credits\s*$", re.I),
+)
+# "Total quota 100% · 12% used" — the block's own USED figure; the leading "100%" is the
+# quota's total and is not read (no bare `N %`, #834).
+MINIMAX_BLOCK_USED = re.compile(r"^Total quota\b[^\n]*?(\d+(?:[.,]\d+)?)\s*%\s*used\b", re.I)
+
+
+def _minimax_block(lines, header, other_header):
+    """Lines of ONE named MiniMax block: after its header line, up to the next block
+    title (or the other named header). Empty when the header is absent."""
+    out, inside = [], False
+    for line in lines:
+        text = str(line).strip()
+        if not inside:
+            inside = bool(header.match(text))
+            continue
+        if not text:
+            continue
+        if other_header.match(text) or any(stop.match(text) for stop in MINIMAX_BLOCK_STOPS):
+            break
+        out.append(text)
+    return out
+
+
+def _minimax_block_fields(lines) -> dict:
+    """#1920 — `used` and `reset` from the WEEKLY block only, `used_5h` from the 5-hour
+    block only. A block whose figure cannot be read leaves its key ABSENT."""
+    out: dict = {}
+    weekly = _minimax_block(lines, MINIMAX_WEEKLY_BLOCK, MINIMAX_HOURLY_BLOCK)
+    for line in weekly:
+        m = MINIMAX_BLOCK_USED.search(line)
+        if m:
+            out["used"] = m.group(1).strip()
+            break
+    for line in weekly:
+        m = RESET_COUNTDOWN.search(line)
+        if m:
+            out["reset"] = m.group(1).strip()
+            break
+    for line in _minimax_block(lines, MINIMAX_HOURLY_BLOCK, MINIMAX_WEEKLY_BLOCK):
+        m = MINIMAX_BLOCK_USED.search(line)
+        if m:
+            out["used_5h"] = m.group(1).strip()
+            break
+    return out
+
 
 def extract(lines) -> dict:
     """Pull declared fields out of a verbatim console dump; leave the rest absent."""
@@ -363,7 +428,12 @@ def extract(lines) -> dict:
     # ("Crédit Projets" / "N % utilisés", outside the plan's limits), and the generic
     # label pattern below took it for the week on 21/12 23:50Z → 22/12 00:35Z. The
     # block's figure is read, or `used` stays absent.
+    # #1920: the same rule for MiniMax's named plan blocks — `used` AND `reset` are the
+    # WEEKLY block's (read through it only, below); the 5-hour figure is `used_5h`.
+    minimax_plan = bool(MINIMAX_HOURLY_BLOCK.search(joined)) or bool(MINIMAX_WEEKLY_BLOCK.search(joined))
     reserved = {"used"} if CLAUDE_USAGE_BLOCK_OPEN.search(joined) else set()
+    if minimax_plan:
+        reserved |= {"used", "reset"}
     for key, pat in FIELD_PATTERNS:
         if key in out or key in reserved:
             continue
@@ -374,6 +444,8 @@ def extract(lines) -> dict:
                 if val is not None:
                     out[key] = val.strip()
                     break
+    if minimax_plan:
+        out.update(_minimax_block_fields(lines))
     for key, pat in JOINED_PATTERNS:
         if key in out:
             continue

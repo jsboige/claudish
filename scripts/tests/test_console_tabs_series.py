@@ -306,6 +306,56 @@ def test_extract_does_not_take_the_zai_mcp_quota_for_the_five_hour_one():
     assert "used" not in got, got
 
 
+# MiniMax's plan page (#1920) — INVENTED figures, never a real console figure. The page
+# names its blocks in this order: "5-hour limit" → its countdown and its "… used" line,
+# then "Weekly limit" → its own two, then "Bonus video credits". The generic patterns
+# kept the FIRST of each — the 5-hour ones — and `series` printed them as the weekly share.
+MINIMAX_PLAN_LINES = [
+    "Plan Usage",
+    "5-hour limit",
+    "Resets in 2 hr 15 min",
+    "Total quota 100% · 11% used",
+    "Weekly limit",
+    "Resets in 3 d 14 hr",
+    "Total quota 100% · 22% used",
+    "Bonus video credits",
+    "Resets in 9 hr 45 min",
+    "Credits",
+    "0",
+    "credits",
+]
+
+
+def test_extract_reads_the_minimax_weekly_used_share_and_its_countdown():
+    # Point 1: `used` and `reset` are the WEEKLY block's — its figure and its countdown,
+    # never the 5-hour lines printed above them.
+    got = tabs.extract(MINIMAX_PLAN_LINES)
+    assert got.get("used") == "22", got
+    assert got.get("reset") == "3 d 14 h", got
+
+
+def test_extract_gives_the_minimax_five_hour_share_its_own_key_never_used():
+    # Point 2: the 5-hour figure is read, in `used_5h`, and never lands in `used`.
+    got = tabs.extract(MINIMAX_PLAN_LINES)
+    assert got.get("used_5h") == "11", got
+    assert got.get("used") != "11", got
+
+
+def test_extract_leaves_minimax_used_absent_when_the_weekly_block_figure_is_unreadable():
+    # Point 3: the "Weekly limit" block is open but carries no readable figure. The
+    # honest answer is no weekly share — it must NOT fall back to the 5-hour figure.
+    got = tabs.extract([
+        "5-hour limit",
+        "Resets in 2 hr 15 min",
+        "Total quota 100% · 11% used",
+        "Weekly limit",
+        "Resets in 3 d 14 hr",
+        "Bonus video credits",
+        "Resets in 9 hr 45 min",
+    ])
+    assert "used" not in got, got
+
+
 # Fixtures for the three shapes met on 2026-11-22 (#1163) — SYNTHETIC values only,
 # never a real console figure: the numbers below were chosen to be obviously fake.
 QWEN_LINES = [
