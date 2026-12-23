@@ -846,6 +846,8 @@ def role_selection_checks():
                       f"[ids counted: {SONNET}=2, claude-sonnet=1, claude-sonnet[1m]=1]") in out
               and summary("claude-haiku", "n=    1 med=    0.7s p90=    0.7s max=    0.7s ge6s=0/1 (0.0%) "
                           f"[ids counted: {HAIKU}=1]") in out, out)
+        check("T22 a role that has header waits gets no `none is a header wait of` line",
+              "the window read" not in out, out)
         check("T22 the table header names the ids it counted",
               f"--- buckets of 60 min for claude-sonnet "
               f"(ids counted: {SONNET}=2, claude-sonnet=1, claude-sonnet[1m]=1), " in out, out)
@@ -909,6 +911,8 @@ def role_selection_checks():
         check("T23 a role can be given without the claude- prefix, --table-model included",
               rc7 == 0 and "--- buckets of 60 min for claude-sonnet " in out7
               and sum(n_of(v) for v in rows(out7).values()) == 4, out7)
+        check("T23 ... and its rows are the default invocation's, texts of the empty buckets included",
+              rows(out7) == rows(out), f"{rows(out7)} != {rows(out)}")
         for label, argv, needle in (
                 ("--models and --roles together", ["--models", SONNET, "--roles", "claude-haiku"], "give one of them"),
                 ("a role name that is none", ["--roles", "glm-5.2"], "role names among"),

@@ -93,6 +93,7 @@ class KeyRegistry(unittest.TestCase):
     def test_an_unreadable_file_is_exit_2_and_quotes_nothing(self):
         self.assertEqual(self.run_main(config())[0], 2)                     # no registry yet: not an empty one
         for broken, name in (('{"inboundKeys": "' + PLAIN, 'JSONDecodeError'), ('{}', 'KeyError'),
+                             ('{"inboundKeys": []}', 'AttributeError'), ('{"inboundKeys": {"bot": []}}', 'TypeError'),
                              (json.dumps({'inboundKeys': {'bot': {'key': PLAIN}}}), 'KeyError')):
             # the type and nothing else: the message itself could carry a piece of the file
             self.assertEqual(self.run_main(broken, '--record'), (2, f'unreadable: {name}\n'))

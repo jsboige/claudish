@@ -37,7 +37,7 @@ Exit codes (quarantine): 0 every listed file moved · 1 a problem was reported
       --config D:/claudish-shadow/config/config.json --names VLLM_API_KEY \
       --shape proxy-key --machine myia-ai-01 --out hits.tsv
   python scripts/capture-key-scan.py quarantine --tsv hits.tsv \
-      --dest D:/claudish-quarantine/keys-2026-11-29 --note "VLLM key, ai-01 session"
+      --dest D:/claudish-shadow/quarantine/keys-2026-11-29 --note "VLLM key, ai-01 session"
   # independent recount: run the same scan again; the target is exit 0.
 """
 import argparse
