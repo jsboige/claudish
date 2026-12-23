@@ -4689,10 +4689,32 @@ describe("#1124 — a WALK-MARK bench survives the nominal's recovery", () => {
 // (`earliestWalledReprobeAt`), because that is what an operator reads: the
 // readers themselves adjudicate servability by TTL at read time, so
 // servability alone cannot see the count.
+//
+// Since #1826 the horizon can no longer tell a record KEPT whole from one erased
+// with its count kept (`erasedCount`): (1b) and (4) below read the record itself
+// (#1913).
 describe("#1631 — a WALK-MARK bench climbs its ladder", () => {
   const realNow = Date.now;
   let clock = 1_000_000;
   const WALK_MARK = { concrete: "qwen-token-plan@qwen3.8-max", walkMark: true } as const;
+
+  /** Every stderr chunk written while `body` runs. */
+  const captureStderr = (body: () => void): string[] => {
+    const writes: string[] = [];
+    const realWrite = process.stderr.write.bind(process.stderr);
+    const stderr = process.stderr as unknown as { write: (chunk: unknown) => boolean };
+    stderr.write = (chunk) => {
+      const s = String(chunk);
+      writes.push(s);
+      return realWrite(s);
+    };
+    try {
+      body();
+    } finally {
+      (process.stderr as unknown as { write: typeof realWrite }).write = realWrite;
+    }
+    return writes;
+  };
 
   /** The bench's re-probe horizon, in minutes. */
   function horizonMin(): number {
@@ -4723,6 +4745,35 @@ describe("#1631 — a WALK-MARK bench climbs its ladder", () => {
     // RED before the fix: 10 (a fresh count=1 episode) — the ladder never
     // climbed and the step stayed on rung 1 all day.
     expect(horizonMin()).toBe(30);
+  });
+
+  // The two pins below were first written on the v15 port of this describe (lot A
+  // of #641, PR #1910) and ported back by #1913, after a mutant bench on `main`
+  // showed the four horizon-reading pins no longer kill the #1631 mutation. Since
+  // #1826 an expired walk-mark record that goes through the erasure path comes
+  // back as a `gapErased` marker carrying `erasedCount` — the count survives the
+  // wipe, so (c2) and (1)-(3) stay green with the TTL condition restored. What
+  // the erasure path still betrays is the record's identity: an erased record is
+  // announced (#1836 line), a KEPT one is not — and the guard is on its own,
+  // independent of #1826's switch.
+  it("(1b) the kept record is KEPT WHOLE — an ELAPSED walk mark is not erased: no [Failover] reset line (#1836)", () => {
+    markStepFailed("opus", 0, "walk step 0 quota wall (402)", undefined, WALK_MARK);
+    clock += 11 * 60_000; // the 10-min rung lapses
+    const writes = captureStderr(() => onNominalSuccess("opus"));
+    expect(writes.filter((w) => w.includes("[Failover] reset")).length).toBe(0);
+  });
+
+  it("(4) the guard owes nothing to #1826's switch: with CLAUDISH_FAILOVER_GAP_STAMP=0 an elapsed bench still climbs", () => {
+    process.env.CLAUDISH_FAILOVER_GAP_STAMP = "0";
+    try {
+      markStepFailed("opus", 0, "walk step 0 quota wall (402)", undefined, WALK_MARK);
+      clock += 11 * 60_000;
+      onNominalSuccess("opus"); // with the switch off an expired non-walk record is wiped plain
+      markStepFailed("opus", 0, "walk step 0 walled again", undefined, WALK_MARK);
+      expect(horizonMin()).toBe(30); // the kept count — the walk-mark guard is not a gap marker
+    } finally {
+      delete process.env.CLAUDISH_FAILOVER_GAP_STAMP;
+    }
   });
 
   it("(2) the ladder climbs to its last rung (24h) after five episodes", () => {
