@@ -41,6 +41,11 @@ class BoardTests(unittest.TestCase):
         self.assertEqual([(x['compactions'],x['thrash']) for x in (busy,loop,broken)],[(7,False),(4,True),(6,False)])
         self.assertGreater(busy['rate_h'],4)
 
+    def test_a_request_dated_like_the_condensation_is_after_it(self):
+        # two requests share the second of the first condensation: both are work done since it
+        series=[(0,200000),(10,80000),(10,81000),(20,82000),(30,80000)]
+        self.assertEqual(b.work_between(series,[(10,200000,80000),(30,200000,80000)]), [3])
+
     def test_a_condensation_with_a_high_floor_counts(self):
         # #1887: against the capture census of 22/12 10:08-13:07Z (236 condensations), a drop to 60 % found 217 and
         # missed them on the sessions whose floor is highest; 80 % finds 233.
