@@ -86,6 +86,7 @@ import { resumeFromToolResults } from "../code-mode/resume.js";
 import { loadQuickJSModule } from "../code-mode/sandbox/quickjs-loader.js";
 import { getCodeModeStores, peekCodeModeStores } from "../code-mode/stores.js";
 import { conversationMessages } from "../code-mode/types.js";
+import { extractSessionKey } from "../fork/failover.js";
 // #1055 g2 / #1060 — the harness-lane ledger twin of the session budget.
 import { recordLaneBudgetOutput } from "../fork/lane-budget.js";
 // Capture pipeline (#641 blocker-2 port): durable trace of non-ok upstream
@@ -111,8 +112,9 @@ import { getCodexModelInfo } from "../providers/codex-models-discovery.js";
 import { CODEX_SERVICE_TIER_POINTER, decideCodexSpeed } from "../providers/codex-service-tier.js";
 import type { ResolvedConnection } from "../providers/connection-resolver.js";
 import type { WireHeader } from "../providers/connection-wire.js";
-import { hasProviderPrefix } from "../providers/model-parser.js";
+import { hasProviderPrefix, parseModelSpec } from "../providers/model-parser.js";
 import { describeSiblingKeys, getProviderByName } from "../providers/provider-definitions.js";
+import { getDeclaredContextLimit } from "../providers/runtime-providers.js";
 import { isTerminal429 } from "../providers/transport/openai.js";
 import { wireMarkerContext } from "../providers/wire-markers.js";
 import {
@@ -192,6 +194,8 @@ import {
 import {
   buildOverflowRecoveryMessage,
   buildOverflowRecoveryStream,
+  estimateClampTokens,
+  getStatedContextLimit,
 } from "./shared/context-overflow.js";
 import { sniffDevinStreamHead } from "./shared/devin-stream-head-sniffer.js";
 // #108 first-useful-event watchdog — the CONFINEMENT of a mute-but-200
@@ -230,6 +234,17 @@ import {
   stripProxyOwnHeaders,
   writeNativeCredential,
 } from "./shared/native-credential-guard.js";
+import {
+  type ReasoningTrimConfig,
+  type ReasoningTrimRequest,
+  announceReasoningTrimUnknownWindow,
+  anthropicHumanBoundary,
+  readReasoningTrimConfig,
+  readReasoningTrimPatterns,
+  reasoningTrimAppliesTo,
+  reasoningTrimLine,
+  trimOldReasoning,
+} from "./shared/old-reasoning-trim.js";
 import { matchesProxyKey } from "./shared/proxy-keys.js";
 import { hasPlanLimitWording, isQuotaExhaustionError } from "./shared/quota-exhaustion.js";
 import { connectionFaultHeaders, recoveryHoldHeaders } from "./shared/recovery-marker.js";
@@ -1725,6 +1740,59 @@ export class ComposedHandler implements ModelHandler {
   }
 
   /**
+   * #1877 — apply this request's old-reasoning cut to the CONVERTED
+   * messages: the same place as the strict-schema strip below, for the same
+   * reason — only there does `reasoning_content` exist as a field. The
+   * window's precedence mirrors the context guard's (#674): a window the
+   * engine stated, then the declared one; the model catalog's is the last
+   * resort. A model whose window nothing states is never trimmed, and says so
+   * once per process. Never throws: the trim is a saving, never a condition of
+   * the request.
+   *
+   * Port note (#641 lot C): this line's handler carries no window of its own —
+   * no `derivedContextLimit` / `contextLimit` option, as main's does. The
+   * declared window is read from the registry the #565 census reads
+   * (`getDeclaredContextLimit`). The MEASURED twin (`getDerivedContextLimit`)
+   * feeds no decision on this line yet: that is its own landing row, and this
+   * port does not open it.
+   */
+  private applyReasoningTrim(
+    claudeRequest: any,
+    messages: any[],
+    config: ReasoningTrimConfig
+  ): void {
+    try {
+      const concrete = parseModelSpec(this.targetModel).isExplicitProvider
+        ? this.targetModel
+        : `${this.provider.name}@${this.bareModelName}`;
+      const window =
+        getStatedContextLimit(this.provider.displayName, this.targetModel) ??
+        getDeclaredContextLimit(this.provider.name) ??
+        this.getModelContextWindow();
+      if (!(window > 0)) {
+        if (announceReasoningTrimUnknownWindow(concrete)) {
+          logStderr(`[ReasoningTrim] model=${concrete} window unknown — trim inert for this model`);
+        }
+        return;
+      }
+      const request: ReasoningTrimRequest = {
+        config,
+        sessionKey: extractSessionKey(claudeRequest),
+        messageCount: Array.isArray(claudeRequest?.messages) ? claudeRequest.messages.length : 0,
+        estimate: estimateClampTokens(claudeRequest),
+        window,
+        ...anthropicHumanBoundary(claudeRequest?.messages),
+      };
+      const outcome = trimOldReasoning(messages, request);
+      if (outcome.stepped && outcome.removedChars > 0) {
+        log(reasoningTrimLine(request, concrete, outcome), true); // forceConsole — operational event
+      }
+    } catch {
+      // A saving that failed is a request served as before.
+    }
+  }
+
+  /**
    * One request. Once it has been SIGNED (its headers fetched), every answer —
    * the stream, the JSON form, and an upstream error such as a 5xx or a
    * remapped 400 — names the credential that signed it, so `--probe` reports
@@ -2095,6 +2163,23 @@ export class ComposedHandler implements ModelHandler {
           `[ComposedHandler] Preserved ${preserved} own thinking block(s) in history for ${this.provider.displayName} (dialect exempted them from the strip)`
         );
       }
+    }
+    // #1877 — old-reasoning trim: on the OpenAI wire a listed model gets the
+    // reasoning of every earlier turn back on every request. Past a share of
+    // the window it is left out, in steps, never inside the current tool
+    // loop. Inert unless the operator sets the knob (shared/old-reasoning-trim.ts).
+    // Port note (#641 lot C): main also spares a dialect that requires its
+    // reasoning echoed back (`preserveThinkingInHistory()`). This line has no
+    // such capability — the converter writes `reasoning_content` whenever a
+    // thinking block is present — and the models that need the echo are on
+    // the module's never-list.
+    const reasoningTrim = readReasoningTrimConfig();
+    if (
+      reasoningTrim &&
+      this.resolveStreamFormat() === "openai-sse" &&
+      reasoningTrimAppliesTo(this.targetModel, readReasoningTrimPatterns())
+    ) {
+      this.applyReasoningTrim(claudeRequest, messages, reasoningTrim);
     }
     // Strict-schema backends reject unknown fields. Must happen HERE, on the
     // converted messages — the thinking-block strip just above cannot reach

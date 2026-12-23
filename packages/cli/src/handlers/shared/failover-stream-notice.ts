@@ -27,6 +27,7 @@ import {
   buildFailoverNotice,
   consumeStreamNotice,
   namedStreamNoticeTextForHeader,
+  walkNoticeTextForAnonymous,
 } from "../../fork/failover.js";
 import { isClientGoneResponse } from "./client-gone.js";
 
@@ -266,9 +267,11 @@ export function carryNoticeHeader(from: Response, to: Response): Response {
  * consumer instead of being masked by the notice-as-answer. On that channel a
  * substitution is announced on EVERY streamed response of a named session
  * (#1840): the one-notice-per-step dedup above is the in-content banner's rule.
- * A streamed request without a session still gets no notice there: nothing keys
- * a recovery note, and the in-content banner keeps its no-session skip, where
- * the dedup is the only thing bounding the storm.
+ * A streamed request without a session still gets no notice there from an
+ * armed cascade or a recovery: nothing keys a recovery note, and the in-content
+ * banner keeps its no-session skip, where the dedup is the only thing bounding
+ * the storm. One exception (#1515): a WALK-served turn is announced on that
+ * header with no session — the walk's record is the licence, on every response.
  *
  * Centralized here (not in ComposedHandler) so it also covers NativeHandler
  * responses — the recovery case, where the nominal (Opus) is back, must be
@@ -296,16 +299,30 @@ export async function applyFailoverNotices(
   // `remaining -= 1`); nothing is announced for an answer nobody received.
   if (isClientGoneResponse(response)) return response;
   if (wantsStreaming) {
-    // #1840: on the header channel a substitution is announced on EVERY streamed
-    // response — the per-session, per-step dedup of `consumeStreamNotice` bounds
-    // the in-content banner alone (there it is the only thing bounding the
-    // storm, and the banner keeps its no-session skip), and a header response
-    // leaves that mark whole. A recovery stays the one notice keyed on a
-    // session: announced to it once, never to an anonymous header. No session
-    // on that channel: nothing to say (`consumeStreamNotice`'s own skip).
+    // Two rules meet on the header channel, and this line composes them.
+    //
+    // #1840: a substitution is announced on EVERY streamed response — the
+    // per-session, per-step dedup of `consumeStreamNotice` bounds the in-content
+    // banner alone (there it is the only thing bounding the storm, and the banner
+    // keeps its no-session skip), and a header response leaves that mark whole.
+    // A NAMED session therefore reads `namedStreamNoticeTextForHeader`, whose
+    // own order of precedence puts a walk record first. A recovery stays the one
+    // notice keyed on a session: announced to it once, never to an anonymous
+    // header.
+    //
+    // #1515: the header is per-response metadata and needs no session — a
+    // WALK-served ANONYMOUS request (the OpenAI ingress, whose consumers send no
+    // `metadata.user_id`) must still say the model changed, and
+    // `consumeStreamNotice` returns null at its no-session skip. That fallback
+    // is keyed on the ABSENCE of a session and nothing else: with no session, a
+    // walk record is the ONLY licence (`walkNoticeTextForAnonymous` answers null
+    // for every other record — an armed cascade and a recovery stay as silent on
+    // an anonymous header as they were). The in-content banner keeps the
+    // no-session skip — there the per-session dedup is the only thing bounding
+    // the storm.
     const text = !policy.inContent
       ? sessionKey === null
-        ? null
+        ? walkNoticeTextForAnonymous(role, served)
         : namedStreamNoticeTextForHeader(role, sessionKey, nominalBucket, served)
       : consumeStreamNotice(role, sessionKey, nominalBucket, served);
     if (!text) return response;
@@ -332,7 +349,9 @@ export async function applyFailoverNotices(
   }
   if (!policy.inContent) {
     // Same notice text and side effects (recovery-budget decrement) as the
-    // content path — only the channel differs.
+    // content path — only the channel differs. #1515: a walk-served record
+    // yields the walk's own text there (no side effect, no dedup — the
+    // non-streamed header has never carried one).
     const text = buildFailoverNotice(role, nominalBucket, served);
     if (text) return responseWithNoticeHeader(response, text);
     return response;

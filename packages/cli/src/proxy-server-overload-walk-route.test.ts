@@ -104,6 +104,29 @@ let mediaCapOn: string | null = null;
  *  from #654's `holdFirstHit`, which parks the request and never answers it. */
 let endpointHang: Record<string, boolean> = {};
 const hangReleases = new Map<string, () => void>();
+/** #1515: the raw upstream request body, per endpoint — the #747 (b)
+ *  request-side serving note is read off it (which attempt carried one, and
+ *  how many). */
+let upstreamBody: Record<string, string[]> = {};
+/** The prefix of every serving note/banner (`failover.ts`). */
+const SERVING_NOTE_PREFIX = "[claudish] You are serving this session as";
+const noteCount = (raw: string): number => raw.split(SERVING_NOTE_PREFIX).length - 1;
+/** The block-0 text of a streamed `/v1/messages` answer — where a banner rides. */
+function bannerOf(sse: string): string {
+  let out = "";
+  for (const line of sse.split("\n")) {
+    if (!line.startsWith("data: ")) continue;
+    let ev: any;
+    try {
+      ev = JSON.parse(line.slice(6));
+    } catch {
+      continue;
+    }
+    if (ev?.type === "content_block_delta" && ev.index === 0 && ev.delta?.type === "text_delta")
+      out += ev.delta.text;
+  }
+  return out;
+}
 /** #575 — the engine's per-prompt image cap, verbatim from
  * `test-fixtures/upstream-errors/vllm-image-cap-400.json` (10 hits, 12–20/10). */
 function vllmImageCap400(): Response {
@@ -295,6 +318,42 @@ async function postMessage(
   });
 }
 
+/** #1515: the OpenAI-compatible ingress — the notice rides the response
+ *  header there (#229), never the content. v15 harness: the ephemeral port
+ *  comes off `activeProxy.url`. */
+async function postChat(model: string, stream = false): Promise<Response> {
+  return realFetch(`${activeProxy!.url}/v1/chat/completions`, {
+    method: "POST",
+    headers: { connection: "close", "Content-Type": "application/json" },
+    body: JSON.stringify({
+      model,
+      max_tokens: 64,
+      stream,
+      messages: [{ role: "user", content: "say hi" }],
+    }),
+  });
+}
+
+/** #1515: a STREAMING `/v1/messages` turn of a named session — the banner
+ *  (block 0) path, which needs a session key to dedup per step. */
+async function postMessageStream(model: string, sessionId: string): Promise<Response> {
+  return realFetch(`${activeProxy!.url}/v1/messages`, {
+    method: "POST",
+    headers: {
+      connection: "close",
+      "Content-Type": "application/json",
+      "anthropic-version": "2023-06-01",
+    },
+    body: JSON.stringify({
+      model,
+      max_tokens: 64,
+      stream: true,
+      metadata: { user_id: JSON.stringify({ session_id: sessionId }) },
+      messages: [{ role: "user", content: "say hi" }],
+    }),
+  });
+}
+
 /** Register the fake providers through the SAME entry point the proxy uses,
  *  with an explicit config: no file is written, so a crashed run cannot leave
  *  a machine's real `~/.claudish/config.json` overwritten. */
@@ -335,6 +394,7 @@ beforeEach(() => {
   mediaCapOn = null;
   endpointHang = {};
   hangReleases.clear();
+  upstreamBody = {};
   // #654: the endpoint-budget family is per-endpoint-named, so it cannot sit
   // in SANDBOX_ENV_KEYS — sweep the whole family AND the module's global lease
   // registry; a leaked holder lease would phantom-Σ every later pin.
@@ -391,6 +451,9 @@ beforeEach(() => {
       return new Response("{}", { status: 200, headers: { "content-type": "application/json" } });
     }
     calls[which] = (calls[which] ?? 0) + 1;
+    if (!upstreamBody[which]) upstreamBody[which] = [];
+    const bodies = upstreamBody[which];
+    bodies.push(typeof init?.body === "string" ? init.body : String(init?.body ?? ""));
     // W33 (#628 review): a CONCURRENT request walls the target's nominal
     // bucket while this attempt is in flight, then the attempt serves 200 —
     // the state change the delegation-owner resolution must not observe.
@@ -1217,6 +1280,219 @@ describe("#598 — a walk step that dies connection-class advances once", () => 
     expect(earliestWalledReprobeAt("opus")).toBeDefined();
     // And a success credits the owner, it never disarms a bucket (TTL owns that).
     expect(isBucketWalled(bucketOfTr)).toBe(true);
+  }, 30_000);
+});
+
+// ─── #1515 — the WALK substitutes the model, and says so ─────────────────────
+//
+// Port of main's c2c3a75bc (lot C of the #641 port). Measured on ai-01 (06/12,
+// 19:22Z, AUTONOMOUS sidecar): a client asked `glm-5.3` and got `deepseek-flash`
+// back with NO notice header and no banner. The serve was the #299 B walk, which
+// by contract writes no arm — so the stream-notice gate (`isFailoverActive`)
+// could never fire for it. Doctrine: every substitution is announced. The walk
+// records the served step with a `walk` mark, which is the one licence honoured
+// while nothing is armed.
+//
+// Review of #1522 (po-2025) — two blocking findings, both pinned here:
+//  (1) the walk gets its OWN text. The armed banner's "… are also temporarily
+//      exhausted" is a claim the walk cannot make: it opens on a 529, a 400
+//      connection_error or a 1302, and steps over rungs it never called (a
+//      benched rung, an unroutable one). Its notice states the measured facts
+//      only — who served, its rank, the status the nominal attempt ended with,
+//      "for this request only" — and no instruction.
+//  (2) the walk's substitute gets the #747 (b) request-side note, scoped to
+//      the attempt and restored when the attempt does not serve.
+//
+// Ids: main numbers these W38-W45. This file's own W38-W40 are the #781/#1227
+// pins above — its numbering predates the port — so each title here carries
+// its issue, as the file's other ids do.
+//
+// Three adaptations to this base, each marked where it stands: main's bare
+// `resetWalk()` is `armCascade()` here; there is no
+// `CLAUDISH_FAILOVER_SONNET_RESET` on this base, so W42 steps over a rung held
+// in per-step backoff; and no `CLAUDISH_FAILOVER_1302_PATIENCE`, so W44's 1302
+// walks at once.
+describe("#1515 — a WALK-served turn is announced (header and banner), state unchanged", () => {
+  /** What no walk notice may claim or say. */
+  const BANNED = /exhaust|continue the work|keep working|Failover model active/i;
+  const noticeText = (r: Response): string | null => {
+    const raw = r.headers.get("x-claudish-failover-notice");
+    return raw ? Buffer.from(raw, "base64").toString("utf-8") : null;
+  };
+
+  test("W38 (#1515): OpenAI ingress, streamed — the walk-served response carries the notice header", async () => {
+    await spin();
+    armCascade();
+    const r = await postChat("claude-sonnet-5", true);
+    expect(r.status).toBe(200);
+    await r.text(); // drain the SSE so the server can close
+    expect(calls.nm).toBe(1);
+    expect(calls.s0).toBe(1);
+    const text = noticeText(r);
+    expect(text).toBeTruthy();
+    // Names the step that ACTUALLY served, not the nominal that refused.
+    expect(text).toContain("s0-ep@fake-s0");
+    expect(text).toContain("for this request only.");
+    expect(text).toContain("(HTTP 529 on the nominal attempt).");
+    expect(text).not.toMatch(BANNED);
+    // The announcement changes nothing in the failover state (#299 B).
+    expect(isFailoverActive("sonnet")).toBe(false);
+    expect(isBucketWalled(bucketOfNominal())).toBe(false);
+  }, 30_000);
+
+  test("W38 control (#1515): the walk does NOT serve (step 500) → original 529, no notice header", async () => {
+    await spin();
+    armCascade();
+    endpointStatus.s0 = 500;
+    const r = await postChat("claude-sonnet-5", true);
+    expect(r.status).toBe(529);
+    await r.text();
+    expect(r.headers.get("x-claudish-failover-notice")).toBeNull();
+  }, 30_000);
+
+  test("W38b (#1515): the same turn NON-streamed (JSON) carries the header too — the walk's text, not the armed form", async () => {
+    await spin();
+    armCascade();
+    const r = await postChat("claude-sonnet-5", false);
+    expect(r.status).toBe(200);
+    const body: any = await r.json();
+    expect(body.choices?.[0]?.message?.content ?? "").toContain("Hello from the cascade.");
+    const text = noticeText(r);
+    expect(text).toBeTruthy();
+    expect(text).toContain("s0-ep@fake-s0");
+    expect(text).toContain("for this request only.");
+    // The non-streamed builder's armed form ("the requests that follow it are
+    // not being served by the nominal model") is false for a one-request walk.
+    expect(text).not.toMatch(BANNED);
+    expect(text).not.toContain("requests that follow it");
+    expect(isFailoverActive("sonnet")).toBe(false);
+  }, 30_000);
+
+  test("W39 (#1515): /v1/messages, streamed — the banner rides block 0, once per session and step", async () => {
+    await spin();
+    armCascade();
+    const r1 = await postMessageStream("claude-sonnet-5", "walk-notice-sess");
+    expect(r1.status).toBe(200);
+    const sse1 = await r1.text();
+    const banner = bannerOf(sse1);
+    expect(banner).toContain("s0-ep@fake-s0");
+    expect(banner).toContain("for this request only.");
+    expect(banner).not.toMatch(BANNED);
+    expect(calls.s0).toBe(1);
+    // The NEXT turn of the same session walks again but does not repeat it.
+    const r2 = await postMessageStream("claude-sonnet-5", "walk-notice-sess");
+    expect(r2.status).toBe(200);
+    const sse2 = await r2.text();
+    expect(sse2).not.toContain("[claudish]");
+    expect(calls.s0).toBe(2);
+    expect(isFailoverActive("sonnet")).toBe(false);
+  }, 30_000);
+
+  // ── blocking finding 2 — the #747 (b) request-side note on a walk ──────────
+  test("W40 (#1515): the walk's substitute gets the request-side note — the banner's own text; the nominal attempt carries none", async () => {
+    await spin();
+    armCascade();
+    const r = await postMessageStream("claude-sonnet-5", "walk-note-sess");
+    const banner = bannerOf(await r.text());
+    expect(banner).toContain("for this request only.");
+    // The nominal attempt: no serving note (a nominal carries none).
+    expect(upstreamBody.nm).toHaveLength(1);
+    expect(noteCount(upstreamBody.nm[0])).toBe(0);
+    // The walk attempt: exactly ONE, and it is the banner's text — the client
+    // and the serving model read the same facts.
+    expect(upstreamBody.s0).toHaveLength(1);
+    expect(noteCount(upstreamBody.s0[0])).toBe(1);
+    expect(upstreamBody.s0[0]).toContain(JSON.stringify(banner).slice(1, -1));
+  }, 30_000);
+
+  test("W41 (#1515): CONNECTION class — nominal 400, step 0 dead: the advanced step carries ONE note (the failed attempt's was restored) and the banner states the 400", async () => {
+    await spin();
+    armCascade();
+    endpointStatus.nm = 400;
+    endpointStatus.s0 = 400;
+    const r = await postMessageStream("claude-sonnet-5", "walk-conn-sess");
+    const banner = bannerOf(await r.text());
+    expect(calls.s1).toBe(1);
+    expect(banner).toContain("s1-ep@fake-s1");
+    expect(banner).toContain("the 2nd fallback of the `sonnet` cascade, for this request only.");
+    // A connection error is not a plan event: the text says who did not serve
+    // THIS request, and stops there.
+    expect(banner).toContain(
+      "The nominal Sonnet model did not serve this request (HTTP 400 on the nominal attempt). The 1st fallback did not serve this request either."
+    );
+    expect(banner).not.toMatch(BANNED);
+    // Each attempt carried its own single note: the dead step's was restored
+    // before the advance, so nothing stacks on the step that served.
+    expect(upstreamBody.s0).toHaveLength(1);
+    expect(noteCount(upstreamBody.s0[0])).toBe(1);
+    expect(upstreamBody.s1).toHaveLength(1);
+    expect(noteCount(upstreamBody.s1[0])).toBe(1);
+    expect(upstreamBody.s1[0]).toContain("s1-ep@fake-s1");
+    expect(upstreamBody.s1[0]).not.toContain("s0-ep@fake-s0");
+    expect(upstreamBody.s1[0]).toContain(JSON.stringify(banner).slice(1, -1));
+    expect(isFailoverActive("sonnet")).toBe(false);
+  }, 30_000);
+
+  // ── blocking finding 1 — the skip classes: a rung never called is not "exhausted" ──
+  test("W42 (#1515): SKIP class — step 0 unservable for this request (healthy, never called): the notice does not call it exhausted", async () => {
+    await spin();
+    armCascade();
+    // v15 adaptation (#641 lot C): no `CLAUDISH_FAILOVER_SONNET_RESET` on this
+    // base. The rung the walk steps over is one held in per-step backoff —
+    // unservable for THIS request, healthy, never called: all the walk knows.
+    markStepFailed("sonnet", 0, "W42: step 0 benched before the walk");
+    const r = await postMessageStream("claude-sonnet-5", "walk-skip-sess");
+    const banner = bannerOf(await r.text());
+    expect(calls.s0 ?? 0).toBe(0); // never called — all the walk knows about it
+    expect(calls.s1).toBe(1);
+    expect(banner).toContain("the 2nd fallback of the `sonnet` cascade, for this request only.");
+    expect(banner).toContain(
+      "(HTTP 529 on the nominal attempt). The 1st fallback did not serve this request either."
+    );
+    expect(banner).not.toMatch(BANNED);
+    expect(upstreamBody.s1[0]).toContain(JSON.stringify(banner).slice(1, -1));
+  }, 30_000);
+
+  test("W43 (#1515): SKIP class — step 0 UNROUTABLE (zero calls, #769): the walk advances; the JSON header carries the walk text and the serving step one note", async () => {
+    await spin();
+    resetWalk({ CLAUDISH_FAILOVER_SONNET: "kimi@fake-kimi>s1-ep@fake-s1" });
+    const r = await postChat("claude-sonnet-5", false);
+    expect(r.status).toBe(200);
+    await r.json();
+    const text = noticeText(r);
+    expect(text).toBeTruthy();
+    expect(text).toContain("the 2nd fallback of the `sonnet` cascade, for this request only.");
+    expect(text).not.toMatch(BANNED);
+    expect(upstreamBody.s0).toBeUndefined(); // unroutable: construction threw, no call
+    expect(upstreamBody.s1).toHaveLength(1);
+    expect(noteCount(upstreamBody.s1[0])).toBe(1);
+    expect(isFailoverActive("sonnet")).toBe(false);
+  }, 30_000);
+
+  test("W44 (#1515): CONCURRENCY class — a 1302 on the nominal: the notice states the status the nominal attempt ended with", async () => {
+    // v15 adaptation (#641 lot C): no `CLAUDISH_FAILOVER_1302_PATIENCE` on
+    // this base (#1477 is not ported) — the 1302 walks at once, as W38 (#781)
+    // above shows.
+    await spin();
+    armCascade();
+    endpointStatus.nm = 1302;
+    const r = await postMessageStream("claude-sonnet-5", "walk-1302-sess");
+    const banner = bannerOf(await r.text());
+    expect(calls.s0).toBe(1);
+    expect(banner).toContain("the 1st fallback of the `sonnet` cascade, for this request only.");
+    expect(banner).toMatch(/\(HTTP \d+ on the nominal attempt\)\./);
+    expect(banner).not.toMatch(BANNED);
+    expect(upstreamBody.s0[0]).toContain(JSON.stringify(banner).slice(1, -1));
+  }, 30_000);
+
+  test("W45 (#1515): kill switch CLAUDISH_FAILOVER_REQUEST_NOTE=0 — no note upstream, the client's banner is unchanged", async () => {
+    process.env.CLAUDISH_FAILOVER_REQUEST_NOTE = "0";
+    await spin();
+    armCascade();
+    const r = await postMessageStream("claude-sonnet-5", "walk-kill-sess");
+    expect(bannerOf(await r.text())).toContain("for this request only.");
+    expect(upstreamBody.s0).toHaveLength(1);
+    expect(noteCount(upstreamBody.s0[0])).toBe(0);
   }, 30_000);
 });
 

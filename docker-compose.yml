@@ -460,6 +460,15 @@ services:
       - CLAUDISH_QWEN_THINKING=${CLAUDISH_QWEN_THINKING:-}
       # GLM thinking switch: passthrough (default) | disabled.
       - CLAUDISH_GLM_THINKING=${CLAUDISH_GLM_THINKING:-}
+      # #1877 old-reasoning trim, OFF by default, re-read per request:
+      # <share>:<keep> (example 0.15:8 — the hub's ids state a 1 000 000-token
+      # window and clients there compact near 300 k, so a share of 0.7 would
+      # never engage). Past <share> of the model's window the reasoning of all
+      # but the last <keep> assistant messages outside the current turn is
+      # left out.
+      - CLAUDISH_OLD_REASONING_TRIM=${CLAUDISH_OLD_REASONING_TRIM:-}
+      # Served-model patterns it applies to (#1751 grammar); unset = glm*,qwen*.
+      - CLAUDISH_OLD_REASONING_TRIM_MODELS=${CLAUDISH_OLD_REASONING_TRIM_MODELS:-}
       # GLM 5.4 reasoning_effort pin, sent verbatim: max | high | medium | low,
       # off = no pin. "high" is 5.4's default tier (probe 28/11). Re-read per request.
       - CLAUDISH_GLM54_EFFORT=${CLAUDISH_GLM54_EFFORT:-medium}
