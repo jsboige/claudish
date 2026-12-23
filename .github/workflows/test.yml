@@ -111,6 +111,18 @@ jobs:
           bun run typecheck 2>&1 | tee typecheck-output.txt
           test ${PIPESTATUS[0]} -eq 0
 
+      # #1918, the other half of the guard. The Windows-only groups run on the
+      # Windows leg of pester-scripts.yml, whose trigger is paths-scoped
+      # (scripts/**, package.json, the workflow file): a PR that touches ONLY
+      # packages/** never starts it, so without this step a Windows-only group
+      # could be added, renamed or left off the manifest by exactly the PRs
+      # that are most likely to do it. The guard is platform-blind: it reads
+      # markers and the manifest against the TREE, so it is just as strong
+      # here. -CheckOnly, never the run: on ubuntu the Windows-only groups are
+      # skipped, and a green-but-skipped verdict is the #1918 failure mode.
+      - name: Windows-only manifest guard (-CheckOnly, no group runs here) (#1918)
+        run: pwsh -NoProfile -File scripts/tests/ci-windows-only.ps1 -CheckOnly
+
       - name: Summary (total / sources / tests)
         if: always()
         run: |
