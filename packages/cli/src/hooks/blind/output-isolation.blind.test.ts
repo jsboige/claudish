@@ -1,3 +1,14 @@
+/**
+ * FR-7 / FR-8 / FR-9, protocol output isolation.
+ *
+ * Descriptor isolation (`isolateProtocolStdout`, X-9/X-12) binds `dup`/`dup2`
+ * from libc through `bun:ffi` — darwin and linux only. On a platform without
+ * that binding it reports `active: false` by design and the MCP server loads no
+ * user hook module (fail-closed): X-9 and X-12 state the POSIX descriptor
+ * contract and are skipped there, and the counterpart test states what the
+ * platform without isolation must do instead. The non-blind twin of X-9 is
+ * gated the same way (hooks/mcp-isolation.test.ts, `SUPPORTED`).
+ */
 import { describe, expect, test } from "bun:test";
 import { spawn } from "node:child_process";
 import {
@@ -10,6 +21,8 @@ import {
   textOf,
   until,
 } from "./support.ts";
+
+const ISOLATION_SUPPORTED = process.platform === "darwin" || process.platform === "linux";
 
 const escapeModule = `import {writeSync} from "node:fs";
 function write(prefix){
@@ -58,66 +71,131 @@ describe("FR-7 / FR-8 / FR-9 protocol output isolation (§4.2, §4.10, §11.5)",
       await f.close();
     }
   }, 20000);
-  test("X-9 stdin/signal/timer escape routes stay off MCP stdout while four requests answer", async () => {
-    const ws = new Workspace();
-    try {
-      const mod = ws.module("escape.ts", escapeModule);
-      ws.save({ hooks: { modules: [mod] } });
-      const p = ws.spawn(["--config", ws.configFile, "--mcp", "--debug-claudish"]);
-      rpc(p, 1, "initialize", {
-        protocolVersion: "2024-11-05",
-        capabilities: {},
-        clientInfo: { name: "blind-hook-test", version: "1" },
-      });
-      await until(
-        () => p.stdout.includes('"id":1') || p.stdout.includes('"id": 1'),
-        "MCP initialization response"
-      );
-      p.write(`${JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" })}\n`);
-      rpc(p, 2, "tools/list", {});
-      rpc(p, 3, "ping", {});
-      await until(() => ws.debug().includes("SCOPED-A"), "import-timer output in debug log");
-      expect(p.child.kill("SIGUSR2")).toBe(true);
-      rpc(p, 4, "tools/list", {});
-      await until(() => {
-        try {
-          return [1, 2, 3, 4].every((id) => rpcLines(p.stdout).some((row) => row.id === id));
-        } catch {
-          return false;
-        }
-      }, "all four MCP responses");
-      await until(
-        () =>
-          ["LEAK-C", "LEAK-D", "SCOPED-C", "SCOPED-D"].every((marker) => p.stderr.includes(marker)),
-        "descriptor writes on stderr"
-      );
-      await until(
-        () =>
-          ws.debug().includes("LEAK-A") &&
-          ws.debug().includes("LEAK-B") &&
-          ws.debug().includes("SCOPED-B"),
-        "captured scoped and unscoped debug writes"
-      );
+  test.skipIf(!ISOLATION_SUPPORTED)(
+    "X-9 stdin/signal/timer escape routes stay off MCP stdout while four requests answer",
+    async () => {
+      const ws = new Workspace();
+      try {
+        const mod = ws.module("escape.ts", escapeModule);
+        ws.save({ hooks: { modules: [mod] } });
+        const p = ws.spawn(["--config", ws.configFile, "--mcp", "--debug-claudish"]);
+        rpc(p, 1, "initialize", {
+          protocolVersion: "2024-11-05",
+          capabilities: {},
+          clientInfo: { name: "blind-hook-test", version: "1" },
+        });
+        await until(
+          () => p.stdout.includes('"id":1') || p.stdout.includes('"id": 1'),
+          "MCP initialization response"
+        );
+        p.write(`${JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" })}\n`);
+        rpc(p, 2, "tools/list", {});
+        rpc(p, 3, "ping", {});
+        await until(() => ws.debug().includes("SCOPED-A"), "import-timer output in debug log");
+        expect(p.child.kill("SIGUSR2")).toBe(true);
+        rpc(p, 4, "tools/list", {});
+        await until(() => {
+          try {
+            return [1, 2, 3, 4].every((id) => rpcLines(p.stdout).some((row) => row.id === id));
+          } catch {
+            return false;
+          }
+        }, "all four MCP responses");
+        await until(
+          () =>
+            ["LEAK-C", "LEAK-D", "SCOPED-C", "SCOPED-D"].every((marker) =>
+              p.stderr.includes(marker)
+            ),
+          "descriptor writes on stderr"
+        );
+        await until(
+          () =>
+            ws.debug().includes("LEAK-A") &&
+            ws.debug().includes("LEAK-B") &&
+            ws.debug().includes("SCOPED-B"),
+          "captured scoped and unscoped debug writes"
+        );
 
-      const lines = rpcLines(p.stdout);
-      expect(lines.length).toBeGreaterThanOrEqual(4);
-      for (const line of lines) expect(line.jsonrpc).toBe("2.0");
-      for (const id of [1, 2, 3, 4]) {
-        const answer = lines.filter((row) => row.id === id);
-        expect(answer).toHaveLength(1);
-        expect(answer[0]).toHaveProperty("result");
-        expect(answer[0]).not.toHaveProperty("error");
+        const lines = rpcLines(p.stdout);
+        expect(lines.length).toBeGreaterThanOrEqual(4);
+        for (const line of lines) expect(line.jsonrpc).toBe("2.0");
+        for (const id of [1, 2, 3, 4]) {
+          const answer = lines.filter((row) => row.id === id);
+          expect(answer).toHaveLength(1);
+          expect(answer[0]).toHaveProperty("result");
+          expect(answer[0]).not.toHaveProperty("error");
+        }
+        expect(p.stdout).not.toMatch(/LEAK|SCOPED/);
+        const debug = ws.debug();
+        expect(debug).toMatch(/\[stdout\][^\n]*LEAK-A/);
+        expect(debug).toMatch(/\[stdout\][^\n]*LEAK-B/);
+        expect(debug).toMatch(/\[hook [^\]\n]*escape[^\]\n]*\][^\n]*SCOPED-A/);
+        expect(debug).toMatch(/\[hook [^\]\n]*escape[^\]\n]*\][^\n]*SCOPED-B/);
+      } finally {
+        await ws.close();
       }
-      expect(p.stdout).not.toMatch(/LEAK|SCOPED/);
-      const debug = ws.debug();
-      expect(debug).toMatch(/\[stdout\][^\n]*LEAK-A/);
-      expect(debug).toMatch(/\[stdout\][^\n]*LEAK-B/);
-      expect(debug).toMatch(/\[hook [^\]\n]*escape[^\]\n]*\][^\n]*SCOPED-A/);
-      expect(debug).toMatch(/\[hook [^\]\n]*escape[^\]\n]*\][^\n]*SCOPED-B/);
-    } finally {
-      await ws.close();
-    }
-  }, 30000);
+    },
+    30000
+  );
+
+  test.skipIf(ISOLATION_SUPPORTED)(
+    "X-9 without descriptor isolation: the MCP server loads no user module, says so once, and stdout stays JSON-RPC",
+    async () => {
+      const ws = new Workspace();
+      try {
+        const mod = ws.module("escape.ts", escapeModule);
+        ws.save({ hooks: { modules: [mod] } });
+        const p = ws.spawn(["--config", ws.configFile, "--mcp", "--debug-claudish"]);
+        rpc(p, 1, "initialize", {
+          protocolVersion: "2024-11-05",
+          capabilities: {},
+          clientInfo: { name: "blind-hook-test", version: "1" },
+        });
+        await until(
+          () => p.stdout.includes('"id":1') || p.stdout.includes('"id": 1'),
+          "MCP initialization response"
+        );
+        p.write(`${JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" })}\n`);
+        rpc(p, 2, "tools/list", {});
+        rpc(p, 3, "ping", {});
+        rpc(p, 4, "tools/list", {});
+        await until(() => {
+          try {
+            return [1, 2, 3, 4].every((id) => rpcLines(p.stdout).some((row) => row.id === id));
+          } catch {
+            return false;
+          }
+        }, "all four MCP responses");
+        // The module's import timer fires 20 ms after its import, and each line
+        // written to stdin would fire its stdin listener: a module loaded here
+        // would have written by now, on this platform to stdout itself.
+        await Bun.sleep(1000);
+
+        const lines = rpcLines(p.stdout);
+        expect(lines.length).toBeGreaterThanOrEqual(4);
+        for (const line of lines) expect(line.jsonrpc).toBe("2.0");
+        for (const id of [1, 2, 3, 4]) {
+          const answer = lines.filter((row) => row.id === id);
+          expect(answer).toHaveLength(1);
+          expect(answer[0]).toHaveProperty("result");
+          expect(answer[0]).not.toHaveProperty("error");
+        }
+        expect(p.stdout).not.toMatch(/LEAK|SCOPED/);
+        // Said once, in plain words. The debug log names the reason.
+        const refusal =
+          "hook modules not loaded by the MCP server: this platform cannot keep hook output off the MCP protocol stream";
+        expect(p.stderr.split("\n").filter((line) => line.endsWith(refusal))).toEqual([
+          `[claudish] ${refusal}`,
+        ]);
+        const debug = ws.debug();
+        expect(debug).toContain("protocol stdout not isolated");
+        expect(debug).not.toMatch(/LEAK|SCOPED/);
+      } finally {
+        await ws.close();
+      }
+    },
+    30000
+  );
 
   test("X-9 positive control: bare Bun import really emits all four LEAK routes to stdout", async () => {
     const ws = new Workspace();
@@ -160,61 +238,65 @@ describe("FR-7 / FR-8 / FR-9 protocol output isolation (§4.2, §4.10, §11.5)",
     }
   }, 15000);
 
-  test("X-12 4 MiB protocol frame survives a reader starting one second late and callback fires", async () => {
-    const ws = new Workspace();
-    const size = 4 * 1024 * 1024;
-    const makeFrame = (n: number) => {
-      const head = '{"jsonrpc":"2.0","id":1,"result":{"text":"';
-      const tail = '"}}\n';
-      return head + "x".repeat(n - Buffer.byteLength(head + tail)) + tail;
-    };
-    const expected = Buffer.from(makeFrame(size));
-    const script = ws.file(
-      "backpressure.ts",
-      `import {isolateProtocolStdout} from ${JSON.stringify(OUTPUT_CAPTURE)};
+  test.skipIf(!ISOLATION_SUPPORTED)(
+    "X-12 4 MiB protocol frame survives a reader starting one second late and callback fires",
+    async () => {
+      const ws = new Workspace();
+      const size = 4 * 1024 * 1024;
+      const makeFrame = (n: number) => {
+        const head = '{"jsonrpc":"2.0","id":1,"result":{"text":"';
+        const tail = '"}}\n';
+        return head + "x".repeat(n - Buffer.byteLength(head + tail)) + tail;
+      };
+      const expected = Buffer.from(makeFrame(size));
+      const script = ws.file(
+        "backpressure.ts",
+        `import {isolateProtocolStdout} from ${JSON.stringify(OUTPUT_CAPTURE)};
       const out=isolateProtocolStdout();
       if(!out.active){process.stderr.write("ISOLATION-INACTIVE\\n");process.exit(2)}
       const head='{"jsonrpc":"2.0","id":1,"result":{"text":"';const tail='"}}\\n';
       const frame=head+"x".repeat(${size}-Buffer.byteLength(head+tail))+tail;
       out.protocolOut.write(frame,err=>{if(err){process.stderr.write(String(err));process.exit(1)}process.stderr.write("WRITE-CALLBACK\\n");process.exit(0)});`
-    );
-    const child = spawn(process.execPath, ["--no-env-file", script], {
-      cwd: ws.layout.cwd,
-      env: ws.layout.env,
-      stdio: ["ignore", "pipe", "pipe"],
-    });
-    let closed = false;
-    let stderr = "";
-    const received: Buffer[] = [];
-    child.stderr.on("data", (chunk: Buffer) => {
-      stderr += chunk.toString();
-    });
-    const exit = new Promise<number>((yes, no) => {
-      child.once("error", no);
-      child.once("close", (code) => {
-        closed = true;
-        yes(code ?? -1);
+      );
+      const child = spawn(process.execPath, ["--no-env-file", script], {
+        cwd: ws.layout.cwd,
+        env: ws.layout.env,
+        stdio: ["ignore", "pipe", "pipe"],
       });
-    });
-    const watchdog = setTimeout(() => child.kill("SIGKILL"), 12000);
-    try {
-      child.stdout.pause();
-      await Bun.sleep(1000); // This delay is the X-12 input, not an eventual-consistency guess.
-      child.stdout.on("data", (chunk: Buffer) => received.push(Buffer.from(chunk)));
-      child.stdout.resume();
-      expect(await exit).toBe(0);
-      expect(Buffer.concat(received)).toEqual(expected);
-      expect(stderr.split("\n").filter((line) => line === "WRITE-CALLBACK")).toEqual([
-        "WRITE-CALLBACK",
-      ]);
-      expect(JSON.parse(Buffer.concat(received).toString()).id).toBe(1);
-    } finally {
-      clearTimeout(watchdog);
-      if (!closed) {
-        child.kill("SIGKILL");
-        await exit;
+      let closed = false;
+      let stderr = "";
+      const received: Buffer[] = [];
+      child.stderr.on("data", (chunk: Buffer) => {
+        stderr += chunk.toString();
+      });
+      const exit = new Promise<number>((yes, no) => {
+        child.once("error", no);
+        child.once("close", (code) => {
+          closed = true;
+          yes(code ?? -1);
+        });
+      });
+      const watchdog = setTimeout(() => child.kill("SIGKILL"), 12000);
+      try {
+        child.stdout.pause();
+        await Bun.sleep(1000); // This delay is the X-12 input, not an eventual-consistency guess.
+        child.stdout.on("data", (chunk: Buffer) => received.push(Buffer.from(chunk)));
+        child.stdout.resume();
+        expect(await exit).toBe(0);
+        expect(Buffer.concat(received)).toEqual(expected);
+        expect(stderr.split("\n").filter((line) => line === "WRITE-CALLBACK")).toEqual([
+          "WRITE-CALLBACK",
+        ]);
+        expect(JSON.parse(Buffer.concat(received).toString()).id).toBe(1);
+      } finally {
+        clearTimeout(watchdog);
+        if (!closed) {
+          child.kill("SIGKILL");
+          await exit;
+        }
+        await ws.close();
       }
-      await ws.close();
-    }
-  }, 20000);
+    },
+    20000
+  );
 });
