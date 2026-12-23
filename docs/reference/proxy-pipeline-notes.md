@@ -195,11 +195,26 @@ catalog's. Measured 22/12: the catalog gives **1 000 000** tokens to `glm-5.3-fl
 700 000, past the compaction our clients do near 300 k); the operator picks `<share>` knowingly.
 A model whose window nothing states is never trimmed and says so once per process.
 
-**State** is keyed by the session id the client sends (`extractSessionKey`, `metadata.user_id`),
-bounded at 256 conversations (oldest dropped, and its next cut is a superset — never a restored
-prefix). A request **without** a session id, or **shorter** than the conversation that earned the
-cut (a sub-agent shares its parent's id, #317; a compacted main is short again), is left untouched
-and leaves the state alone; a conversation that fell under the share loses its cut.
+**State** is keyed by the session id the client sends (`extractSessionKey`, `metadata.user_id`)
+**and** by the conversation inside it (#1914): a digest of the first `user` message of the
+incoming request (`anthropicConversationDigest` — the text as is, else each `text` block's text
+and the type of every other block, sha256 cut to 16 hex; an image or a tool result is never
+hashed). A sub-agent shares its parent's id (#317) and opens with its own brief, so the two
+never read or write each other's cut point — each earns its own. Neither half alone holds: the
+session id alone shares a cut between parent and sub-agent, the conversation alone between two
+sessions opened with the same message. Bounded at 256 conversations (oldest dropped, and its
+next cut is a superset — never a restored prefix). Under one key the conversation only grows: a
+request with **fewer** messages than the one that earned the cut is a compaction, and the stored
+cut is dropped, so the conversation that grows from there is cut at its own point; a
+conversation that fell under the share loses its cut as well. A request without either half is
+left untouched. Known limits: a compaction that still presents the same opening and fewer
+messages is caught by the message count alone (Claude Code's own compaction rewrites the first
+message too, which changes the key anyway); a forked sub-agent replaying the parent's whole
+history under the same opening shares the parent's key (benign — the cut is a superset); two
+sub-agents with byte-identical briefs share one key; an under-the-share request of the same
+conversation (a truncated auxiliary request with the same opening) drops the state, costing at
+most one earlier step and one `[ReasoningTrim]` line; the line still names `session=` only, so a
+sub-agent's step reads like its parent's.
 
 **Accounting.** One `[ReasoningTrim]` line per step (AC7): `model= session= estTokensBefore=
 window= share= removedChars= messages= cut=<point>/<assistants>` — the clamp estimate, never

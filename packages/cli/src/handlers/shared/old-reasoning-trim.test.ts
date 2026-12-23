@@ -9,6 +9,11 @@
  * change of the prefix), AC3 (the current tool loop is never touched), AC4
  * (never the native lane, DeepSeek, MiniMax, Kimi or Codex), AC5 (a present
  * field stays present and empty), AC7 (one line per cut).
+ *
+ * #1914 — the state key is the session id AND the conversation inside it (a
+ * digest of the first user message), and a compaction by the client drops the
+ * stored cut: both pinned below. Its own AC2, parent → sub-agent → parent
+ * byte-identical, is pinned through the real converter in the wire file.
  */
 
 import { afterEach, describe, expect, test } from "bun:test";
@@ -19,6 +24,7 @@ import {
   REASONING_TRIM_MODELS_ENV,
   type ReasoningTrimConfig,
   type ReasoningTrimRequest,
+  anthropicConversationDigest,
   anthropicHumanBoundary,
   parseReasoningTrim,
   readReasoningTrimConfig,
@@ -96,6 +102,9 @@ function request(messages: any[], over: Partial<ReasoningTrimRequest> = {}): Rea
   return {
     config: CONFIG,
     sessionKey: "session-a",
+    // #1914: one conversation under that id. Another one under the same id
+    // passes its own value (`conversation`), as a sub-agent or a compaction does.
+    conversation: "conversation-a",
     messageCount: messages.length,
     estimate: ABOVE,
     window: WINDOW,
@@ -338,6 +347,9 @@ describe("#1877 — the cut: reasoning before the point, never the current loop,
     const messages = history(10);
     expect(trimOldReasoning(messages, request(messages, { sessionKey: null })).trimmed).toBe(0);
     expect(trimOldReasoning(messages, request(messages, { sessionKey: "" })).trimmed).toBe(0);
+    // #1914: the conversation half is required too — either half missing, nothing is trimmed.
+    expect(trimOldReasoning(messages, request(messages, { conversation: null })).trimmed).toBe(0);
+    expect(trimOldReasoning(messages, request(messages, { conversation: "" })).trimmed).toBe(0);
     for (const window of [0, -1, Number.NaN]) {
       expect(trimOldReasoning(messages, request(messages, { window })).trimmed).toBe(0);
     }
@@ -437,6 +449,7 @@ describe("#1877 — the boundary: read on the incoming Anthropic request", () =>
     const outcome = trimOldReasoning(converted, {
       config: CONFIG,
       sessionKey: "s-loop",
+      conversation: "conversation-loop",
       messageCount: 3,
       estimate: ABOVE,
       window: WINDOW,
@@ -526,57 +539,157 @@ describe("#1877 — the steps: the cut point stays put between them (AC2)", () =
   });
 });
 
-describe("#1877 — the state: keyed by session, deaf to other conversations under the same id", () => {
-  test("T1: a shorter conversation under the same id (a sub-agent, #317) is left untouched and changes nothing", () => {
+describe("#1914 — the state: one cut point per conversation — the session id AND its first message", () => {
+  /** One more human turn between two requests: the conversation is append-only. */
+  function grow(messages: any[], i: number): void {
+    messages.push({ role: "user", content: `question ${i}` });
+    messages.push(thought(i));
+  }
+
+  const empties = (n: number): string[] => Array.from({ length: n }, () => "");
+  const intact = (r: (string | undefined)[]): boolean =>
+    r.every((x) => typeof x === "string" && x.length === 40);
+
+  test("T1: a sub-agent under its parent's id is another conversation — its own cut, the parent's untouched", () => {
     const parent = history(20);
     trimOldReasoning(parent, request(parent));
     const parentBody = JSON.stringify(parent);
 
+    // #317: the sub-agent sends the parent's session id. Its first user message
+    // is its brief, so it is not the conversation that earned the parent's cut:
+    // past the share it earns its own (5 assistants, keep 2).
     const subAgent = history(5);
-    const outcome = trimOldReasoning(subAgent, request(subAgent));
-    expect(outcome.trimmed).toBe(0);
-    expect(reasoning(subAgent).every((r) => r?.length === 40)).toBe(true);
+    const outcome = trimOldReasoning(subAgent, request(subAgent, { conversation: "sub-agent" }));
+    expect(outcome).toMatchObject({ stepped: true, cutBefore: 3, trimmed: 3 });
+    expect(reasoning(subAgent).slice(0, 3)).toEqual(empties(3));
+    expect(intact(reasoning(subAgent).slice(3))).toBe(true);
 
     // The parent's next request finds its cut where it was: no byte before the new turn moves.
     parent.push({ role: "user", content: "next" });
     const next = trimOldReasoning(parent, request(parent));
-    expect(next.stepped).toBe(false);
+    expect(next).toMatchObject({ stepped: false, cutBefore: 18, trimmed: 0 });
     expect(JSON.stringify(parent.slice(0, 40))).toBe(parentBody);
     // 20 assistants, keep 2: the cut was 18 and it still is.
-    expect(reasoning(parent).slice(0, 18)).toEqual(Array.from({ length: 18 }, () => ""));
-    expect(
-      reasoning(parent)
-        .slice(18, 20)
-        .every((r) => r?.length === 40)
-    ).toBe(true);
+    expect(reasoning(parent).slice(0, 18)).toEqual(empties(18));
+    expect(intact(reasoning(parent).slice(18, 20))).toBe(true);
   });
 
   test("T2: another session has its own cut point", () => {
     const a = history(10);
-    const b = history(4);
+    // Long enough to read a's state if the session id were not half of the key.
+    const b = history(12);
     trimOldReasoning(a, request(a));
     const outcome = trimOldReasoning(b, request(b, { sessionKey: "session-b" }));
-    expect(outcome.stepped).toBe(true);
-    expect(outcome.cutBefore).toBe(2);
+    expect(outcome).toMatchObject({ stepped: true, cutBefore: 10 });
     expect(reasoning(a)[2]).toBe("");
-    expect(reasoning(b)[2]).toBe(thought(2).reasoning_content);
+    // b is cut at ITS point, 10 — not at a's 8: the message at ordinal 10 keeps its reasoning.
+    expect(reasoning(b).slice(0, 10)).toEqual(empties(10));
+    expect(reasoning(b)[10]).toBe(thought(10).reasoning_content);
   });
 
-  test("T3: a compacted conversation loses the cut once it is under the share again", () => {
+  test("T3: a compaction drops the stored cut — growing past the share again is a FIRST cut of the new conversation", () => {
     const before = history(40);
-    trimOldReasoning(before, request(before));
+    trimOldReasoning(before, request(before)); // 38 cut, at 80 messages
     // The client compacts: far fewer messages, far fewer tokens.
     const compacted = history(3);
     expect(trimOldReasoning(compacted, request(compacted, { estimate: 1 })).trimmed).toBe(0);
-    // It grows back past the old message count while still under the share:
-    // the old cut is not this conversation's any more.
+    expect(intact(reasoning(compacted))).toBe(true);
+    // It grows back PAST the share while still shorter than the old conversation
+    // was at its cut (80 messages). The old point is not this conversation's,
+    // and its length is no measure of this one: the new conversation is cut at
+    // once, at its own point (12 assistants, keep 2).
+    const regrown = history(12);
+    const second = trimOldReasoning(regrown, request(regrown));
+    expect(second).toMatchObject({ stepped: true, cutBefore: 10, trimmed: 10 });
+    expect(reasoning(regrown).slice(0, 10)).toEqual(empties(10));
+    expect(intact(reasoning(regrown).slice(10))).toBe(true);
+
+    // The same compaction landing still PAST the share — nothing but the
+    // message count then says the conversation was rewritten — drops the cut
+    // too: the new conversation's cut is a FIRST one (12 assistants, keep 2).
+    const older = history(40);
+    trimOldReasoning(older, request(older, { sessionKey: "session-b" }));
+    const stillPast = history(12);
+    expect(
+      trimOldReasoning(stillPast, request(stillPast, { sessionKey: "session-b" }))
+    ).toMatchObject({ stepped: true, cutBefore: 10 });
+  });
+
+  test("T3b: the conversation that earned the cut, back under the share, loses that cut", () => {
+    const before = history(40);
+    trimOldReasoning(before, request(before));
+    // Grown (90 messages) but under the share: served whole, and the stored
+    // point is not held for a conversation that is no longer past the share.
     const regrown = history(45);
-    trimOldReasoning(regrown, request(regrown, { estimate: BELOW }));
-    expect(reasoning(regrown).every((r) => r?.length === 40)).toBe(true);
+    expect(trimOldReasoning(regrown, request(regrown, { estimate: BELOW })).trimmed).toBe(0);
+    expect(intact(reasoning(regrown))).toBe(true);
     // Crossing the share is then a FIRST cut: immediate, at its own point.
     regrown.push({ role: "user", content: "next" });
     const outcome = trimOldReasoning(regrown, request(regrown));
     expect(outcome).toMatchObject({ stepped: true, cutBefore: 43, trimmed: 43 });
+  });
+
+  test("T3c: a compaction that lands still PAST the share is one all the same — cut once, then left alone", () => {
+    const before = history(40);
+    trimOldReasoning(before, request(before)); // 38 cut, at 80 messages
+    // Compacted, but not under the share: nothing but the message count says
+    // that the conversation was rewritten.
+    const compacted = history(12);
+    const second = trimOldReasoning(compacted, request(compacted));
+    expect(second).toMatchObject({ stepped: true, cutBefore: 10 });
+    // It grows: its prefix does not move again before the dwell — neither the
+    // old conversation's point (38) nor its dwell is this one's.
+    let previous = JSON.stringify(compacted.map((m) => m.reasoning_content));
+    for (let i = 12; i < 17; i++) {
+      grow(compacted, i);
+      trimOldReasoning(compacted, request(compacted));
+      const now = JSON.stringify(compacted.slice(0, -2).map((m) => m.reasoning_content));
+      expect(now, `request ${i}`).toBe(previous);
+      previous = JSON.stringify(compacted.map((m) => m.reasoning_content));
+    }
+  });
+
+  test("T6 (AC2): a sub-agent with MORE messages than the parent's cut never reads or writes that cut", () => {
+    const parent = history(20);
+    trimOldReasoning(parent, request(parent)); // 18 cut, at 40 messages
+    const parentBody = JSON.stringify(parent);
+
+    // Same session id as the parent, more messages than it had at its cut.
+    const subAgent = history(30);
+    const own = trimOldReasoning(subAgent, request(subAgent, { conversation: "sub-agent" }));
+    expect(own).toMatchObject({ stepped: true, cutBefore: 28 });
+    expect(reasoning(subAgent).slice(0, 28)).toEqual(empties(28));
+    expect(intact(reasoning(subAgent).slice(28))).toBe(true);
+
+    // The parent again: no byte before its new turn moved, and its cut is where it was.
+    parent.push({ role: "user", content: "next" });
+    const next = trimOldReasoning(parent, request(parent));
+    expect(JSON.stringify(parent.slice(0, 40))).toBe(parentBody);
+    expect(next).toMatchObject({ stepped: false, cutBefore: 18, trimmed: 0 });
+    expect(intact(reasoning(parent).slice(18, 20))).toBe(true);
+  });
+
+  test("T7: a step of the sub-agent is not the parent's — each keeps its own point and its own dwell", () => {
+    const parent = history(20);
+    trimOldReasoning(parent, request(parent)); // parent: 18
+    const subAgent = history(30);
+    trimOldReasoning(subAgent, request(subAgent, { conversation: "sub-agent" })); // sub-agent: 28
+
+    // The sub-agent runs ten requests ahead and takes a step of its own.
+    let ahead = { stepped: false, cutBefore: 0 };
+    for (let i = 30; i < 40; i++) {
+      grow(subAgent, i);
+      ahead = trimOldReasoning(subAgent, request(subAgent, { conversation: "sub-agent" }));
+    }
+    expect(ahead).toMatchObject({ stepped: true, cutBefore: 38 });
+    expect(reasoning(subAgent).slice(0, 38)).toEqual(empties(38));
+
+    // The parent's very next request still carries ITS point (18, not 28 or
+    // 38) and owes the dwell of its own first cut: no step on its 2nd request.
+    grow(parent, 20);
+    const next = trimOldReasoning(parent, request(parent));
+    expect(next).toMatchObject({ stepped: false, cutBefore: 18 });
+    expect(intact(reasoning(parent).slice(18, 21))).toBe(true);
   });
 
   test("T4: the keep window holds against an older, larger cut point", () => {
@@ -614,6 +727,89 @@ describe("#1877 — the state: keyed by session, deaf to other conversations und
     expect(outcome.stepped).toBe(true);
     expect(outcome.cutBefore).toBeGreaterThanOrEqual(8);
     expect(reasoning(again).slice(0, 8)).toEqual(Array.from({ length: 8 }, () => ""));
+  });
+});
+
+describe("#1914 — the conversation digest: the first user message, and nothing later", () => {
+  const first = (content: unknown): any => ({ role: "user", content });
+
+  test("D1: the same text is one conversation, sent as a string or in text blocks", () => {
+    const asString = anthropicConversationDigest([first("hello"), thought(0)]);
+    const asBlocks = anthropicConversationDigest([
+      first([{ type: "text", text: "hello" }]),
+      thought(0),
+    ]);
+    expect(asString).toMatch(/^[0-9a-f]{16}$/);
+    expect(asBlocks).toBe(asString);
+    // Two text blocks are read in their order: another message, another conversation.
+    const two = anthropicConversationDigest([
+      first([
+        { type: "text", text: "hello" },
+        { type: "text", text: "<system-reminder>context</system-reminder>" },
+      ]),
+    ]);
+    expect(two).not.toBe(asString);
+  });
+
+  test("D2: the turns after the opening leave it unchanged; another opening is another conversation", () => {
+    const opening = anthropicConversationDigest([{ role: "user", content: "fix the bug" }]);
+    // Thirty turns appended: still the same conversation.
+    const grown = [{ role: "user", content: "fix the bug" }, ...history(30)];
+    expect(anthropicConversationDigest(grown)).toBe(opening);
+    // A sub-agent's brief, a compaction's summary: each opens another conversation.
+    expect(
+      anthropicConversationDigest([{ role: "user", content: "a sub-agent's brief" }])
+    ).not.toBe(opening);
+    const compacted = [
+      { role: "user", content: "This session is being continued from a previous conversation…" },
+      ...history(3),
+    ];
+    expect(anthropicConversationDigest(compacted)).not.toBe(opening);
+  });
+
+  test("D3: an image or a tool result beside the text is not hashed — only that it is there", () => {
+    const text = [{ type: "text", text: "look at this" }];
+    const withImage = (pixels: string): any => ({
+      role: "user",
+      content: [
+        { type: "image", source: { type: "base64", media_type: "image/png", data: pixels } },
+        ...text,
+      ],
+    });
+    const a = anthropicConversationDigest([withImage("A".repeat(100_000))]);
+    const b = anthropicConversationDigest([withImage("B".repeat(100_000))]);
+    // The bytes of an image are never read, so their size is never a cost.
+    expect(a).toBe(b);
+    // Its presence is: a message with an image is not the text alone.
+    expect(a).not.toBe(anthropicConversationDigest([first(text)]));
+    const tool = anthropicConversationDigest([
+      first([{ type: "tool_result", tool_use_id: "t", content: "a result" }, ...text]),
+    ]);
+    expect(tool).not.toBe(anthropicConversationDigest([first(text)]));
+    expect(tool).not.toBe(a);
+  });
+
+  test("D4: no user message, or not a message list → null; an odd shape never throws", () => {
+    for (const incoming of [
+      undefined,
+      null,
+      "x",
+      7,
+      {},
+      { messages: [] },
+      [],
+      [{ role: "assistant", content: "hi" }],
+      [{ role: "system", content: "x" }],
+      [null, 3],
+    ]) {
+      expect(anthropicConversationDigest(incoming), String(incoming)).toBeNull();
+    }
+    // A user message without content, or with blocks of no known shape, is
+    // still a conversation.
+    expect(anthropicConversationDigest([{ role: "user" }, null])).toMatch(/^[0-9a-f]{16}$/);
+    expect(
+      anthropicConversationDigest([{ role: "user", content: [null, 3, { type: "image" }] }])
+    ).toMatch(/^[0-9a-f]{16}$/);
   });
 });
 

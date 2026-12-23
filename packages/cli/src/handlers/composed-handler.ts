@@ -104,6 +104,7 @@ import { extractSessionKey, isQuotaExhaustion } from "../fork/failover.js";
 import { parseModelSpec } from "../providers/model-parser.js";
 import {
   announceReasoningTrimUnknownWindow,
+  anthropicConversationDigest,
   anthropicHumanBoundary,
   readReasoningTrimConfig,
   readReasoningTrimPatterns,
@@ -767,6 +768,9 @@ export class ComposedHandler implements ModelHandler {
       const request: ReasoningTrimRequest = {
         config,
         sessionKey: extractSessionKey(claudeRequest),
+        // #1914 — the conversation inside that session: a sub-agent shares its
+        // parent's id, and opens with its own brief.
+        conversation: anthropicConversationDigest(claudeRequest?.messages),
         messageCount: Array.isArray(claudeRequest?.messages) ? claudeRequest.messages.length : 0,
         estimate: estimateClampTokens(claudeRequest),
         window,
