@@ -22,29 +22,36 @@ import {
   MIN_REQUESTS_BETWEEN_CUTS,
   REASONING_TRIM_ENV,
   REASONING_TRIM_MODELS_ENV,
+  REASONING_TRIM_SESSIONS_ENV,
   type ReasoningTrimConfig,
   type ReasoningTrimRequest,
   anthropicConversationDigest,
   anthropicHumanBoundary,
   parseReasoningTrim,
+  parseReasoningTrimSessions,
   readReasoningTrimConfig,
   readReasoningTrimPatterns,
+  readReasoningTrimSessions,
   reasoningTrimAppliesTo,
   reasoningTrimLine,
   reasoningTrimNever,
   reasoningTrimPatterns,
+  reasoningTrimSessionInScope,
   resetOldReasoningTrimForTests,
   trimOldReasoning,
 } from "./old-reasoning-trim.js";
 
 const savedGate = process.env[REASONING_TRIM_ENV];
 const savedList = process.env[REASONING_TRIM_MODELS_ENV];
+const savedScope = process.env[REASONING_TRIM_SESSIONS_ENV];
 
 afterEach(() => {
   if (savedGate === undefined) delete process.env[REASONING_TRIM_ENV];
   else process.env[REASONING_TRIM_ENV] = savedGate;
   if (savedList === undefined) delete process.env[REASONING_TRIM_MODELS_ENV];
   else process.env[REASONING_TRIM_MODELS_ENV] = savedList;
+  if (savedScope === undefined) delete process.env[REASONING_TRIM_SESSIONS_ENV];
+  else process.env[REASONING_TRIM_SESSIONS_ENV] = savedScope;
   resetOldReasoningTrimForTests();
 });
 
@@ -120,6 +127,7 @@ describe("#1877 — the gate: <share>:<keep>, and nothing else is armed", () => 
   test("U1: the env names are the ones compose lists", () => {
     expect(REASONING_TRIM_ENV).toBe("CLAUDISH_OLD_REASONING_TRIM");
     expect(REASONING_TRIM_MODELS_ENV).toBe("CLAUDISH_OLD_REASONING_TRIM_MODELS");
+    expect(REASONING_TRIM_SESSIONS_ENV).toBe("CLAUDISH_OLD_REASONING_TRIM_SESSIONS");
   });
 
   test("U2: unset, empty or blank is inert", () => {
@@ -828,5 +836,70 @@ describe("#1877 — the line (AC7)", () => {
     expect(line).toContain("model=glm@glm-5.3-flash");
     // No reasoning text, no request content in an operational line.
     expect(line).not.toContain("reasoning 0");
+  });
+});
+
+describe("#1955 — the scope: which sessions the trim applies to", () => {
+  test("S1: unset, empty or blank = no scope — the gate keeps its old, process-wide behavior", () => {
+    // The empty string is what compose injects for an unset name (#310), so
+    // "empty" must never mean "nobody".
+    for (const raw of [undefined, null, "", "   ", " \t "]) {
+      expect(parseReasoningTrimSessions(raw), JSON.stringify(raw)).toBeNull();
+      expect(reasoningTrimSessionInScope("any-session", parseReasoningTrimSessions(raw))).toBe(
+        true
+      );
+    }
+  });
+
+  test("S2: a list names exactly its ids — no glob, no substring, no case folding", () => {
+    expect(parseReasoningTrimSessions("trial-a")).toEqual(["trial-a"]);
+    expect(parseReasoningTrimSessions(" one , two ,three ")).toEqual(["one", "two", "three"]);
+    const scope = parseReasoningTrimSessions("trial-a,trial-b");
+    expect(reasoningTrimSessionInScope("trial-a", scope)).toBe(true);
+    expect(reasoningTrimSessionInScope("trial-b", scope)).toBe(true);
+    expect(reasoningTrimSessionInScope("student-b", scope)).toBe(false);
+    expect(reasoningTrimSessionInScope("trial", scope)).toBe(false); // not a prefix
+    expect(reasoningTrimSessionInScope("trial-a-longer", scope)).toBe(false); // not a glob
+    expect(reasoningTrimSessionInScope("TRIAL-A", scope)).toBe(false); // ids are case-sensitive
+    expect(reasoningTrimSessionInScope(" trial-a", scope)).toBe(false); // the id is not cleaned
+  });
+
+  test("S2b: an entry that is spaces only names nobody — an unattributed request stays untouched", () => {
+    // "a,,b": an empty id is not an id; " , " is a list of nothing, so it
+    // selects nothing — unlike the blank string, which is "no scope at all".
+    const scope = parseReasoningTrimSessions("a, ,b");
+    expect(scope).toEqual(["a", "b"]);
+    expect(reasoningTrimSessionInScope("", scope)).toBe(false);
+    expect(reasoningTrimSessionInScope(" ", scope)).toBe(false);
+    expect(parseReasoningTrimSessions(" , ")).toEqual([]);
+    expect(reasoningTrimSessionInScope("trial-a", parseReasoningTrimSessions(" , "))).toBe(false);
+  });
+
+  test("S2c: the comparison is the WHOLE id — a shared prefix never selects", () => {
+    const scope = parseReasoningTrimSessions("abcdefgh-one");
+    expect(reasoningTrimSessionInScope("abcdefgh-two", scope)).toBe(false);
+    expect(reasoningTrimSessionInScope("abcdefgh", scope)).toBe(false);
+    expect(reasoningTrimSessionInScope("abcdefgh-one", scope)).toBe(true);
+    expect(reasoningTrimSessionInScope("abcdefgh-one-more", scope)).toBe(false);
+  });
+
+  test("S3: with a scope, a request without a session id is never trimmed", () => {
+    const scope = parseReasoningTrimSessions("trial-a");
+    expect(reasoningTrimSessionInScope(null, scope)).toBe(false);
+    expect(reasoningTrimSessionInScope(undefined, scope)).toBe(false);
+    expect(reasoningTrimSessionInScope("", scope)).toBe(false);
+  });
+
+  test("S4: read per request — a flip of the env is read at the next call, without a restart", () => {
+    delete process.env[REASONING_TRIM_SESSIONS_ENV];
+    expect(readReasoningTrimSessions()).toBeNull();
+    process.env[REASONING_TRIM_SESSIONS_ENV] = "trial-a";
+    expect(readReasoningTrimSessions()).toEqual(["trial-a"]);
+    process.env[REASONING_TRIM_SESSIONS_ENV] = "trial-a, trial-b";
+    expect(readReasoningTrimSessions()).toEqual(["trial-a", "trial-b"]);
+    process.env[REASONING_TRIM_SESSIONS_ENV] = "";
+    expect(readReasoningTrimSessions()).toBeNull();
+    delete process.env[REASONING_TRIM_SESSIONS_ENV];
+    expect(readReasoningTrimSessions()).toBeNull();
   });
 });

@@ -108,8 +108,10 @@ import {
   anthropicHumanBoundary,
   readReasoningTrimConfig,
   readReasoningTrimPatterns,
+  readReasoningTrimSessions,
   reasoningTrimAppliesTo,
   reasoningTrimLine,
+  reasoningTrimSessionInScope,
   trimOldReasoning,
   type ReasoningTrimConfig,
   type ReasoningTrimRequest,
@@ -749,7 +751,13 @@ export class ComposedHandler implements ModelHandler {
    * never trimmed, and says so once per process. Never throws: the trim is a
    * saving, never a condition of the request.
    */
-  private applyReasoningTrim(claudeRequest: any, messages: any[], config: ReasoningTrimConfig): void {
+  private applyReasoningTrim(
+    claudeRequest: any,
+    messages: any[],
+    config: ReasoningTrimConfig,
+    /** #1955: the session key the scope was decided on — the same reading, never a second one. */
+    sessionKey: string | null
+  ): void {
     try {
       const concrete = parseModelSpec(this.targetModel).isExplicitProvider
         ? this.targetModel
@@ -767,7 +775,7 @@ export class ComposedHandler implements ModelHandler {
       }
       const request: ReasoningTrimRequest = {
         config,
-        sessionKey: extractSessionKey(claudeRequest),
+        sessionKey,
         // #1914 — the conversation inside that session: a sub-agent shares its
         // parent's id, and opens with its own brief.
         conversation: anthropicConversationDigest(claudeRequest?.messages),
@@ -812,14 +820,19 @@ export class ComposedHandler implements ModelHandler {
     // reasoning of every earlier turn back on every request. Past a share of
     // the window it is left out, in steps, never inside the current tool
     // loop. Inert unless the operator sets the knob (shared/old-reasoning-trim.ts).
+    // #1955 — the trial runs on ONE session: with
+    // CLAUDISH_OLD_REASONING_TRIM_SESSIONS set, only the listed sessions are
+    // trimmed. Unset/empty = every session, exactly as before.
     const reasoningTrim = readReasoningTrimConfig();
+    const trimSession = reasoningTrim ? extractSessionKey(claudeRequest) : null;
     if (
       reasoningTrim &&
+      reasoningTrimSessionInScope(trimSession, readReasoningTrimSessions()) &&
       !reasoningRoundtrip &&
       this.resolveStreamFormat() === "openai-sse" &&
       reasoningTrimAppliesTo(this.targetModel, readReasoningTrimPatterns())
     ) {
-      this.applyReasoningTrim(claudeRequest, messages, reasoningTrim);
+      this.applyReasoningTrim(claudeRequest, messages, reasoningTrim, trimSession);
     }
     // Strict-schema backends reject unknown fields. Must happen HERE, on the
     // converted messages — the thinking-block strip further down cannot reach

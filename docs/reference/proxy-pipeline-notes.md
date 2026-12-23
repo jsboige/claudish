@@ -222,11 +222,34 @@ request content. `input_tokens` is what the provider counted after the cut (AC6)
 the client delays its own compaction. Mutation proved on the seat (AC8): `MIN_REQUESTS_BETWEEN_CUTS
 = 0` turns AC2 red (S1 and S2), restored value green.
 
-**Before switching it on** (issue's own condition): the hub's env is fixed at create (#310), so
-arming is a drained recreate announced on `global` first; then one non-student session, 24 h
-before/after (compactions per 100 requests, cache-read share, rate of turns without a tool call).
-Revert = unset the variable, same gesture. Tests: `handlers/shared/old-reasoning-trim.test.ts`
-(unit) and `handlers/composed-handler-reasoning-trim.test.ts` (outbound wire).
+**Session scope (#1955) — `CLAUDISH_OLD_REASONING_TRIM_SESSIONS`**, env only, unset by default,
+read per request: a comma-separated list of the session ids the trim applies to (the
+`session_id` of the client's `metadata.user_id`, `extractSessionKey`). **Unset, empty or blank =
+every session, exactly as before this knob existed** — "" is what compose injects for an unset
+name (#310), so "empty" must never read as "nobody". Set, only the listed sessions are trimmed;
+a request of another session, or without a session id, is sent as when the gate is off. Ids are
+compared **exactly**, case-sensitively, entries' surrounding spaces dropped — never a glob, never
+a prefix: a pattern would name sessions the operator did not list. A sub-agent shares its
+parent's id (#317), so the sub-agents of a listed session are in the scope. The scope NARROWS the
+gate, never widens it: model list, never-list and wire still apply, and it is not a state key —
+the cut point stays per session AND conversation (#1914).
+
+**Why the scope is by session and not by machine and workspace.** Measured on myia-po-2024 on
+23/12: its client sends `x-claudish-machine: myia-po-2024` and **no `x-claudish-workspace`**
+(header names only, read from the client settings by a script), so a `machine:workspace` scope
+would select nothing on the very lane the trial proposes, and a machine-only scope would take
+every workspace of that machine. The session id is present, exact, and already read here.
+
+**Before switching it on** (#1877's own condition, carried by #1955): the hub's env is fixed at
+create (#310), so arming is a drained recreate announced on `global` first. Then one non-student
+session, 24 h against its own 24 h before: compactions per 100 main-thread requests
+(`scripts/compaction-census.py --per-session`), cache-read share, turns ending without a tool
+call (`scripts/turn-end-census.py`), plus the `[ReasoningTrim]` lines. The session, the request
+floor and the stop conditions are written in #1955, before the measure.
+Revert = unset the gate, or empty the session list, same gesture. Tests:
+`handlers/shared/old-reasoning-trim.test.ts` (unit),
+`handlers/composed-handler-reasoning-trim.test.ts` (the cut on the wire) and
+`handlers/composed-handler-reasoning-trim-sessions.test.ts` (the scope on the wire).
 
 ---
 
