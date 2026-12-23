@@ -1628,3 +1628,18 @@ by design; read the hub.
   headers. A value the parser cannot read shows there as an **omitted field**
   (fail open), never as a wrong number.
 
+## The sibling on the native lane: Anthropic's subscription gauges (#1876)
+
+`anthropicUsage` on `/health` is the same kind of field for api.anthropic.com:
+`windows.5h` / `windows.7d` (`utilization` as a fraction, `resetAt` epoch
+seconds), `status`, `representativeClaim`, and `readAtMs` per field. One entry
+per **access token**, not per login — a token is renewed several times a day,
+so one machine can hold several entries: **take the one with the newest
+`readAtMs`**. An entry nobody has read for more than 12 h leaves the list, and
+its `slot` is never reused.
+
+```sh
+curl -s http://<hub>:3000/health | jq .anthropicUsage          # from the LAN
+docker logs claudish-proxy --since 24h 2>&1 | grep -F '[AnthropicUsage]'   # on the hub's host
+```
+

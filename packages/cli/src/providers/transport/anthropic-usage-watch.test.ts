@@ -29,6 +29,7 @@ import {
 } from "../../test-support/anthropic-usage-fixtures.js";
 import {
   ANTHROPIC_USAGE_PREFIX,
+  ANTHROPIC_USAGE_SLOT_MAX_AGE_MS,
   type AnthropicUsageCredentialHealth,
   announcedWallResetFor,
   anthropicUsageCredentialDigest,
@@ -864,5 +865,96 @@ describe("#1905 — the announced reset of a native 429", () => {
       expect(lines).toEqual([]);
       expect(anthropicUsageHealth()).toEqual({ credentials: [] });
     });
+  });
+});
+
+describe("#1904 review — a slot is an access token, not a login", () => {
+  const HOUR = 3_600_000;
+  const gauges = ANTHROPIC_USAGE_BOTH_WINDOWS_SYNTHETIC;
+  const slots = () => anthropicUsageHealth().credentials.map((c) => c.slot);
+
+  test("each new token takes the next number, in first-seen order; the same token is one entry", () => {
+    captured();
+    recordAnthropicUsage(reader(gauges), "tok-a", OK);
+    recordAnthropicUsage(reader(gauges), "tok-b", OK);
+    recordAnthropicUsage(reader(gauges), "tok-a", OK);
+    expect(slots()).toEqual([1, 2]);
+    expect(anthropicUsageCredentialKeysForTests()).toEqual(["tok-a", "tok-b"]);
+  });
+
+  test("a number is never reused: the entry after a departure takes the next one, never a freed one", () => {
+    const { clock } = captured();
+    recordAnthropicUsage(reader(gauges), "tok-a", OK); // 1
+    recordAnthropicUsage(reader(gauges), "tok-b", OK); // 2
+    clock.now += ANTHROPIC_USAGE_SLOT_MAX_AGE_MS + 1;
+    recordAnthropicUsage(reader(gauges), "tok-c", OK); // a and b have left
+    expect(slots()).toEqual([3]);
+    expect(anthropicUsageCredentialKeysForTests()).toEqual(["tok-c"]); // gone from the state too
+    recordAnthropicUsage(reader(gauges), "tok-a", OK); // back after its departure: a new number
+    expect(slots()).toEqual([3, 4]);
+  });
+
+  test("an entry leaves /health only PAST 12 h without a reading: not at 11 h 59, not at exactly 12 h", () => {
+    const { clock } = captured();
+    recordAnthropicUsage(reader(gauges), "tok-a", OK);
+    clock.now += ANTHROPIC_USAGE_SLOT_MAX_AGE_MS - 1;
+    expect(slots()).toEqual([1]);
+    clock.now += 1; // exactly 12 h
+    expect(slots()).toEqual([1]);
+    clock.now += 1; // 12 h and 1 ms
+    expect(anthropicUsageHealth()).toEqual({ credentials: [] });
+  });
+
+  test("an entry read again is as young as its last reading: one reading an hour keeps it past 12 h", () => {
+    const { clock } = captured();
+    recordAnthropicUsage(reader(gauges), "tok-a", OK);
+    for (let h = 1; h <= 30; h++) {
+      clock.now += HOUR;
+      recordAnthropicUsage(reader(gauges), "tok-a", OK);
+    }
+    expect(slots()).toEqual([1]);
+    clock.now += ANTHROPIC_USAGE_SLOT_MAX_AGE_MS + 1; // the readings stop
+    expect(slots()).toEqual([]);
+  });
+
+  test("the list does not grow per renewal: two days of a token every 4 h leave the three last read", () => {
+    const { clock } = captured();
+    for (let day = 0; day < 2; day++) {
+      for (let i = 0; i < 6; i++) {
+        recordAnthropicUsage(reader(gauges), `tok-${day}-${i}`, OK);
+        clock.now += 4 * HOUR;
+      }
+    }
+    // Twelve tokens seen; read at 0, 4, … 44 h; the clock stands at 48 h and
+    // no reading came with it. /health applies the rule as it is read: only
+    // the ones read at 36 h (exactly 12 h), 40 h and 44 h remain — 10, 11, 12.
+    expect(slots()).toEqual([10, 11, 12]);
+    // The state is swept by a reading, and the last one came at 44 h: it still
+    // holds the entry read at 32 h. The next reading takes it out.
+    expect(anthropicUsageCredentialKeysForTests()).toEqual([
+      "tok-1-2",
+      "tok-1-3",
+      "tok-1-4",
+      "tok-1-5",
+    ]);
+    recordAnthropicUsage(reader(gauges), "tok-2-0", OK); // number 13
+    expect(anthropicUsageCredentialKeysForTests()).toEqual([
+      "tok-1-3",
+      "tok-1-4",
+      "tok-1-5",
+      "tok-2-0",
+    ]);
+    expect(slots()).toEqual([10, 11, 12, 13]);
+  });
+
+  test("a refusal that says nothing, from a token that left, names no slot", () => {
+    const { clock, lines } = captured();
+    recordAnthropicUsage(reader(gauges), "tok-a", OK);
+    clock.now += ANTHROPIC_USAGE_SLOT_MAX_AGE_MS + 1;
+    recordAnthropicUsage(reader({}), "tok-a", REFUSED);
+    const refusals = lines.filter((l) => l.includes(" refused "));
+    expect(refusals).toHaveLength(1);
+    expect(refusals[0]).toContain("refused slot=none");
+    expect(anthropicUsageHealth()).toEqual({ credentials: [] });
   });
 });
