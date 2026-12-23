@@ -263,10 +263,14 @@ always plural ⇒ 2, a reset that erases nothing logging a line too ⇒ 3 (both 
 the walk-mark guard removed outright ⇒ 8 (the review pin, the
 four #1124 bench pins, #1631 (1b) and (4), and the route pin W40).
 
-**Composition with #1825 (yield cooldown — not coded on this branch; `main` carries it since #1900):**
-the cooldown suppresses REPEATED yields; this fix creates the FIRST one after a gap reset. The #1825
-cooldown must not cover that first yield — a pin which just came back from the PAYG tail after a gap
-must not be held there by a cooldown written for flapping. Whoever ports #1900 pins that composition.
+**Composition with #1825 (yield cooldown — coded here since the port of #1900, lot A of #641):**
+the cooldown suppresses REPEATED yields; this fix creates the FIRST one after a gap reset. The two
+do not special-case each other: `recoveryYieldAllowed` reads only the time since THIS session's last
+yield, on both yield branches. With `CLAUDISH_FAILOVER_YIELD_COOLDOWN_MS` above 0, a session that
+yielded less than one cooldown ago stays on its step **even after a gap reset** — the gap-erased
+record's first success still stamps #619, and the cooldown holds the yield; once the cooldown
+elapses the next resolution yields. With the knob at its default 0 nothing is recorded nor held, so
+the first yield after a gap yields at once. Pinned in `failover.test.ts` (describe `#1825 × #1826`).
 
 **An own-capacity step benches on its own short ladder — `!own` (#553 defect 2).** A step can declare
 itself OUR OWN capacity by a suffix on the target: `CLAUDISH_FAILOVER_HAIKU=vllm-myia@swift-1.5-27b:8!own>role:sonnet`.
@@ -404,6 +408,17 @@ recovered silently.
    resolved step per session. Never-throws: any stream parse anomaly degrades to passthrough; the
    worst case is a missing notice, never a broken stream. Zero bytes on non-failover traffic. Tests:
    `handlers/shared/failover-stream-notice.test.ts`.
+   **The header channel (`/v1/chat/completions`, #229) is per RESPONSE instead** (#1840): every
+   substituted streamed response of a request that names a session carries `x-claudish-failover-notice`
+   — the active diversion, naming the step that actually served (`namedStreamNoticeTextForHeader`). The
+   per-session, per-step dedup described above bounds the in-content banner alone; a header response
+   leaves its mark untouched, so a session's first `/v1/messages` banner still fires after any number
+   of header responses. The one notice still keyed on a session there is the recovery note — once per
+   session, on either channel, no unit of the shared budget spent. A streamed request WITHOUT a
+   session still gets no notice on that channel: the anonymous walk notice of #1515 is not on this
+   line (forward-port #1912). Any client on EITHER ingress opts into this header channel with
+   `x-claudish-notice: header` (#1875) — the notice then goes to `x-claudish-failover-notice` and
+   never rides the content; other values, or no header, change nothing.
 
 3. **Recovery** (`buildFailoverNotice` / `buildStreamRecoveryText`, same two channels). When a role
    returns to nominal, a symmetric notice fires. Detection is the auto-arm TTL probe (no background
@@ -530,7 +545,7 @@ Each section below is the CLAUDE.md bullet verbatim at `main@ac279833`; CLAUDE.m
 
 - **The pin also yields to a recovered EARLIER cascade step (#619).** The nominal-recovery exit's step-level sibling: `resetStepSuccess` stamps the FIRST success of a step since its last failure mark (a record wiped by a reset inside a disarm-probe gap still stamps, #1826) (`stepRecoveredAt`, keyed `role|j` — the failure record's own scope, NOT the nominal's `role|bucket`: a cascade step's meter is role-scoped, so a recovered step has recovered for every bucket of the role, and `markStepFailed` — which carries no bucket — can void the stamp, which it always does: the grace must measure from a verified post-mark success, never age through a bench). A pin on a LATER step yields once some `j < pin.stepIndex` holds a stamp older than the same `CLAUDISH_FAILOVER_RECOVERY_GRACE_MS` AND is servable under the walk's own predicate — a step this request already skipped (#431) and an operator closure (#261, the one binding plane that writes no failure record, hence the one the mark-side voiding cannot cover) are excluded, and a dead `role:` delegation is not a target. Re-resolution lands on `j` (or an even earlier servable step) and re-pins there. Measured 2026-10-23 (the defect this closes): the local engine behind `haiku[0]` (`vllm-myia@swift-1.5-27b`) rebooted 07:46Z and decoded again 07:54Z — zero hub traffic reached it until ~08:18Z while session-less canaries served on it in 0.3–0.85 s; the sessions re-pinned past its bench never returned and kept paying sonnet's lane down to its PAYG terminator. The stamp voids on the step's next mark, bounding an intermittent step to one switch per mark cycle. **The stamp must POST-DATE the pin (#625 review).** `pinnedAt` is the instant the current pin was CREATED — a sliding renewal touches only `until` — and a stamp at or before it is news the session already had when it pinned past the step, so it moves nothing. Without that ordering a skip-created pin flaps on EVERY request: #431 writes no mark, so nothing voids the stamp, and the session would yield to `j`, be skipped by it again, and re-pin at `j+1` forever (cost per turn: a real upstream round-trip for `media`, a 400 or a lost learned cap for `context`, the whole `STEP_BUSY_WAIT_MS` for `busy`). With it, a genuine yield that skips again re-pins with a fresh `pinnedAt` and switches exactly once. **The yield needs a second request to exist at all**: a stamp is only written by a request the step actually served, so a seat where every remaining session is pinned deep keeps its pins until such a request lands (a new session, a session-less call, a forfeited pin) — no blind probing with a live turn, which is the deliberate trade. Deliberately NOT the removed `wasNominal` yield (review 01/10): that flag survived delegated successes — the reset cleared the OWNER's coordinate — so one nominal wall un-pinned every session on that step for hours; a step stamp certifies the step itself. `[Failover] DWELL <role> session …<id> yielded — step N (<label>) recovered Ns ago; re-resolving` is the countable marker.
 
-- **Recovery yields are spaced per role and session (#1825).** `CLAUDISH_FAILOVER_YIELD_COOLDOWN_MS` (default `0` = off, compose carries the name) is the minimum time between two verified-recovery yields (nominal #294 or earlier-step #619) for one role|session: inside the window both yield branches HOLD the pin (the session stays on its step), and the first yield after the window records its stamp. A pinned step that DIED non-quota still escapes immediately (#276) — the cooldown never traps a session on a dead step. The record is bounded like the dwell pins: one map per role, each capped at 512 entries with the oldest evicted. Nothing is recorded nor enforced while the knob is 0. Route pins Y1–Y4 (`proxy-server-dwell-pin-route.test.ts`, describe `#1825`) and 9 mutations — cooldown never lapses, either branch unguarded, a branch not recording, env unread, key role-only (Y4), guard smuggled onto the #276 forfeit (Y3) — all red.
+- **Recovery yields are spaced per role and session (#1825).** `CLAUDISH_FAILOVER_YIELD_COOLDOWN_MS` (default `0` = off, compose carries the name) is the minimum time between two verified-recovery yields (nominal #294 or earlier-step #619) for one role|session: inside the window both yield branches HOLD the pin (the session stays on its step), and the first yield after the window records its stamp. A pinned step that DIED non-quota still escapes immediately (#276) — the cooldown never traps a session on a dead step. The record is bounded like the dwell pins: one map per role, each capped at 512 entries with the oldest evicted, and a re-recorded session moves to the end of that order (`failover.test.ts`, describe `#1825 — the recovery-yield record is bounded`). Nothing is recorded nor enforced while the knob is 0. Route pins Y1–Y4 (`proxy-server-dwell-pin-route.test.ts`, describe `#1825`), unit pins for the cap and the #1826 composition (`failover.test.ts`), and 9 mutations — cooldown never lapses, either branch unguarded, a branch not recording, env unread, key role-only (Y4), guard smuggled onto the #276 forfeit (Y3) — all red.
 
 ## Non-quota death forfeits the dwell (#276)
 

@@ -141,6 +141,10 @@ describe("requestHeadersToForward allows only what Claude Code sends to Anthropi
       new Headers({
         "x-claudish-no-recovery": "advisor",
         "X-Claudish-Future-Signal": "1",
+        // #1875 — the notice-channel opt-in is the proxy's to read, never the
+        // provider's (rewritten against this line's module: the native lane
+        // forwards an allowlist, then drops the x-claudish- prefix).
+        "x-claudish-notice": "header",
         "x-claude-code-session-id": "s1",
       })
     );

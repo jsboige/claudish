@@ -155,6 +155,9 @@ const INBOUND_HEADERS: Record<string, string> = {
   // NATIVE lane never leaks what opted-in OpenAI endpoints receive.
   "x-claudish-client": "myia-fake:claudish",
   "x-claudish-workspace": "claudish",
+  // #1875 — the per-request notice-channel opt-in. The proxy's to read, never
+  // the provider's: same prefix sweep, pinned by the two lines below.
+  "x-claudish-notice": "header",
   "anthropic-beta": "interleaved-thinking-2025-05-14",
   "anthropic-version": "2023-06-01",
 };
@@ -196,6 +199,8 @@ describe("#282 — the proxy's own headers never reach api.anthropic.com", () =>
     // #686 — the attribution pair falls under the same prefix sweep.
     expect(names).not.toContain("x-claudish-client");
     expect(names).not.toContain("x-claudish-workspace");
+    // #1875 — the notice-channel opt-in, same sweep.
+    expect(names).not.toContain("x-claudish-notice");
     // The client's OAuth survives — that is what makes the subscription work.
     expect(names).toContain("authorization");
     // Negative control: the passthrough exists for a reason — genuine client
@@ -227,6 +232,7 @@ describe("#282 — the proxy's own headers never reach api.anthropic.com", () =>
     expect(names).not.toContain("x-claudish-hops");
     expect(names).not.toContain("x-claudish-client");
     expect(names).not.toContain("x-claudish-workspace");
+    expect(names).not.toContain("x-claudish-notice"); // #1875
     expect(names).toContain("authorization");
     expect(names).toContain("anthropic-version");
     const body: any = await res.json();

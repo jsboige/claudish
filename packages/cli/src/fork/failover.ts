@@ -3218,6 +3218,46 @@ export function buildServingNoteForRequest(
   return buildStreamNoticeText(role, step, stepIndex, configArmHolding(role, bucket));
 }
 
+/**
+ * #1840: the notice a NAMED session's STREAMED response carries on the header
+ * channel (`/v1/chat/completions`, #229) — a substitution is announced on
+ * EVERY response, with no dedup.
+ *
+ * The header is per-response metadata: a programmatic consumer reads each
+ * response on its own, so a substitute that is served silently after the first
+ * turn is a model change that consumer never hears about. Before #1840 this
+ * channel went through `consumeStreamNotice`, whose per-session, per-step mark
+ * is the IN-CONTENT banner's bound (a second banner would repeat in the model's
+ * own history) and was carried over to the header with it: one header per
+ * session per step. Same order of precedence otherwise, so the change is the
+ * dedup and nothing else —
+ *
+ * 1. a RECOVERING role the session has not been told about yet: the one
+ *    per-session "back on the nominal" note, the same mark
+ *    `consumeStreamNotice` writes (a session is told once, on either channel);
+ * 2. an ARMED substitution for every other response, the session told already
+ *    or not.
+ *
+ * Writes no dedup mark: a header response leaves the banner's dedup whole. The
+ * only other write reachable is `resolveFailoverTarget`'s own `servedUnderWall`
+ * record — the same idempotent entry the resolver already writes on every
+ * resolution of an armed role. Returns null when nothing is substituted and
+ * there is no recovery note to deliver.
+ */
+export function namedStreamNoticeTextForHeader(
+  role: FailoverRole,
+  sessionKey: string,
+  bucket?: string,
+  served?: ServedStepRecord
+): string | null {
+  const rec = recoveringEntries(role, bucket)[0]?.state;
+  if (rec && !rec.notifiedSessions.has(sessionKey)) {
+    rec.notifiedSessions.add(sessionKey);
+    return buildStreamRecoveryText(role, rec);
+  }
+  return armedStreamSubstitution(role, bucket, served)?.text ?? null;
+}
+
 /** One-time stream notice for a RECOVERING role: the nominal is back. */
 function buildStreamRecoveryText(role: FailoverRole, st: RecoveryState): string {
   const roleLabel = role.charAt(0).toUpperCase() + role.slice(1);
@@ -3232,8 +3272,33 @@ function buildStreamRecoveryText(role: FailoverRole, st: RecoveryState): string 
 }
 
 /**
+ * The ARMED-channel substitution serving a request: the resolved step and the
+ * text that names it (#431 CR B1: what actually served, else the resolver).
+ * Builds the text and nothing else — no dedup mark — so both stream channels
+ * share one builder: the banner dedups the result, the header (#1840) does not.
+ * Returns null when no diversion serves the role.
+ */
+function armedStreamSubstitution(
+  role: FailoverRole,
+  bucket: string | undefined,
+  served?: ServedStepRecord
+): { stepIndex: number; text: string } | null {
+  if (!isFailoverActive(role, bucket)) return null;
+  const servedRec = served && served.role === role ? served : undefined;
+  const { step, stepIndex } = servedRec ?? resolveFailoverTarget(role, bucket);
+  if (!step) return null;
+  return {
+    stepIndex,
+    text: buildStreamNoticeText(role, step, stepIndex, configArmHolding(role, bucket)),
+  };
+}
+
+/**
  * Return the one-time stream notice for this role+session, marking the session
  * notified at the current depth. Returns null when there is nothing to announce.
+ * This is the IN-CONTENT banner's rule (`prependNoticeToAnthropicStream`); the
+ * header channel does not go through it for a substitution since #1840
+ * (`namedStreamNoticeTextForHeader`).
  * Recovery takes precedence (a recovering role is not armed). For an armed role, the
  * notice fires ONCE PER DISTINCT STEP per session (Qwen→GLM mid-session still
  * announces the new substitute), so the agent recalibrates to a change without a
@@ -3259,13 +3324,11 @@ export function consumeStreamNotice(
     return buildStreamRecoveryText(role, rec);
   }
 
-  if (!isFailoverActive(role, bucket)) return null;
   // #431 CR B1: prefer what actually served this request — same rationale as
   // buildFailoverNotice. The announced-depth dedup below then keys on the
   // SERVED depth, so a skip-induced depth change still announces once.
-  const servedRec = served && served.role === role ? served : undefined;
-  const { step, stepIndex } = servedRec ?? resolveFailoverTarget(role, bucket);
-  if (!step) return null;
+  const armed = armedStreamSubstitution(role, bucket, served);
+  if (!armed) return null;
   const key = roleBucketKey(role, bucket);
   let perPair = notifiedSessions.get(key);
   if (!perPair) {
@@ -3277,9 +3340,9 @@ export function consumeStreamNotice(
     announced = new Set();
     perPair.set(sessionKey, announced);
   }
-  if (announced.has(stepIndex)) return null; // already announced this depth in this session
-  announced.add(stepIndex);
-  return buildStreamNoticeText(role, step, stepIndex, configArmHolding(role, bucket));
+  if (announced.has(armed.stepIndex)) return null; // already announced this depth in this session
+  announced.add(armed.stepIndex);
+  return armed.text;
 }
 
 /**
