@@ -97,6 +97,10 @@ let plainWall402 = false;
  *  engine's verbatim per-prompt image-cap 400 (fixture body) instead of
  *  `errorBodyFor` — the handler-side `media` skip emitter classifies it. */
 let mediaCapOn: string | null = null;
+/** #681→walk pin (W46): when set to an endpoint name, that endpoint answers the
+ *  structured size refusal `isContextOverflowError` classifies — the ONE shape
+ *  that opens the #431 context-skip and its sonnet re-route. */
+let contextOverflowOn: string | null = null;
 
 /** #1209 (2/2) W22/W23: per-endpoint HOLD until the test releases it — the
  *  upstream is "still generating" while the client leaves. The release resolves
@@ -254,7 +258,26 @@ function errorBodyFor(status: number): string {
   return JSON.stringify({ error: { type: "internal_error", message: "boom" } });
 }
 
+/** The #681 size refusal `isContextOverflowError` classifies: structured code
+ *  first (same fixture as `proxy-server-role-failover-route.test.ts`). */
+function contextLengthExceeded(): Response {
+  return new Response(
+    JSON.stringify({
+      error: {
+        message: "This model's maximum context length is 8192 tokens.",
+        type: "invalid_request_error",
+        code: "context_length_exceeded",
+      },
+    }),
+    { status: 400, headers: { "content-type": "application/json" } }
+  );
+}
+
 const SONNET_NOMINAL = "nm-ep@fake-nm";
+/** W46 only: the opus lane's mapped nominal — never called (opus is ARMED, so
+ *  the request starts on its cascade); it only gives the role a non-native
+ *  bucket so the keyless request is not the native exclusion. */
+const OPUS_NOMINAL = "op-ep@fake-op";
 const bucketOfNominal = () => providerBucketOf(SONNET_NOMINAL);
 
 /** sonnet: nominal nm → two steps s0, s1. NOT armed by default — the walk is
@@ -375,6 +398,7 @@ function registerFakeEndpoints(): void {
         "s1-ep": ep("s1"),
         "t2-ep": ep("t2"),
         "tr-ep": ep("tr"),
+        "op-ep": ep("op"),
       },
     } as unknown as ClaudishProfileConfig,
     force: true,
@@ -392,6 +416,7 @@ beforeEach(() => {
   endpointText = {};
   plainWall402 = false;
   mediaCapOn = null;
+  contextOverflowOn = null;
   endpointHang = {};
   hangReleases.clear();
   upstreamBody = {};
@@ -523,6 +548,9 @@ beforeEach(() => {
     // #575: the image-cap body beats the status map — the emitter classifies
     // THIS body, and errorBodyFor(400) is a different 400 entirely.
     if (mediaCapOn === which) return vllmImageCap400();
+    // #681→walk (W46): the structured size refusal beats the status map too —
+    // errorBodyFor(400) is the connection_error shape, never a context skip.
+    if (contextOverflowOn === which) return contextLengthExceeded();
     if (status === 402 && plainWall402) {
       return new Response(
         JSON.stringify({
@@ -1493,6 +1521,76 @@ describe("#1515 — a WALK-served turn is announced (header and banner), state u
     expect(bannerOf(await r.text())).toContain("for this request only.");
     expect(upstreamBody.s0).toHaveLength(1);
     expect(noteCount(upstreamBody.s0[0])).toBe(0);
+  }, 30_000);
+
+  // ── #681 → #299-B — a WALK on a request that already JUMPED roles ──────────
+  // Review of the lot C port (po-2025, verdict on PR #1958): mutants V2 (the
+  // served-step record filed under the WALK's role instead of the client's)
+  // and V7 (no record at all once the request jumped) both survived the suite.
+  // Every walk pin above measures a request that never crossed roles, where
+  // `clientRole === walkRole` and `via` is undefined — so both mutations are
+  // invisible there. This pin opens the walk on a request the #681 context
+  // re-route has ALREADY moved from the opus cascade into the sonnet one:
+  //   opus[0] (tr) answers the structured size refusal → ROLE-JUMP sonnet;
+  //   sonnet is UNARMED, so the jump serves the sonnet NOMINAL (nm), which
+  //   answers the overload → #299-B walk → sonnet step 0 (s0) serves.
+  // The record must be filed under the CLIENT's role (`opus` — what
+  // `servedStepForNotices(c, requestRole)` reads) with `via: "sonnet"`. Filed
+  // under the walk's role instead, the notice falls through to the armed Opus
+  // banner (the opus arm is how the jump was reachable); dropped on a jump,
+  // the same fallback appears. Both are red on the assertions below.
+  test("W46 (#1515/#681): a jumped request's walk is recorded under the CLIENT's role, and the notice names the cascade that served", async () => {
+    await spin({ sonnet: SONNET_NOMINAL, opus: OPUS_NOMINAL });
+    resetFailoverForTests({
+      ...CASCADE_ENV,
+      CLAUDISH_FAILOVER_OPUS: "tr-ep@fake-tr>t2-ep@fake-t2",
+      CLAUDISH_FAILOVER_ACTIVE: "opus",
+    });
+    setRoleNominalResolver((r) =>
+      r === "sonnet" ? SONNET_NOMINAL : r === "opus" ? OPUS_NOMINAL : undefined
+    );
+    // tr answers the size refusal; nm is 529 (the file's default) — the
+    // overload the walk opens on; s0 is healthy and serves.
+    contextOverflowOn = "tr";
+    const r = await postMessageStream("claude-opus-5", "jump-walk-sess");
+    expect(r.status).toBe(200);
+    const banner = bannerOf(await r.text());
+
+    // The route the pin walked: each paid exactly once, opus's own rung 1 never.
+    expect(calls.tr).toBe(1); // size refusal → the jump
+    expect(calls.nm).toBe(1); // the jump's sonnet nominal → overload
+    expect(calls.s0).toBe(1); // the walk's first servable sonnet step
+    expect(calls.t2 ?? 0).toBe(0); // never returned to the opus walk
+    expect(calls.s1).toBe(0);
+    expect(failoverLog.some((l) => l.includes("ROLE-JUMP sonnet") && l.includes("#681"))).toBe(
+      true
+    );
+    expect(
+      failoverLog.some(
+        (l) => l.includes("[Failover] WALK sonnet one-shot") && l.includes("claude-opus-5")
+      )
+    ).toBe(true);
+
+    // The notice: the client asked opus, the SONNET cascade served — `via`
+    // names it, and the rank is the serving cascade's. The armed Opus form
+    // ("for the Opus role") is what the V2/V7 fallback would print instead.
+    expect(banner).toContain("s0-ep@fake-s0");
+    expect(banner).toContain(
+      "the 1st fallback of the `sonnet` cascade (context re-route #681), for this request only."
+    );
+    expect(banner).toContain(
+      "The nominal Sonnet model did not serve this request (HTTP 529 on the nominal attempt)."
+    );
+    expect(banner).not.toContain("for the Opus role");
+    expect(banner).not.toMatch(BANNED);
+    // The walk's serving attempt carries the banner's own text as its #747 (b)
+    // request-side note — one note, not stacked.
+    expect(upstreamBody.s0).toHaveLength(1);
+    expect(noteCount(upstreamBody.s0[0])).toBe(1);
+    expect(upstreamBody.s0[0]).toContain(JSON.stringify(banner).slice(1, -1));
+    // The #299-B no-state contract still holds across the jump.
+    expect(isFailoverActive("sonnet")).toBe(false);
+    expect(isBucketWalled(bucketOfNominal())).toBe(false);
   }, 30_000);
 });
 
