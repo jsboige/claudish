@@ -1505,6 +1505,77 @@ Describe 'the collector bounds itself and says where it is (#1247)' {
         }
     }
 
+    It '#1816 AC3: the record carries the ANSWERING rungs from ONE list the ladder fills, after the degenerate guard - and nothing in the collector DECIDES on them' {
+        # the list: declared empty, and filled at exactly ONE place - inside the
+        # ladder's foreach, after a degenerate rung was turned away (a rung
+        # that answers from a smaller set is not a reach)
+        $listAssigns = @($script:CollectorAst.FindAll({ param($x) $x -is [System.Management.Automation.Language.AssignmentStatementAst] -and $x.Left -is [System.Management.Automation.Language.VariableExpressionAst] -and $x.Left.VariablePath.UserPath -eq 'answeredRungs' }, $true))
+        $listAssigns.Count | Should -Be 2
+        ($listAssigns[0].Right.Extent.Text) | Should -Be '@()'
+        ($listAssigns[1].Right.Extent.Text) | Should -Be '@($answeredRungs) + @($depth)'
+        $add = $listAssigns[1]
+        # the addition is guarded by the rung having an oldest line, and that
+        # guard is the statement that holds it
+        $ifClause = $add
+        while ($null -ne $ifClause -and $ifClause -isnot [System.Management.Automation.Language.IfStatementAst]) { $ifClause = $ifClause.Parent }
+        $ifClause | Should -BeOfType [System.Management.Automation.Language.IfStatementAst]
+        ($ifClause.Clauses[0].Item1.Extent.Text -match '\$rungOldest -ne') | Should -Be $true
+        $loop = $add
+        while ($null -ne $loop -and $loop -isnot [System.Management.Automation.Language.ForEachStatementAst]) { $loop = $loop.Parent }
+        $loop | Should -BeOfType [System.Management.Automation.Language.ForEachStatementAst]
+        ($loop.Variable.Extent.Text) | Should -Be '$depth'
+        $degen = @($script:CollectorAst.FindAll({ param($x) $x -is [System.Management.Automation.Language.CommandAst] -and $x.GetCommandName() -eq 'Test-DockerTailRungDegenerate' -and $x.Extent.StartOffset -ge $loop.Extent.StartOffset -and $x.Extent.EndOffset -le $loop.Extent.EndOffset }, $true))
+        $degen.Count | Should -Be 1
+        ($add.Extent.StartOffset) | Should -BeGreaterThan $degen[0].Extent.EndOffset
+        # the deepest answering rung is the MAXIMUM of that list, taken by one
+        # comparison loop - never an input of a decision of the tick
+        $depthAssigns = @($script:CollectorAst.FindAll({ param($x) $x -is [System.Management.Automation.Language.AssignmentStatementAst] -and $x.Left -is [System.Management.Automation.Language.VariableExpressionAst] -and $x.Left.VariablePath.UserPath -eq 'answeredDepth' }, $true))
+        $depthAssigns.Count | Should -Be 2
+        ($depthAssigns[0].Right.Extent.Text) | Should -Be '0'
+        ($depthAssigns[1].Extent.Text) | Should -Be '$answeredDepth = [int]$answeredRungDepth'
+        $recAssigns = @($script:CollectorAst.FindAll({ param($x) $x -is [System.Management.Automation.Language.AssignmentStatementAst] -and $x.Left -is [System.Management.Automation.Language.VariableExpressionAst] -and $x.Left.VariablePath.UserPath -eq 'record' }, $true))
+        $recAssigns.Count | Should -Be 1
+        ($depthAssigns[1].Extent.EndOffset) | Should -BeLessThan $recAssigns[0].Extent.StartOffset
+        # the record is ONE hashtable literal: the two new keys sit beside
+        # SpanDepth, and they carry the list and its maximum
+        $table = $null
+        foreach ($t in @($script:CollectorAst.FindAll({ param($x) $x -is [System.Management.Automation.Language.HashtableAst] }, $true))) {
+            $keys = @($t.KeyValuePairs | ForEach-Object { $_.Item1.Extent.Text })
+            if ($keys -contains 'SpanDepth') { $table = $t }
+        }
+        $table | Should -Not -BeNullOrEmpty
+        $kv = @{}
+        foreach ($pair in $table.KeyValuePairs) {
+            $v = $pair.Item2
+            if ($v -is [System.Management.Automation.Language.PipelineAst]) { $v = @($v.PipelineElements)[0] }
+            if ($v -is [System.Management.Automation.Language.CommandExpressionAst]) { $v = $v.Expression }
+            $kv[$pair.Item1.Extent.Text] = $v.Extent.Text.Trim()
+        }
+        $kv['AnsweredRungs'] | Should -Be '@($answeredRungs)'
+        $kv['AnsweredDepth'] | Should -Be '$answeredDepth'
+        # no decision reads either: the two names are keys of the record and
+        # are read NOWHERE in the collector
+        $reads = @($script:CollectorAst.FindAll({ param($x) $x -is [System.Management.Automation.Language.MemberExpressionAst] -and $x.Member -is [System.Management.Automation.Language.StringConstantExpressionAst] -and @('AnsweredRungs', 'AnsweredDepth') -contains $x.Member.Value }, $true))
+        $reads.Count | Should -Be 0 -Because 'the answering rungs are to be READ in a state file, never an input of the tick'
+        # the ONLY loop that names them is the maximum's own; the ONLY if that
+        # may name them is the comparison inside it
+        $loops = @($script:CollectorAst.FindAll({ param($x) $x -is [System.Management.Automation.Language.LoopStatementAst] -and $null -ne $x.Condition -and $x.Condition.Extent.Text -match 'answeredRungs|answeredDepth' }, $true))
+        $loops.Count | Should -Be 1
+        $maxLoop = $loops[0]
+        $maxLoop | Should -BeOfType [System.Management.Automation.Language.ForEachStatementAst]
+        ($maxLoop.Variable.Extent.Text) | Should -Be '$answeredRungDepth'
+        $inMax = @($script:CollectorAst.FindAll({ param($x) $x -is [System.Management.Automation.Language.AssignmentStatementAst] -and $x.Left -is [System.Management.Automation.Language.VariableExpressionAst] -and $x.Left.VariablePath.UserPath -eq 'answeredDepth' -and $x.Extent.StartOffset -ge $maxLoop.Extent.StartOffset -and $x.Extent.EndOffset -le $maxLoop.Extent.EndOffset }, $true))
+        $inMax.Count | Should -Be 1
+        $ifs = @($script:CollectorAst.FindAll({ param($x) $x -is [System.Management.Automation.Language.IfStatementAst] }, $true))
+        foreach ($i in $ifs) {
+            $condText = ''
+            foreach ($cl in $i.Clauses) { $condText += ' ' + $cl.Item1.Extent.Text }
+            if ($condText -match 'answeredRungs|answeredDepth|AnsweredRungs|AnsweredDepth') {
+                ($i.Extent.StartOffset -ge $maxLoop.Extent.StartOffset -and $i.Extent.EndOffset -le $maxLoop.Extent.EndOffset) | Should -Be $true -Because 'the maximum is compared, never decided on'
+            }
+        }
+    }
+
     It 'a step line is greppable and culture-proof: t=<s.s>s with an invariant dot, detail only when given' {
         $saved = [System.Threading.Thread]::CurrentThread.CurrentCulture
         try {
@@ -2601,6 +2672,62 @@ Write-Output ('io={0} ps={1}' -f [FeIoDescendant]::Io(), $PSVersionTable.PSVersi
             (@($names | Where-Object { $_ -match '^(rung-|fit-|whole-log)' })).Count | Should -Be 0
             $partSum = [double]$st.Last.SetupSec + [double]$st.Last.Door1Sec + [double]$st.Last.TailProbeSec + [double]$st.Last.LadderSec + [double]$st.Last.AfterLadderSec
             [Math]::Abs($partSum - [double]$st.Last.ElapsedSec) | Should -BeLessOrEqual 0.5
+        }
+
+        It '#1816 AC3 e2e: a rung that ANSWERS without spanning the window is named in the record - read and paid, and not the one that closed it' {
+            # #1816 AC3: the tick must say WHICH rungs it read. A rung whose
+            # newest-K set starts INSIDE the window answered (its oldest line
+            # was read) but did NOT span: it was paid for, in full, and the
+            # window stayed open until a deeper rung closed it. That pair -
+            # the answering rungs and the closing one - is what a rule that
+            # stops paying for rungs that cannot span would weigh.
+            $fx = Initialize-FeFixture -Mode 'ok'
+            $now = (Get-Date).ToUniversalTime()
+            Write-FeShimLines 'depth_100_out.txt' @((Get-FeStamp ($now.AddMinutes(-5))) + ' [Request] pid=1 reqN=1 model=x')
+            $run = Start-FeCollector -Tag '1816-ac3-answered-rungs'
+            $run.Process.WaitForExit(90000) | Should -Be $true
+            $st = Read-FeState
+            # the shallow rung answered, the deep one answered, and the deep
+            # one is the one that closed the window
+            @($st.Last.AnsweredRungs) | Should -Be @(100, 10000)
+            $st.Last.AnsweredDepth | Should -Be 10000
+            $st.Last.SpanDepth | Should -Be 10000
+            # both rungs were paid: their three boundaries are in the ledger
+            $names = @($st.Last.PhasesSec.PSObject.Properties.Name)
+            foreach ($rung in @(100, 10000)) {
+                ($names -contains ('rung-slice@{0}' -f $rung)) | Should -Be $true
+                ($names -contains ('rung-depth@{0}' -f $rung)) | Should -Be $true
+                ($names -contains ('rung-judge@{0}' -f $rung)) | Should -Be $true
+            }
+            # the rung that closed it was never read: the ladder stopped there
+            ($names -contains 'rung-slice@100000000') | Should -Be $false
+        }
+
+        It '#1816 AC3 e2e: on a tick the FIRST rung answers AND closes, the record names that rung alone - the rungs that were never read are absent' {
+            # The measurement is of what was READ: a rung the ladder never
+            # asked must not appear in the list, and the deepest answering
+            # rung is the one that closed the window.
+            $fx = Initialize-FeFixture -Mode 'ok'
+            $run = Start-FeCollector -Tag '1816-ac3-first-rung-closes'
+            $run.Process.WaitForExit(90000) | Should -Be $true
+            $st = Read-FeState
+            @($st.Last.AnsweredRungs) | Should -Be @(100)
+            $st.Last.AnsweredDepth | Should -Be 100
+            $st.Last.SpanDepth | Should -Be 100
+        }
+
+        It '#1816 AC3 e2e: a tick that never consults the ladder records NO answering rung - an empty list and 0, never a missing field' {
+            # A refused tail probe never opens the ladder: the record must say
+            # so (an empty list, a zero) instead of leaving the fields out -
+            # a field that does not exist reads as "not measured" later.
+            $fx = Initialize-FeFixture -Mode 'tailfail'
+            $run = Start-FeCollector -Tag '1816-ac3-no-ladder'
+            $run.Process.WaitForExit(60000) | Should -Be $true
+            $st = Read-FeState
+            $st.Last.Ok | Should -Be $false
+            $st.Last.LadderSec | Should -Be -1
+            @($st.Last.AnsweredRungs).Count | Should -Be 0
+            $st.Last.AnsweredDepth | Should -Be 0
         }
 
         It 'AC1: a WEDGED docker logs ends inside the budget, NOT MEASURED, watermark held, nothing written (a kill at the bound is not a window)' {

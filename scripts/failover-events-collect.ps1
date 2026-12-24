@@ -764,6 +764,13 @@ $prevRung = $null
 # upper edge of the tail path's answering band, 0 = none was met.
 $firstSilentDepth = 0
 $rungProbed = $false
+# #1816 AC3: the ladder rungs whose depth probe ANSWERED this tick - it gave
+# the oldest line of its newest-K set - in the order read. A SILENT rung and a
+# degenerate one are absent: neither is a reach. Whether an answering rung
+# SPANS the window is decided per rung below, and the one that spanned is
+# SpanDepth; every other entry was read without closing the window. A
+# measurement for the record: no decision reads it (AST pin in the suite).
+$answeredRungs = @()
 # Door 1's own line count: the pool is replaced by door 2's read when a rung
 # fitted to the hole closes the window (#1763), and the record keeps both.
 $door1Lines = -1
@@ -911,6 +918,9 @@ if ($res.Ok -and ($coherence.Verdict -eq 'coherent' -or $coherence['DepthProbeNe
             if ($windowEmpty) { $coherence['DepthProbeNeeded'] = $true }
             continue
         }
+        # #1816 AC3: this rung ANSWERED - the oldest line of its newest-K set
+        # was read. What it proves about the window is adjudicated below.
+        if ($rungOldest -ne '') { $answeredRungs = @($answeredRungs) + @($depth) }
         if ($windowEmpty) {
             $coherence = Test-DockerLogsEmptySlice -TailOldest $tailOldest -SliceProbe $sliceProbe -SinceUtc $sinceUtc -UntilUtc $untilUtc
             if ($rungOldest -ne '') {
@@ -1880,6 +1890,15 @@ if (-not [string]::IsNullOrWhiteSpace($skipToUtc)) {
     $jumpNote = ' watermark=retained-log-start' + $skipNote
 }
 
+# #1816 AC3: the deepest rung that ANSWERED this tick (0 = none did). Read
+# from the list the ladder filled, never from a decision: the record carries
+# it so the rungs that were read without closing the window can be weighed
+# against the per-rung seconds of PhasesSec.
+$answeredDepth = 0
+foreach ($answeredRungDepth in $answeredRungs) {
+    if ([int]$answeredRungDepth -gt $answeredDepth) { $answeredDepth = [int]$answeredRungDepth }
+}
+
 # #1816 AC2: ONE reading of the clock serves every phase figure of the
 # record, taken here. ElapsedSec below is read a few microseconds later on
 # the same clock, so no phase can exceed its tick's total.
@@ -1928,6 +1947,14 @@ $record = [PSCustomObject]@{
     # change was seen whose start could not be read, and whether it is
     # handed to the next tick.
     SpanDepth        = $spanDepth
+    # #1816 AC3: the ladder rungs whose depth probe ANSWERED this tick, in
+    # the order read, and the deepest of them (0 = none answered). A rung in
+    # this list that is not the SpanDepth rung was read and did NOT close the
+    # window: beside the per-rung entries of PhasesSec this is what the
+    # rungs that cannot span cost, and what a rule could skip. Diagnostic
+    # only: no decision of the tick reads it.
+    AnsweredRungs    = @($answeredRungs)
+    AnsweredDepth    = $answeredDepth
     # #1763: the tail path's answering band, when a rung was silent (0 = none
     # was met): the shallowest SILENT depth read this tick, the deepest
     # ANSWERING depth the band search read, how many candidates it probed,
