@@ -19,6 +19,7 @@ pass.
 
 Run:
   python scripts/hub-traffic-hourly.py --db <store> --dir <ledger root> --out <path>
+      [--session-map <json>]   (hub-traffic-export.py's optional session map)
 """
 import argparse
 import datetime
@@ -48,7 +49,7 @@ def _stop(code, name, why):
     return code
 
 
-def run(db, dirs, out, fleet=None, fold=None, now=None):
+def run(db, dirs, out, fleet=None, fold=None, now=None, session_map=None):
     # Read the clock before ingesting: a pass that crosses an hour boundary
     # exports the hour it set out to export.
     if now is None:
@@ -68,7 +69,7 @@ def run(db, dirs, out, fleet=None, fold=None, now=None):
         if not ok:
             return _stop(STORE_INCONSISTENT, "STORE_INCONSISTENT",
                          " | ".join(line for line in lines if "DIFFER" in line or "parse_errors" in line))
-        payload = export.build_payload(db, now=now, live_roots=dirs)
+        payload = export.build_payload(db, now=now, live_roots=dirs, session_map=session_map)
         if payload["complete_until"] is None:
             return _stop(HOUR_NOT_COMPLETE, "HOUR_NOT_COMPLETE", payload["complete_until_reason"])
         written = export.write_atomic(out, payload)
@@ -89,13 +90,15 @@ def main(argv=None, now=None):
     parser.add_argument("--fleet", default="", metavar="M1,M2", help="the machines of the fleet, for `blind`")
     parser.add_argument("--fold", action="append", default=[], metavar="LEAF=WORKSPACE",
                         help="declare the workspace a worktree leaf belongs to (repeatable)")
+    parser.add_argument("--session-map", metavar="JSON", help="the hub session map, passed to the export")
     args = parser.parse_args(argv)
     try:
         fold = usage_store._parse_fold(args.fold)
     except ValueError as exc:
         parser.error(str(exc))
     fleet = [m.strip() for m in args.fleet.split(",") if m.strip()]
-    return run(args.db, args.dir, args.out, fleet=fleet or None, fold=fold or None, now=now)
+    return run(args.db, args.dir, args.out, fleet=fleet or None, fold=fold or None, now=now,
+               session_map=args.session_map)
 
 
 if __name__ == "__main__":
