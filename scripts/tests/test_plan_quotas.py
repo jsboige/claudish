@@ -25,10 +25,14 @@ def ms(hours):
     return int((NOW + dt.timedelta(hours=hours)).timestamp() * 1000)
 
 
-def token(used, reset, seen, window='7d'):
-    """One credential of /health `anthropicUsage`, read `seen` hours from now."""
+def token(used, reset, seen, window='7d', reset_seen=None):
+    """One credential of /health `anthropicUsage`, read `seen` hours from now.
+
+    #1876 ages each field on its own: `reset_seen` lets a test read the percent before a reset and the
+    reset after it. Left out, both carry the same read time, as the hub writes them on a single answer."""
     return {'slot': 1, 'windows': {window: {'utilization': used, 'resetAt': ms(reset) // 1000}},
-            'readAtMs': {'windows': {window: {'utilization': ms(seen), 'resetAt': ms(seen)}}}}
+            'readAtMs': {'windows': {window: {'utilization': ms(seen),
+                                              'resetAt': ms(seen if reset_seen is None else reset_seen)}}}}
 
 
 def payloads():
@@ -111,6 +115,77 @@ class PlanQuotas(unittest.TestCase):
         for silent in ({}, {'anthropicUsage': {'credentials': []}}):
             self.assertEqual(q.normalise({**payloads(), 'anthropic': silent})[1],
                              {'anthropic': 'ValueError: no gauge in the answer'})
+
+    def test_a_reading_older_than_its_own_reset_is_said_stale(self):
+        # #1967 case F: the hub dates `utilization` and `resetAt` separately, so a percent read before a
+        # reset can sit beside the next week's date. It is a stale reading, never a live 90 %.
+        stale = token(.9, 168, seen=-.5, reset_seen=-.05)
+        row = q.read_anthropic({'anthropicUsage': {'credentials': [stale]}})[0]
+        # ML: keying the freshness on the reset's own read time instead of the utilization's must go red.
+        self.assertEqual(row['seen'], iso(-.5))
+        # A single token no longer holds the reset it crossed — #1876 replaced the field — so the crossed
+        # reset is read back from the history, which is where the old 90 % with its old date still is.
+        # A reading is stamped when the task runs, not when the provider answered: the row that carries
+        # the crossed reset can have been RECORDED after this percent, while still predating that reset.
+        history = rows((.4, 89, -.05), plan='anthropic')
+        self.assertIn('plus rien lu', q.render([row], {}, history + [{**row, 't': q.instant(row['seen'])}], NOW))
+        # Its percent is also older than the reset it announces: not that window's remnant.
+        late = rows((.4, 89, .3), plan='anthropic')
+        self.assertNotIn('plus rien lu', q.render([row], {}, late + [{**row, 't': q.instant(row['seen'])}], NOW))
+        # Without that history the row keeps its percent and its read time: no invented staleness.
+        self.assertNotIn('plus rien lu', q.render([row], {}, [{**row, 't': q.instant(row['seen'])}], NOW))
+        # A percent read after a passed reset is the new count, not a stale one; so is a reading taken after
+        # the reset its history announced, whatever the reset says now.
+        for fresh in (token(.02, 168, seen=-.02, reset_seen=-.05), token(.02, 200, seen=-.02, reset_seen=-.01)):
+            row = q.read_anthropic({'anthropicUsage': {'credentials': [fresh]}})[0]
+            self.assertNotIn('plus rien lu', q.render([row], {}, history + [{**row, 't': q.instant(row['seen'])}], NOW))
+
+    def test_a_fresh_reading_stays_fresh_whatever_the_other_tokens_hold(self):
+        # Review of #1968, replayed on the hub's six credentials at the weekly reset. A login that answered
+        # after the reset carries the new week's count; a credential that has not spoken since keeps last
+        # week's percent beside a reset that has passed. The latter says nothing about the former.
+        fresh = token(.02, 168, seen=-5 / 60)
+        silent = [token(used, -1, seen=-hours) for used, hours in ((.41, 3), (.66, 1), (.9, 9), (.23, 11), (.57, 6))]
+        row = q.read_anthropic({'anthropicUsage': {'credentials': [fresh, *silent]}})[0]
+        self.assertEqual((row['used'], row['reset'], row['seen']), (2, iso(168), iso(-5 / 60)))
+        self.assertNotIn('stale_since', row)
+        last_week = rows((20, 66, -1), (5, 90, -1), plan='anthropic')
+        text = q.render([row], {}, last_week + [{**row, 't': q.instant(row['seen'])}], NOW)
+        self.assertNotIn('plus rien lu', text)
+        self.assertIn('rythme inconnu (trop peu de relevés)', text)
+
+    def test_an_account_switch_is_neither_a_gift_nor_a_pace(self):
+        # #1967 cases G and H: two accounts whose weekly resets sit inside the same ten minutes are one
+        # window to `same_reset`, and still two counters. Only an identical reset keeps two rows together.
+        switch = rows((1, 90, 100), (0, 5, 100.15), plan='anthropic')
+        self.assertEqual(q.early_resets(switch), [])
+        # A real early reset keeps its reset date: still told.
+        self.assertEqual(len(q.early_resets(rows((2, 90, 100), (0, 5, 100), plan='anthropic'))), 1)
+        # The check is Anthropic's alone. Every other plan has one reader, and there a reset that moved IS
+        # the early reset: Codex's week and MiniMax's five hours start again, on a new date.
+        codex = rows((1, 66, 91.4), (0, 1, 123.1), plan='openai')
+        self.assertEqual([(a['used'], b['used']) for a, b in q.early_resets(codex)], [(66, 1)])
+        minimax = rows((1.5, 60, 1), (.5, 2, 4), plan='minimax', window='5 h')
+        self.assertEqual([(a['used'], b['used']) for a, b in q.early_resets(minimax)], [(60, 2)])
+        text = q.render([{'plan': 'openai', 'window': 'semaine', 'used': 1, 'reset': iso(123.1)}], {}, codex, NOW)
+        self.assertIn('- openai, semaine : de 66 % à 1 %', text)
+        bridged = rows((1.5, 20, 100), (.6, 60, 100.05), (0, 70, 100.1), plan='anthropic')
+        self.assertEqual(q.outlook(bridged, NOW, 24), (None, None, None))
+        # The ten-minute tolerance still serves its only purpose: not calling one Kimi window two accounts.
+        self.assertTrue(q.same_reset(iso(100), iso(100.0003)))
+        self.assertTrue(q.same_reset(ms(100) // 1000, iso(100.15)))
+        self.assertFalse(q.same_window(None, iso(100)))
+        # No reset date on either side is no window change: the fall is told as before, and nothing throws.
+        missing = rows((1, 90), (0, 5), plan='anthropic')
+        for row in missing:
+            row['reset'] = None
+        self.assertEqual(len(q.early_resets(missing)), 1)
+        self.assertTrue(q.same_window(None, None))
+        bare = rows((2, 30), (0, 60))
+        for row in bare:
+            row['reset'] = None
+        self.assertAlmostEqual(q.outlook(bare, NOW, 3)[0], 15)
+        self.assertAlmostEqual(q.outlook(rows((1, 50, 100), (0, 60, 100), plan='anthropic'), NOW, 3)[0], 10)
 
     def test_a_full_kimi_window_comes_without_its_remaining(self):
         answers = payloads()

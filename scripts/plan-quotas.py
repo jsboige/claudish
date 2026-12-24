@@ -149,6 +149,8 @@ def read_anthropic(health):
     for token in (health.get('anthropicUsage') or {}).get('credentials') or []:
         for window, read in token['windows'].items():
             if read.get('utilization') is not None and read.get('resetAt') is not None:
+                # The percent's own read time, never the reset's: #1876 ages the two fields separately, and a
+                # reset refreshed alone must not make an old percent look fresh (the ML mutant of #1960).
                 held.setdefault(window, []).append((instant(token['readAtMs']['windows'][window]['utilization']), read))
     found = []
     for window, reads in held.items():
@@ -236,11 +238,30 @@ def same_reset(a, b):
     return abs((a - b).total_seconds()) <= SAME_RESET_S
 
 
+def same_window(a, b):
+    """Two readings of one count, for the pace, and for Anthropic's early resets.
+
+    `same_reset` answers another question — could these two TOKENS be one account — and its ten minutes of
+    tolerance would bridge two ACCOUNTS whose weekly resets sit close together (#1967): a switch is neither
+    a gift nor a shared pace. Two ROWS of one window, on the other hand, differ only by the provider's
+    rounding (Kimi's reset wobbles by a second), so a few seconds is still the same count; a jump of minutes
+    between two rows is a window the provider moved, which starts another count just like a reset."""
+    a, b = instant(a), instant(b)
+    if a is None or b is None:
+        return a is b                    # no reset on either side: nothing says the window changed
+    return abs((a - b).total_seconds()) <= 5
+
+
 def early_resets(rows):
     """Counters that went down before the reset they announced: [(before, after)]."""
     found = []
     for before, after in zip(rows, rows[1:]):
         due = instant(before['reset'])
+        # `anthropic` alone is read through several logins that share one name: a reset that moved between
+        # two of its rows is another account's week, not a gift (#1967). Every other plan has one reader,
+        # and there a reset that moved IS the early reset: the window starts again, on a new date.
+        if before['plan'] == 'anthropic' and not same_window(before['reset'], after['reset']):
+            continue
         if after['used'] < before['used'] - 1 and (due is None or after['t'] < due):
             found.append((before, after))
     return found
@@ -251,7 +272,7 @@ def outlook(rows, now, hours):
     last = rows[-1]
     run = [last]
     for row in reversed(rows[:-1]):
-        if (not same_reset(row['reset'], last['reset']) or row['used'] > run[-1]['used']
+        if (not same_window(row['reset'], last['reset']) or row['used'] > run[-1]['used']
                 or row['t'] < now - dt.timedelta(hours=hours)):
             break                           # a reset, announced or not, starts another count
         run.append(row)
@@ -298,7 +319,14 @@ def clock(moment, now):
 
 def verdict(last, pace, wall, now):
     reset = instant(last['reset'])
-    if reset and reset <= now:              # a gauge read on the answers stays as it was until the next answer
+    seen = instant(last.get('seen'))
+    # A reading held on the answers can outlive the reset it announced. For a hub gauge, `seen` is when the
+    # provider last answered, and the reset the percent crossed may be the one of an older reading of the
+    # same window: `stale_since` is such a reset, which `render` reads back from the history. It is passed
+    # by definition there — no comparison with `seen`, which is the answer's time, not the field's.
+    if instant(last.get('stale_since')):
+        return 'remise à zéro passée : plus rien lu depuis'
+    if reset and reset <= now and (seen is None or seen < reset):
         return 'remise à zéro passée : plus rien lu depuis'
     if last['used'] >= 100:
         return f'PLEIN jusqu\'à {clock(reset, now)}'
@@ -323,9 +351,20 @@ def render(gauges, failed, history, now, hours=None):
             continue
         pace, wall, covered = outlook(rows, now, hours or PACE_HOURS.get(one['window'], LONG_PACE_H))
         speed = '—' if pace is None else f'{pace:.1f} (sur {covered:.0f} h)'
-        note = f" (vu à {clock(instant(one['seen']), now)})" if one.get('seen') else ''
+        # A reset refreshed alone (#1876) leaves the date the percent crossed nowhere but the history, where
+        # the readings that still announced it were recorded (#1967 case F). The proof is an earlier row
+        # whose reset this percent PREDATES and that has passed since: that window ended after the percent
+        # was written, and the provider never dated the percent again. A percent read at or after that reset
+        # is the new count, never stale; with no such row, nothing is invented. When the row was RECORDED
+        # changes nothing: the task stamps its own run, and a reading is recorded for as long as it is the
+        # freshest — before or after the reset it announces.
+        seen = instant(one.get('seen'))
+        crossed = [instant(r['reset']) for r in rows[:-1]
+                   if seen and instant(r['reset']) and seen <= instant(r['reset']) <= now]
+        shown = dict(one, stale_since=min(crossed).strftime('%Y-%m-%dT%H:%M:%SZ') if crossed else None)
+        note = f" (vu à {clock(seen, now)})" if one.get('seen') else ''
         lines.append(f"| {one['plan']} | {one['window']} | {one['used']:g} % | {speed} | "
-                     f"{clock(instant(one['reset']), now)} | {verdict(one, pace, wall, now)}{note} |")
+                     f"{clock(instant(one['reset']), now)} | {verdict(shown, pace, wall, now)}{note} |")
         gifts += [f"- {one['plan']}, {one['window']} : de {a['used']:g} % à {b['used']:g} % entre {clock(a['t'], now)} et "
                   f"{clock(b['t'], now)}, avant la remise à zéro annoncée ({clock(instant(a['reset']), now)})."
                   for a, b in early_resets(rows)]
