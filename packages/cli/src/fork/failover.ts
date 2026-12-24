@@ -417,11 +417,25 @@ const OWN_BACKOFF_MS = [30_000, 2 * 60_000, 5 * 60_000];
 
 /** Consecutive qualifying nominal refusals required before arming. >= 1. */
 let armAfterRefusals = 2;
+/** Try a UTC+8 reading of a bare `reset at YYYY-MM-DD HH:mm:ss` body when the UTC
+ * reading fails the plausibility guard (Z.AI emits that form in Asia/Shanghai).
+ * The guard still judges the shifted value — kill switch, default on. */
+let resetTzCandidates = true;
 /** When > 0, an under-threshold refusal waits this long and retries the NOMINAL
  * once inside the same request before surfacing the 429. 0 = off (default). */
 let armGraceMs = 0;
 /** A retry-after below this is a burst, never a wall. Tunable, 120 s start. */
 let armRetryAfterCeilingMs = 120_000;
+/** #875: a wall whose refusal names a future reset that falls INSIDE the arm TTL
+ * lifts at that reset (+ WALL_RESET_MARGIN_MS) instead of at the ladder step — so
+ * a wall re-armed 47 s before a 5-hour window reopens no longer benches the nominal
+ * for 40 more minutes. Shorten only, never lengthen: the ladder stays the defensive
+ * ceiling and keeps its early probes (a window can reopen BEFORE its announced
+ * time, e.g. on a manual quota reset). Kill switch, default on. */
+let wallTtlFromReset = true;
+/** Slack after an announced reset before the wall lifts: absorbs the provider's
+ * clock running a little behind ours, so the probe does not land just before. */
+const WALL_RESET_MARGIN_MS = 30_000;
 /** #91 point 4: minimum time a session keeps its resolved cascade step, so an
  * in-flight conversation cannot flip providers mid-work (each flip = cold
  * prompt-cache at both ends). 0 disables the per-session dwell. */
@@ -716,11 +730,13 @@ export function initFailover(env: NodeJS.ProcessEnv = process.env): void {
     return Number.isFinite(n) ? n : fallback;
   };
   armAfterRefusals = Math.max(1, parseIntEnv(env.CLAUDISH_FAILOVER_ARM_AFTER, 2));
+  resetTzCandidates = (env.CLAUDISH_FAILOVER_RESET_TZ_CANDIDATES || "").trim() !== "0";
   armGraceMs = Math.max(0, parseIntEnv(env.CLAUDISH_FAILOVER_ARM_GRACE_MS, 0));
   armRetryAfterCeilingMs = Math.max(
     0,
     parseIntEnv(env.CLAUDISH_FAILOVER_ARM_RETRY_AFTER_CEILING_MS, 120_000)
   );
+  wallTtlFromReset = (env.CLAUDISH_FAILOVER_WALL_TTL_FROM_RESET || "").trim() !== "0";
   sessionDwellMs = Math.max(0, parseIntEnv(env.CLAUDISH_FAILOVER_SESSION_DWELL_MS, 600_000));
   recoveryGraceMs = Math.max(0, parseIntEnv(env.CLAUDISH_FAILOVER_RECOVERY_GRACE_MS, 120_000));
   recoveryYieldCooldownMs = Math.max(0, parseIntEnv(env.CLAUDISH_FAILOVER_YIELD_COOLDOWN_MS, 0));
@@ -2461,18 +2477,36 @@ export function getActiveFailovers(): (ResolvedFailover & { bucket: string })[] 
  *
  * The default bucket is the legacy role-wide one, so `armFailover(role, reason)`
  * keeps its pre-#275 meaning (divert the whole role).
+ *
+ * `resetAt` (#875) is the lift time the refusal announced, when it named one
+ * (`parseResetAtFromBody`, or the reset a native 429 carried in its headers —
+ * #1905). It can only SHORTEN the ladder TTL: a reset that is past, or further
+ * off than the ladder step, leaves the ladder exactly as before.
  */
 export function armFailover(
   role: FailoverRole,
   reason: string,
-  bucket: string = LEGACY_ROLE_WIDE_BUCKET
+  bucket: string = LEGACY_ROLE_WIDE_BUCKET,
+  resetAt?: Date
 ): boolean {
   if (!autoArmEnabled) return false;
   // isBucketWalled (not walled.has) so an EXPIRED wall can re-arm.
   if (isBucketWalled(bucket)) return false;
   const rule = rules.get(role);
   if (!rule) return false;
-  const ttlMs = armTtlFor(bucket);
+  const ladderTtlMs = armTtlFor(bucket);
+  let ttlMs = ladderTtlMs;
+  let liftsAtReset = false;
+  if (wallTtlFromReset && resetAt) {
+    const untilReset = resetAt.getTime() - Date.now();
+    // Strictly future: a refusal that still names a reset already behind us means
+    // the window has NOT reopened — the ladder is the right answer, not a re-probe
+    // every 30 s.
+    if (untilReset > 0 && untilReset + WALL_RESET_MARGIN_MS < ladderTtlMs) {
+      ttlMs = untilReset + WALL_RESET_MARGIN_MS;
+      liftsAtReset = true;
+    }
+  }
   walled.set(bucket, { since: new Date(Date.now()), reason, ttlMs });
   for (const key of [...recovering.keys()]) {
     if (key.startsWith(`${role}|`)) recovering.delete(key);
@@ -2495,7 +2529,13 @@ export function armFailover(
   const { step } = resolveFailoverTarget(role, bucket);
   logStderr(
     `[Failover] ARMED bucket ${bucket} (${role} nominal) → ${step ? step.label : "cascade"} — ${reason}${
-      ttlMs > ARM_TTL_STEPS_MS[0] ? ` (ttl ${Math.round(ttlMs / 60000)}min, escalated)` : ""
+      liftsAtReset && resetAt
+        ? ` (ttl ${Math.round(ttlMs / 1000)}s, lifts at the announced reset ${resetAt.toISOString()} + ${
+            WALL_RESET_MARGIN_MS / 1000
+          }s; ladder step was ${Math.round(ladderTtlMs / 60000)}min)`
+        : ttlMs > ARM_TTL_STEPS_MS[0]
+          ? ` (ttl ${Math.round(ttlMs / 60000)}min, escalated)`
+          : ""
     }`
   );
   return true;
@@ -2560,13 +2600,21 @@ export function getArmGraceMs(): number {
  *     the caller surfaces the 429 (the client ladder retries; a nominal
  *     success clears the run via onNominalSuccess);
  *  4. threshold met → armFailover fires, "armed".
+ *
+ * `announcedReset` (#1905) is a lift time the refusal carried somewhere the
+ * body does not say — a native 429 keeps it in its `anthropic-ratelimit-*`
+ * headers, and `parseResetAtFromBody` reads bodies. The body stays first: the
+ * announced reset is read only when the body names none, so every provider
+ * that announces in its body arms exactly as before. `armFailover` applies
+ * the #875 rule to either: shorten only, never lengthen.
  */
 export function onNominalRefusal(
   role: FailoverRole,
   reason: string,
   retryAfterHeader: string | null,
   errBody: string,
-  bucket: string = LEGACY_ROLE_WIDE_BUCKET
+  bucket: string = LEGACY_ROLE_WIDE_BUCKET,
+  announcedReset?: Date
 ): NominalRefusalVerdict {
   if (isFailoverActive(role, bucket)) return { outcome: "armed" };
   const burst = burstRetryAfterMs(retryAfterHeader, errBody);
@@ -2580,7 +2628,10 @@ export function onNominalRefusal(
   const count = (rec?.count || 0) + 1;
   if (count >= armAfterRefusals) {
     nominalRefusals.delete(bucket);
-    if (armFailover(role, reason, bucket)) return { outcome: "armed" };
+    // #875: the refusal's own announced reset bounds the wall (shorten only).
+    if (armFailover(role, reason, bucket, parseResetAtFromBody(errBody) ?? announcedReset)) {
+      return { outcome: "armed" };
+    }
     // autoArmEnabled off or unconfigured rule: behave like the old call site —
     // not armed, not active, the caller surfaces the raw response.
     return { outcome: "grace", count, needed: armAfterRefusals };
@@ -2733,7 +2784,21 @@ export function parseResetAtFromBody(body: string): Date | undefined {
     const maxAhead = stated ? Number(stated[1]) * 3600_000 : 7 * 24 * 3600_000;
     // The small negative tolerance absorbs clock skew and a wall that just lifted.
     if (ahead >= -5 * 60_000 && ahead <= maxAhead) return d;
-    // Implausible under a UTC reading — fall through instead of trusting it.
+    // Implausible as UTC — measured 2026-11-02 (three wall episodes, PR #822): the
+    // only emitter of this bare form is Z.AI, and it means Asia/Shanghai (UTC+8);
+    // under a UTC reading its resets sit 8-12h ahead, were declined right here, and
+    // the wall then waited on the backoff TTL while the window was already open.
+    // The shift is a CANDIDATE reading, not an assumption: the plausibility guard
+    // runs again on the shifted value, so a body that really were UTC yields a past
+    // instant, is declined, and today's backoff applies unchanged. A wrong accept is
+    // bounded by the stated window (one probe pays it back); a wrong decline costs
+    // the ladder — the guard stays the only judge.
+    if (resetTzCandidates) {
+      const asShanghai = new Date(d.getTime() - 8 * 3600_000);
+      const shiftedAhead = asShanghai.getTime() - Date.now();
+      if (shiftedAhead >= -5 * 60_000 && shiftedAhead <= maxAhead) return asShanghai;
+    }
+    // Implausible under both readings — fall through instead of trusting it.
   }
   const rel = /resets? in (\d+) days?(?:\s+(\d+)\s*h(?:rs?|ours?)?)?/i.exec(text);
   if (rel) {
@@ -3724,5 +3789,7 @@ export function resetFailoverForTests(env?: NodeJS.ProcessEnv): void {
     armGraceMs = 0;
     armRetryAfterCeilingMs = 120_000;
     sessionDwellMs = 600_000;
+    resetTzCandidates = true;
+    wallTtlFromReset = true;
   }
 }

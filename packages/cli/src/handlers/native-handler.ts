@@ -20,6 +20,7 @@ import { log, maskCredential } from "../logger.js";
 // (200 and refusal alike). Observer only: it decides nothing.
 import {
   nativeRefusalFields,
+  noteAnnouncedWallReset,
   observeAnthropicUsage,
 } from "../providers/transport/anthropic-usage-watch.js";
 import { redactForClient } from "../redact.js";
@@ -705,6 +706,11 @@ export class NativeHandler implements ModelHandler {
           // Any other status adds nothing. Never throws.
           ...nativeRefusalFields(anthropicResponse.status, anthropicResponse.headers),
         });
+        // #1905 — the same reset, handed to the cascade loop on this request:
+        // a 429 whose headers name one lets the bucket wall lift there instead
+        // of at its ladder step (#875, shorten only). Nothing rides the
+        // answer; any other status, or a refusal naming none, notes nothing.
+        noteAnnouncedWallReset(c.req.raw, anthropicResponse.status, anthropicResponse.headers);
       }
       // biome-ignore lint/suspicious/noExplicitAny: the Messages API response is untyped at this layer
       let data: any;

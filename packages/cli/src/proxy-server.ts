@@ -285,7 +285,11 @@ import { getDeclaredContextLimit } from "./providers/runtime-providers.js";
 import { shadowedEndpointRefusal } from "./providers/shadowed-endpoint.js";
 // #1876 — Anthropic's own subscription gauges, read by the native handler's
 // observer (anthropic-usage-watch.ts). Additive on /health; nothing gates on it.
-import { anthropicUsageHealth } from "./providers/transport/anthropic-usage-watch.js";
+import {
+  announcedWallResetFor,
+  anthropicUsageHealth,
+  clearAnnouncedWallReset,
+} from "./providers/transport/anthropic-usage-watch.js";
 import { discoverProviderProbeModel } from "./providers/transport/provider-model-discovery.js";
 import type { ProviderTransport } from "./providers/transport/types.js";
 import {
@@ -2369,6 +2373,12 @@ export async function createProxyServer(
     let overloadWalked = false;
     const cascadeStartedAtMs = Date.now();
     for (let attempt = 0; attempt < maxAttempts; attempt++) {
+      // #1905 (review P2): each attempt starts with no announced-reset note. The
+      // native handler of THIS attempt writes it and the arm of THIS attempt's
+      // refusal reads it (below); dropped here it can never be inherited by the
+      // next step — a delegated nominal that is not native answers a 402 that
+      // must wall on the ladder, not lift at the native 429's reset.
+      clearAnnouncedWallReset(c.req.raw);
       // #609: an override attempt serves the walk's concrete verbatim and reads
       // no failover state — the walk chose the concrete, a re-resolution would
       // hand the dead one back. Typed read: the only writer is the closure
@@ -3560,12 +3570,15 @@ export async function createProxyServer(
         // #1490: `attemptBucket` — a fleet nominal standing in for a machine's
         // own walls ITS meter when it refuses (the wall is a fact about the meter
         // that answered, and the cascade below then walks past both nominals).
+        // #1905: the reset a native 429 announced in its headers, noted on this
+        // request by the native handler — `undefined` for every other lane.
         const verdict = onNominalRefusal(
           role,
           reason,
           response.headers.get("retry-after"),
           errBody,
-          attemptBucket
+          attemptBucket,
+          announcedWallResetFor(c.req.raw)
         );
         if (verdict.outcome === "burst") {
           // A short retry-after names a burst: surface it, the client ladder
@@ -3599,7 +3612,8 @@ export async function createProxyServer(
               reason,
               response.headers.get("retry-after"),
               errBody,
-              concreteStepBucketOfSync(delegation.concrete)
+              concreteStepBucketOfSync(delegation.concrete),
+              announcedWallResetFor(c.req.raw)
             );
           } else {
             markStepFailed(
