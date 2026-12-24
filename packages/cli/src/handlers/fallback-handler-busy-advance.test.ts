@@ -29,6 +29,11 @@
  * the bounded wait expires (`StepBusyError` → 529 + skip header). The last
  * candidate of P3 waits on a bare promise with NO limiter involvement, which
  * is what an unbounded wait is: nothing ever tells it to stop.
+ *
+ * The #1979 review pins (R1/R2/P5, bottom of this file) instead drive the
+ * REAL `ComposedHandler` over `installStubFetch` (#604): a provider's 1302
+ * refusal must keep its patient backoff (not become a busy advance), and the
+ * LAST attempt must keep the outer cascade step's bound.
  */
 
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
@@ -36,16 +41,20 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Hono } from "hono";
+import type { ProviderTransport } from "../providers/transport/types.js";
+import { installStubFetch } from "../test-support/stub-fetch.js";
+import { ComposedHandler, setPatientBackoffTimingsForTests } from "./composed-handler.js";
 import { FallbackHandler } from "./fallback-handler.js";
-import type { ModelHandler } from "./types.js";
 import { wrapAnthropicError } from "./shared/anthropic-error.js";
+import { ConcurrencyLimiter, StepBusyError } from "./shared/concurrency-limiter.js";
 import {
   STEP_SKIP_HEADER,
+  cascadeStepBusyWaitMs,
   encodeStepSkipHeader,
+  markCascadeStepAttempt,
   readStepSkip,
 } from "./shared/step-skip.js";
-import { ConcurrencyLimiter, StepBusyError } from "./shared/concurrency-limiter.js";
-import { cascadeStepBusyWaitMs } from "./shared/step-skip.js";
+import type { ModelHandler } from "./types.js";
 
 // Capture isolation (same lesson as composed-handler-error.test.ts): a seat's
 // ambient ops-shell env points CLAUDISH_CAPTURE_DIR at the REAL capture dir —
@@ -61,7 +70,7 @@ beforeEach(() => {
   process.env.CLAUDISH_CAPTURE_DIR = capDir;
   prevStepSkip = process.env.CLAUDISH_FAILOVER_STEP_SKIP;
   prevBusyWait = process.env.CLAUDISH_FAILOVER_STEP_BUSY_WAIT_MS;
-  delete process.env.CLAUDISH_FAILOVER_STEP_SKIP;
+  Reflect.deleteProperty(process.env, "CLAUDISH_FAILOVER_STEP_SKIP");
   // A short bound so a full candidate yields in tens of milliseconds, not seconds.
   process.env.CLAUDISH_FAILOVER_STEP_BUSY_WAIT_MS = "50";
 });
@@ -69,9 +78,11 @@ beforeEach(() => {
 afterEach(() => {
   if (prevCapture === undefined) Reflect.deleteProperty(process.env, "CLAUDISH_CAPTURE_DIR");
   else process.env.CLAUDISH_CAPTURE_DIR = prevCapture;
-  if (prevStepSkip === undefined) Reflect.deleteProperty(process.env, "CLAUDISH_FAILOVER_STEP_SKIP");
+  if (prevStepSkip === undefined)
+    Reflect.deleteProperty(process.env, "CLAUDISH_FAILOVER_STEP_SKIP");
   else process.env.CLAUDISH_FAILOVER_STEP_SKIP = prevStepSkip;
-  if (prevBusyWait === undefined) Reflect.deleteProperty(process.env, "CLAUDISH_FAILOVER_STEP_BUSY_WAIT_MS");
+  if (prevBusyWait === undefined)
+    Reflect.deleteProperty(process.env, "CLAUDISH_FAILOVER_STEP_BUSY_WAIT_MS");
   else process.env.CLAUDISH_FAILOVER_STEP_BUSY_WAIT_MS = prevBusyWait;
   try {
     rmSync(capDir, { recursive: true, force: true });
@@ -160,16 +171,30 @@ function stderrSpy(): { lines: string[]; restore: () => void } {
     return (realWrite as (...a: unknown[]) => boolean)(chunk, ...rest);
   }) as typeof process.stderr.write;
   process.stderr.write = spy;
-  return { lines, restore: () => { process.stderr.write = realWrite; } };
+  return {
+    lines,
+    restore: () => {
+      process.stderr.write = realWrite;
+    },
+  };
 }
 
 describe("#1973 — the plain route bounds a non-last candidate's busy wait", () => {
   test("P1: first full, second free → the second serves, no busy answer and no skip header reach the client", async () => {
     let held = 0;
-    const first = limitedCandidate({ label: "local", serveText: "from-local", onHold: () => { held += 1; } });
+    const first = limitedCandidate({
+      label: "local",
+      serveText: "from-local",
+      onHold: () => {
+        held += 1;
+      },
+    });
     let secondCalls = 0;
     const second: ModelHandler = {
-      handle: async () => { secondCalls += 1; return okResponse("from-glm"); },
+      handle: async () => {
+        secondCalls += 1;
+        return okResponse("from-glm");
+      },
       shutdown: async () => {},
     };
     const fh = new FallbackHandler([
@@ -206,10 +231,19 @@ describe("#1973 — the plain route bounds a non-last candidate's busy wait", ()
 
   test("P2: a slot frees BEFORE the bound → the FIRST candidate serves (the bound is a ceiling, never a demotion)", async () => {
     let held = 0;
-    const first = limitedCandidate({ label: "local", serveText: "from-local", onHold: () => { held += 1; } });
+    const first = limitedCandidate({
+      label: "local",
+      serveText: "from-local",
+      onHold: () => {
+        held += 1;
+      },
+    });
     let secondCalls = 0;
     const second: ModelHandler = {
-      handle: async () => { secondCalls += 1; return okResponse("from-glm"); },
+      handle: async () => {
+        secondCalls += 1;
+        return okResponse("from-glm");
+      },
       shutdown: async () => {},
     };
     const fh = new FallbackHandler([
@@ -240,8 +274,20 @@ describe("#1973 — the plain route bounds a non-last candidate's busy wait", ()
     // bound a NON-LAST candidate expires on. The last candidate must WAIT OUT
     // that 150 ms (unbounded FIFO) and serve; if the route bounded the LAST
     // candidate it would answer a 529 at the 50 ms bound instead.
-    const first = limitedCandidate({ label: "local", serveText: "from-local", onHold: () => { firstHeld += 1; } });
-    const last = limitedCandidate({ label: "glm", serveText: "from-glm", onHold: () => { lastHeld += 1; } });
+    const first = limitedCandidate({
+      label: "local",
+      serveText: "from-local",
+      onHold: () => {
+        firstHeld += 1;
+      },
+    });
+    const last = limitedCandidate({
+      label: "glm",
+      serveText: "from-glm",
+      onHold: () => {
+        lastHeld += 1;
+      },
+    });
     const fh = new FallbackHandler([
       { name: "local", handler: first.handler },
       { name: "glm", handler: last.handler },
@@ -279,14 +325,26 @@ describe("#1973 — the plain route bounds a non-last candidate's busy wait", ()
   test("P4: a busy advance leaves lastSuccessIndex on the FIRST candidate — the next request tries the local engine first", async () => {
     let held = 0;
     let localCalls = 0;
-    const base = limitedCandidate({ label: "local", serveText: "from-local", onHold: () => { held += 1; } });
+    const base = limitedCandidate({
+      label: "local",
+      serveText: "from-local",
+      onHold: () => {
+        held += 1;
+      },
+    });
     const localCounter: ModelHandler = {
-      handle: async (c: any, p: any) => { localCalls += 1; return base.handler.handle(c, p); },
+      handle: async (c: any, p: any) => {
+        localCalls += 1;
+        return base.handler.handle(c, p);
+      },
       shutdown: async () => {},
     };
     let glmCalls = 0;
     const glm: ModelHandler = {
-      handle: async () => { glmCalls += 1; return okResponse("from-glm"); },
+      handle: async () => {
+        glmCalls += 1;
+        return okResponse("from-glm");
+      },
       shutdown: async () => {},
     };
     const fh = new FallbackHandler([
@@ -328,10 +386,19 @@ describe("#1973 — the plain route bounds a non-last candidate's busy wait", ()
   test("kill switch: CLAUDISH_FAILOVER_STEP_SKIP=0 restores the unbounded FIFO on every candidate", async () => {
     process.env.CLAUDISH_FAILOVER_STEP_SKIP = "0";
     let held = 0;
-    const first = limitedCandidate({ label: "local", serveText: "from-local", onHold: () => { held += 1; } });
+    const first = limitedCandidate({
+      label: "local",
+      serveText: "from-local",
+      onHold: () => {
+        held += 1;
+      },
+    });
     let secondCalls = 0;
     const second: ModelHandler = {
-      handle: async () => { secondCalls += 1; return okResponse("from-glm"); },
+      handle: async () => {
+        secondCalls += 1;
+        return okResponse("from-glm");
+      },
       shutdown: async () => {},
     };
     const fh = new FallbackHandler([
@@ -360,8 +427,17 @@ describe("#1973 — the plain route bounds a non-last candidate's busy wait", ()
     const spy = stderrSpy();
     try {
       let held = 0;
-      const first = limitedCandidate({ label: "local", serveText: "from-local", onHold: () => { held += 1; } });
-      const second: ModelHandler = { handle: async () => okResponse("from-glm"), shutdown: async () => {} };
+      const first = limitedCandidate({
+        label: "local",
+        serveText: "from-local",
+        onHold: () => {
+          held += 1;
+        },
+      });
+      const second: ModelHandler = {
+        handle: async () => okResponse("from-glm"),
+        shutdown: async () => {},
+      };
       const fh = new FallbackHandler([
         { name: "local", handler: first.handler },
         { name: "glm", handler: second },
@@ -379,12 +455,211 @@ describe("#1973 — the plain route bounds a non-last candidate's busy wait", ()
       const r2 = await app.request("/x", { method: "POST" });
       expect(r2.status).toBe(200);
 
-      const advances = spy.lines.filter((l) => l.includes("busy") && l.includes("local") && l.includes("advanc"));
+      const advances = spy.lines.filter(
+        (l) => l.includes("busy") && l.includes("local") && l.includes("advanc")
+      );
       expect(advances.length).toBe(1);
       expect(advances[0]).toContain("wait="); // the waited time, from the skip detail
       await holdPromise;
     } finally {
       spy.restore();
     }
+  }, 10_000);
+
+  test("P6: a `busy` skip WITHOUT a wait= token (the #654 endpoint-budget shape) keeps today's path — the successor's success is credited", async () => {
+    let firstCalls = 0;
+    // The #654 budget synth: HTTP 529 + `x-claudish-step-skip: busy; est=… sum=… big=…`, NO wait=.
+    const budgetBusy: ModelHandler = {
+      handle: async () => {
+        firstCalls += 1;
+        const r = new Response(
+          JSON.stringify(
+            wrapAnthropicError(
+              529,
+              "vllm busy — in-flight token budget exceeded (est=900 sum=1800 big=1/1)",
+              "overloaded_error"
+            )
+          ),
+          { status: 529, headers: { "Content-Type": "application/json", "Retry-After": "2" } }
+        );
+        r.headers.set(STEP_SKIP_HEADER, encodeStepSkipHeader("busy", "est=900 sum=1800 big=1/1"));
+        return r;
+      },
+      shutdown: async () => {},
+    };
+    let secondCalls = 0;
+    const second: ModelHandler = {
+      handle: async () => {
+        secondCalls += 1;
+        return okResponse("from-glm");
+      },
+      shutdown: async () => {},
+    };
+    const fh = new FallbackHandler([
+      { name: "local", handler: budgetBusy },
+      { name: "glm", handler: second },
+    ]);
+    const app = new Hono();
+    app.post("/x", (c) => fh.handle(c, PAYLOAD));
+
+    const r1 = await app.request("/x", { method: "POST" });
+    expect(r1.status).toBe(200);
+    expect(await r1.text()).toContain("from-glm");
+    expect(firstCalls).toBe(1);
+    expect(secondCalls).toBe(1);
+
+    // THE PIN: this busy skip is NOT a queue expiry — the successor's success is
+    // credited as on main, so the next request goes straight to it. A predicate
+    // widened to any `reason === "busy"` would treat it as a busy advance and
+    // call the budget-refused first candidate again (firstCalls 2).
+    const r2 = await app.request("/x", { method: "POST" });
+    expect(await r2.text()).toContain("from-glm");
+    expect(firstCalls).toBe(1);
+    expect(secondCalls).toBe(2);
+  }, 10_000);
+});
+
+// ── #1979 review pins: a provider's own refusal keeps its path ────────────────
+//
+// The review measured that arming the #679 step-eligibility mark on the plain
+// route made a z.ai 1302 concurrency refusal skip ComposedHandler's ~5 min
+// patient backoff and come back as a `busy` skip — so the route advanced on
+// the provider's rate limit (first candidate called 1× instead of 2×; a 502
+// when the successor's credential is refused). These pins drive the REAL
+// ComposedHandler over a stub fetch: the first candidate answers HTTP 429
+// `error.code 1302` once, then 200.
+//
+//   R1  second candidate healthy: first upstream called TWICE, successor 0×;
+//   R2  second candidate answers 401: 200 served by the first (never a 502).
+
+const FIRST_URL = "http://plain-first.test/v1/chat/completions";
+const SECOND_URL = "http://plain-second.test/v1/chat/completions";
+
+function fakeOpenAiTransport(url: string, name: string): ProviderTransport {
+  return {
+    name,
+    displayName: name,
+    streamFormat: "openai-sse",
+    getEndpoint: () => url,
+    getHeaders: async () => ({}),
+  } as unknown as ProviderTransport;
+}
+
+function realComposed(url: string, name: string): ComposedHandler {
+  return new ComposedHandler(fakeOpenAiTransport(url, name), "test-model", "test-model", 8464, {});
+}
+
+/** The z.ai plan's request-concurrency refusal (#679): HTTP 429, error.code 1302. */
+function refusal1302(): Response {
+  return new Response(
+    JSON.stringify({ error: { code: 1302, message: "Rate limit reached for requests" } }),
+    { status: 429, headers: { "content-type": "application/json" } }
+  );
+}
+
+/** A 200 openai-sse answer the buffered (stream:false) collector turns into a message. */
+function okStream(text: string): Response {
+  return new Response(
+    `data: ${JSON.stringify({ choices: [{ delta: { content: text } }] })}\n\ndata: [DONE]\n\n`,
+    { status: 200, headers: { "content-type": "text/event-stream" } }
+  );
+}
+
+describe("#1979 review pins — a provider's 1302 refusal keeps its own path (real ComposedHandler)", () => {
+  let restoreFetch: (() => void) | null = null;
+
+  afterEach(() => {
+    restoreFetch?.();
+    restoreFetch = null;
+    setPatientBackoffTimingsForTests(null);
+  });
+
+  /** The review's bench: the first candidate answers 1302 once, then 200. */
+  function bench(secondAnswer: "ok" | "401"): {
+    app: Hono;
+    calls: () => { first: number; second: number };
+  } {
+    let firstCalls = 0;
+    let secondCalls = 0;
+    restoreFetch = installStubFetch((req) => {
+      if (req.url.startsWith(FIRST_URL)) {
+        firstCalls += 1;
+        return firstCalls === 1 ? refusal1302() : okStream("from-first");
+      }
+      if (req.url.startsWith(SECOND_URL)) {
+        secondCalls += 1;
+        if (secondAnswer === "401") {
+          return new Response(JSON.stringify({ error: { message: "invalid api key" } }), {
+            status: 401,
+            headers: { "content-type": "application/json" },
+          });
+        }
+        return okStream("from-second");
+      }
+      return new Response("{}", { status: 500 });
+    });
+    // The production patient ladder is ~5 min; 1 rung at 1 ms keeps its SHAPE.
+    setPatientBackoffTimingsForTests({ maxRetries: 1, baseDelayMs: 1 });
+    const fh = new FallbackHandler([
+      { name: "glm", handler: realComposed(FIRST_URL, "glm") },
+      { name: "openrouter", handler: realComposed(SECOND_URL, "openrouter") },
+    ]);
+    const app = new Hono();
+    app.post("/x", (c) => fh.handle(c, PAYLOAD));
+    return { app, calls: () => ({ first: firstCalls, second: secondCalls }) };
+  }
+
+  test("R1: a 1302 once on the first candidate keeps the patient path — first upstream called twice, second never", async () => {
+    const { app, calls } = bench("ok");
+    const r = await app.request("/x", { method: "POST" });
+    expect(r.status).toBe(200);
+    expect(await r.text()).toContain("from-first");
+    expect(calls().first).toBe(2); // the 1302 + the patient retry that served
+    expect(calls().second).toBe(0); // the successor was never needed
+  }, 10_000);
+
+  test("R2: same, the second candidate answers 401 → 200 served by the first, never a 502", async () => {
+    const { app, calls } = bench("401");
+    const r = await app.request("/x", { method: "POST" });
+    expect(r.status).toBe(200);
+    expect(await r.text()).toContain("from-first");
+    expect(calls().first).toBe(2);
+    expect(calls().second).toBe(0);
+  }, 10_000);
+
+  test("P5: the LAST attempt keeps the OUTER caller's bound (a bare-name cascade step) — never cleared to 0", async () => {
+    const budgets: number[] = [];
+    const record = (answer: () => Response): ModelHandler => ({
+      handle: async (c: any) => {
+        budgets.push(cascadeStepBusyWaitMs(c as object) ?? -1);
+        return answer();
+      },
+      shutdown: async () => {},
+    });
+    const fh = new FallbackHandler([
+      {
+        name: "first",
+        handler: record(
+          () =>
+            new Response(
+              JSON.stringify(wrapAnthropicError(529, "overloaded", "overloaded_error")),
+              { status: 529, headers: { "Content-Type": "application/json" } }
+            )
+        ),
+      },
+      { name: "last", handler: record(() => okResponse("from-last")) },
+    ]);
+    const OUTER = 1234;
+    const app = new Hono();
+    app.post("/x", (c) => {
+      markCascadeStepAttempt(c as unknown as object, OUTER);
+      return fh.handle(c, PAYLOAD);
+    });
+    const r = await app.request("/x", { method: "POST" });
+    expect(r.status).toBe(200);
+    // first attempt: this route's own non-last bound (50 ms from the env);
+    // last attempt: the OUTER cascade step's bound, not 0.
+    expect(budgets[0]).toBe(50);
+    expect(budgets[1]).toBe(OUTER);
   }, 10_000);
 });

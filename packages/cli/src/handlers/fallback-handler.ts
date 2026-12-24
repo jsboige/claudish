@@ -10,19 +10,18 @@
  */
 
 import type { Context } from "hono";
-import type { ModelHandler } from "./types.js";
 import { logStderr } from "../logger.js";
 import { ComposedHandler } from "./composed-handler.js";
 import { wrapAnthropicError } from "./shared/anthropic-error.js";
 import { isClientGoneResponse } from "./shared/client-gone.js";
 import {
-  markCascadeStepAttempt,
-  markStepSkipEligible,
   cascadeStepBusyWaitMs,
+  markCascadeStepAttempt,
   readStepBusyWaitMs,
   readStepSkip,
   stepSkipDisabled,
 } from "./shared/step-skip.js";
+import type { ModelHandler } from "./types.js";
 
 export interface FallbackCandidate {
   /** Human-readable provider name for logging */
@@ -34,7 +33,7 @@ export interface FallbackCandidate {
 export class FallbackHandler implements ModelHandler {
   private candidates: FallbackCandidate[];
   /** Index of the last provider that successfully handled a request. */
-  private lastSuccessIndex: number = 0;
+  private lastSuccessIndex = 0;
 
   constructor(candidates: FallbackCandidate[]) {
     this.candidates = candidates;
@@ -50,21 +49,35 @@ export class FallbackHandler implements ModelHandler {
     const startIndex = this.lastSuccessIndex;
     // #1973 — the plain route (local engine → GLM → DeepSeek) bounds a
     // NON-LAST candidate's concurrency wait exactly like a #431 cascade step:
-    // the request-scoped marks below arm the bounded wait inside
+    // the request-scoped budget below arms the bounded wait inside
     // ComposedHandler, whose bounded-busy 529 carries the `busy` skip header.
-    // Without the marks the candidate waits in an unbounded FIFO (the turn
-    // hangs); with them a full candidate yields at the bound and the route
+    // Without the budget the candidate waits in an unbounded FIFO (the turn
+    // hangs); with it a full candidate yields at the bound and the route
     // tries the next. The LAST candidate keeps today's unbounded FIFO.
+    //
+    // NOTE: `markStepSkipEligible` is deliberately NOT set here (#1979
+    // review). Its single reader is the z.ai 1302 patience gate
+    // (composed-handler.ts l.1870): armed on the plain route, a provider's
+    // rate limit would skip its ~5 min patience and come back as a busy skip —
+    // advancing on a 1302 the way the queue's own expiry does. The grain is
+    // about an endpoint at its own maxConcurrency; the provider's refusal
+    // keeps its own path.
     const skipOn = !stepSkipDisabled();
     const busyWaitMs = skipOn ? readStepBusyWaitMs() : 0;
     // Preserve whatever an outer caller (the cascade loop) marked on this
-    // context so the finally below restores it rather than clobbering it.
+    // context so the finally below restores it rather than clobbering it —
+    // and so the LAST attempt keeps that outer bound (a bare-name cascade step
+    // still waits its 2 s bound there, not an unbounded FIFO).
     const outerBudget = cascadeStepBusyWaitMs(c as unknown as object);
     // #1973 pin 4: once the route has advanced PAST a busy candidate, the
     // candidate that ends up serving did so on an overflow minute — it must
     // NOT become the sticky preference. Crediting it would silently leave the
     // local engine for good, which is exactly the bug this lot exists to kill.
     let busyAdvanced = false;
+    // Candidates this request passed because their bounded wait expired — named
+    // in the combined error so a diagnosis does not read "All 1 providers
+    // failed" with no trace of the one that was merely full.
+    const busySkipped: string[] = [];
 
     try {
       for (let attempt = 0; attempt < this.candidates.length; attempt++) {
@@ -73,14 +86,14 @@ export class FallbackHandler implements ModelHandler {
         const isLast = attempt === this.candidates.length - 1;
 
         // Arm the bounded wait ONLY on a non-last attempt. `0` (the kill
-        // switch, or CLAUDISH_FAILOVER_STEP_BUSY_WAIT_MS=0) clears the mark,
-        // which the transports read as "no bound" — the unbounded FIFO.
+        // switch, or CLAUDISH_FAILOVER_STEP_BUSY_WAIT_MS=0) is "no bound" — the
+        // unbounded FIFO. On the LAST attempt restore the outer caller's bound
+        // (`outerBudget ?? 0`) rather than clearing it: this route may itself
+        // be a non-last cascade step, whose 2 s bound must not vanish here.
         if (!isLast && busyWaitMs > 0) {
           markCascadeStepAttempt(c as unknown as object, busyWaitMs);
-          markStepSkipEligible(c as unknown as object, true);
         } else {
-          markCascadeStepAttempt(c as unknown as object, 0);
-          markStepSkipEligible(c as unknown as object, false);
+          markCascadeStepAttempt(c as unknown as object, outerBudget ?? 0);
         }
 
         try {
@@ -110,14 +123,21 @@ export class FallbackHandler implements ModelHandler {
           // pin that keeps the route on the local engine) and nothing is
           // pushed to `errors`. Advance past it; the 529 and its skip header
           // never reach the client.
+          //
+          // ONLY the queue's own expiry qualifies: a `busy` skip whose detail
+          // carries the `wait=<n>ms` token `buildBusySkipResponse` writes. A
+          // provider's concurrency refusal (z.ai 1302) and the #654
+          // endpoint-budget synth also wear `busy` but carry no such token —
+          // they keep today's path (the 1302 keeps its patient backoff).
           if (!isLast && skipOn) {
             const skip = readStepSkip(response);
-            if (skip?.reason === "busy") {
-              const waited = skip.detail?.match(/wait=(\d+ms)/)?.[1] ?? "?";
+            const waited = skip?.reason === "busy" ? queueExpiryWaitText(skip.detail) : null;
+            if (waited !== null) {
               logStderr(
                 `[Fallback] ${name} busy (wait=${waited}) — advancing to the next candidate (#1973)`
               );
               busyAdvanced = true;
+              busySkipped.push(name);
               continue;
             }
           }
@@ -155,7 +175,9 @@ export class FallbackHandler implements ModelHandler {
           // Retryable (auth/not-found) — log and try next provider
           errors.push({ provider: name, status: response.status, message: errorBody });
           if (!isLast) {
-            logStderr(`[Fallback] ${name} failed (HTTP ${response.status}), trying next provider...`);
+            logStderr(
+              `[Fallback] ${name} failed (HTTP ${response.status}), trying next provider...`
+            );
           }
         } catch (err: any) {
           errors.push({ provider: name, status: 0, message: err.message });
@@ -165,22 +187,22 @@ export class FallbackHandler implements ModelHandler {
         }
       }
     } finally {
-      // Restore the outer caller's marks (or clear ours): a request-scoped
+      // Restore the outer caller's budget (or clear ours): a request-scoped
       // budget left behind would bound a later NOMINAL/LAST attempt with this
       // route's step value — exactly the leak the cascade loop's own finally
       // exists to prevent.
       markCascadeStepAttempt(c as unknown as object, outerBudget ?? 0);
-      markStepSkipEligible(c as unknown as object, false);
     }
 
     // All providers failed
-    return this.formatCombinedError(c, errors, payload.model);
+    return this.formatCombinedError(c, errors, payload.model, busySkipped);
   }
 
   private formatCombinedError(
     c: Context,
     errors: Array<{ provider: string; status: number; message: string }>,
-    modelName?: string
+    modelName?: string,
+    busySkipped: string[] = []
   ): Response {
     const summary = errors
       .map(
@@ -190,7 +212,11 @@ export class FallbackHandler implements ModelHandler {
       .join("\n");
 
     logStderr(
-      `[Fallback] All ${errors.length} provider(s) failed for ${modelName || "model"}:\n${summary}`
+      `[Fallback] All ${errors.length} provider(s) failed for ${modelName || "model"}:\n${summary}${
+        busySkipped.length > 0
+          ? `\n  (skipped busy: ${busySkipped.join(", ")} — no concurrency slot within the bound, #1973)`
+          : ""
+      }`
     );
 
     // Every candidate was unreachable: that is the user's network (or DNS/VPN),
@@ -199,7 +225,9 @@ export class FallbackHandler implements ModelHandler {
     // actionable sentence behind the retry banner, so re-surface the first
     // host's connection error as a 400 connection_error — same status and type
     // the single-candidate path already returns verbatim.
-    const allConnectionErrors = errors.every((e) => e.message.toLowerCase().includes('"connection_error"'));
+    const allConnectionErrors = errors.every((e) =>
+      e.message.toLowerCase().includes('"connection_error"')
+    );
     if (allConnectionErrors) {
       const firstMessage = parseErrorMessage(errors[0].message);
       const message =
@@ -213,7 +241,9 @@ export class FallbackHandler implements ModelHandler {
       {
         error: {
           type: "all_providers_failed",
-          message: `All ${errors.length} providers failed for model '${modelName || "unknown"}'`,
+          message: `All ${errors.length} providers failed for model '${modelName || "unknown"}'${
+            busySkipped.length > 0 ? ` (skipped busy: ${busySkipped.join(", ")})` : ""
+          }`,
           attempts: errors.map((e) => ({
             provider: e.provider,
             status: e.status,
@@ -232,6 +262,21 @@ export class FallbackHandler implements ModelHandler {
       }
     }
   }
+}
+
+/**
+ * #1973 — the queue's OWN expiry, never a provider's refusal.
+ *
+ * Only the bounded concurrency wait expiring writes `wait=<n>ms` into the
+ * `busy` skip detail (`ComposedHandler.buildBusySkipResponse`). A z.ai 1302
+ * concurrency refusal (#679) and the #654 endpoint-budget synth also wear
+ * `busy` but carry no such token (`code=1302`, `est=…`), and acting on those
+ * would turn a provider's rate limit into a silent advance — the regression
+ * the #1979 review measured. Returns the waited text (`"2000ms"`) or null.
+ */
+function queueExpiryWaitText(detail: string | undefined): string | null {
+  const match = detail ? /\bwait=(\d+)ms\b/.exec(detail) : null;
+  return match ? `${match[1]}ms` : null;
 }
 
 /**
