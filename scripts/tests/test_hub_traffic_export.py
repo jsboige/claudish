@@ -88,7 +88,8 @@ class ExportPins(unittest.TestCase):
         payload = self.build()
         self.assertEqual(payload["schema"], "hub-traffic/1")
         self.assertEqual(payload["generated_at"], "2026-12-06T23:42:00Z")
-        self.assertEqual(set(payload), {"generated_at", "schema", "coverage", "known_biases", "lanes"})
+        self.assertEqual(set(payload), {"generated_at", "schema", "coverage", "known_biases", "lanes",
+                                        "complete_until", "complete_until_reason"})
         lane = payload["lanes"]["m-a:ws-a"]
         self.assertEqual(set(lane["w2h"]), {"requests", "input_tokens", "output_tokens", "by_provider",
                                             "by_model", "errors", "last_request_utc", "since", "until"})
