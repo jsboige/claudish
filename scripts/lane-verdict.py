@@ -55,11 +55,16 @@ THE INPUTS (all read-only)
     `lane-board.py`: `{"machine:session8": {"workspace": ...}}`);
   * the cron declarations (`<home>/cron-declared.json`, registry
     `cron-declared/1`) -- they name lanes expected to fire;
-  * the PRs of the window: GitHub search, or a JSON file (`--prs`) with
-    search-shaped items (tests, offline runs). Attribution, never guessed:
-    the first `Grain:` line carrying `lane <machine:workspace>` (the CoursIA
-    rule -- the `Lane:` trailer is lost at its squash) and any `Lane:` line
-    of the body. A PR nobody attributes is counted per repo, never to a lane.
+  * the PRs of the window: one GraphQL search per repo and criterion, or a
+    JSON file (`--prs`) with search-shaped items (tests, offline runs) that may
+    carry `merge_commit_message` / `head_commit_message`. Attribution, never
+    guessed, first source that names a lane: the `Lane:` trailer of the merge
+    commit, else of the head commit, else the body (the first `Grain:` line
+    carrying `lane machine:workspace`, the CoursIA rule, and any `Lane:`
+    line). The source is printed per lane; a PR nobody attributes is counted
+    per repo, never to a lane -- except one that is no lane's work by its own
+    declaration (bot author, or a body opening with `Hors flotte`): counted and
+    named apart, it does not suspend a lane's verdict.
 
 BLIND SPOTS (printed, never hidden)
 -----------------------------------
@@ -86,8 +91,23 @@ DEFAULT_LEDGER = Path('D:/claudish-captures/usage-ledger')
 UTC = dt.timezone.utc
 VERDICTS = ('doublon', 'produit', 'consomme sans produire', 'arrete', 'sous le seuil', 'non concluant')
 SEUIL_OUT_PAR_24H = 1000000
-GRAIN_LANE = re.compile(r'lane\s+<([^>\s]+:[^>\s]+)>', re.IGNORECASE)
+SOURCES = ('merge', 'head', 'body')  # trailer of the merge commit, of the head commit, PR body
+# `lane <machine:workspace>` is the placeholder notation of the CoursIA rule; the bodies write
+# `lane machine:workspace`. Both are read, only when the value has that shape.
+GRAIN_LANE = re.compile(r'\blane\s+(?:<([^>\s]+:[^>\s]+)>|`?([A-Za-z0-9._-]+:[A-Za-z0-9._-]+))',
+                        re.IGNORECASE)
 LANE_LINE = re.compile(r'(?im)^\s*(?:\*\*)?lane:(?:\*\*)?\s*([A-Za-z0-9._-]+:[A-Za-z0-9._-]+)')
+SEARCH_LIMIT = 1000  # GitHub's search cap: past it, results are silently absent
+SEARCH_QUERY = '''query($q: String!, $endCursor: String) {
+  search(query: $q, type: ISSUE, first: 100, after: $endCursor) {
+    issueCount
+    pageInfo { hasNextPage endCursor }
+    nodes { ... on PullRequest {
+      number body createdAt mergedAt
+      author { __typename }
+      repository { nameWithOwner }
+      mergeCommit { message }
+      commits(last: 1) { nodes { commit { message } } } } } } }'''
 
 
 def _load(name, path):
@@ -212,8 +232,7 @@ def declared_lanes(path):
 def parse_pr_attribution(body):
     """Lanes a PR body attributes. Only the two #362 rules; never guessed.
 
-    - the FIRST `Grain:` line that carries `lane <machine:workspace>`
-      (the CoursIA rule: the `Lane:` trailer does not survive the squash);
+    - the FIRST `Grain:` line that carries `lane machine:workspace`;
     - any `Lane: machine:workspace` line of the body.
     """
     lanes = set()
@@ -223,31 +242,74 @@ def parse_pr_attribution(body):
         if stripped.lower().startswith('grain:'):
             match = GRAIN_LANE.search(line)
             if match:
-                lanes.add(match.group(1))
+                lanes.add((match.group(1) or match.group(2)).rstrip('.'))
             break
     for match in LANE_LINE.finditer(text):
         lanes.add(match.group(1))
     return lanes
 
 
+def attribute_pr(item, merged):
+    """(lanes, source): the first source that names a lane, else (set(), None).
+
+    A squash loses or keeps the trailer depending on how it was written, so the
+    head commit and then the body stand behind the merge commit.
+    """
+    commits = (('merge', item.get('merge_commit_message') if merged else None),
+               ('head', item.get('head_commit_message')))
+    for source, message in commits:
+        lanes = set(LANE_LINE.findall(message or ''))
+        if lanes:
+            return lanes, source
+    lanes = parse_pr_attribution(item.get('body') or '')
+    return lanes, 'body' if lanes else None
+
+
+def off_lane_reason(item):
+    """Why a PR no lane is named by is nobody's lane work, or None.
+
+    Two declarations, never a guess: the author is a bot, or the body OPENS with
+    `Hors flotte` (a mention further down is not one).
+    """
+    if (item.get('user') or {}).get('type') == 'Bot':
+        return 'bot'
+    first = next((line.strip(' *#>') for line in (item.get('body') or '').splitlines() if line.strip()), '')
+    return 'hors flotte' if first.lower().startswith('hors flotte') else None
+
+
 def gh_search(query):
-    """Search items for a query, or None when gh is unavailable / refused."""
+    """PRs for a search query, or None when they could not all be read.
+
+    One GraphQL page carries 100 PRs with the message of their merge commit and
+    of their head commit: no call per PR.
+    """
     try:
         proc = subprocess.run(
-            ['gh', 'api', '-X', 'GET', 'search/issues', '--paginate', '--slurp',
-             '-f', 'q=' + query, '-f', 'per_page=100'],
-            capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=120)
+            ['gh', 'api', 'graphql', '--paginate', '--slurp',
+             '-f', 'query=' + SEARCH_QUERY, '-f', 'q=' + query],
+            capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=180)
         if proc.returncode:
             return None
         pages = json.loads(proc.stdout)
-    except (OSError, ValueError, subprocess.TimeoutExpired):
+        items = []
+        for page in pages if isinstance(pages, list) else [pages]:
+            search = page['data']['search']
+            if search['issueCount'] > SEARCH_LIMIT:
+                return None
+            for node in search['nodes']:
+                if not node or node.get('number') is None:
+                    continue
+                commits = (node.get('commits') or {}).get('nodes') or []
+                items.append({
+                    'repo': (node.get('repository') or {}).get('nameWithOwner'),
+                    'number': node['number'], 'body': node.get('body'),
+                    'created_at': node.get('createdAt'),
+                    'pull_request': {'merged_at': node.get('mergedAt')},
+                    'user': {'type': (node.get('author') or {}).get('__typename')},
+                    'merge_commit_message': (node.get('mergeCommit') or {}).get('message'),
+                    'head_commit_message': commits[0]['commit']['message'] if commits else None})
+    except (OSError, ValueError, KeyError, TypeError, subprocess.TimeoutExpired):
         return None
-    items = []
-    for page in pages if isinstance(pages, list) else [pages]:
-        if isinstance(page, dict) and isinstance(page.get('items'), list):
-            items.extend(page['items'])
-        elif isinstance(page, dict) and page.get('number') is not None:
-            items.append(page)
     return items
 
 
@@ -262,9 +324,11 @@ def normalize_pr(item):
     pull = item.get('pull_request')
     if isinstance(pull, dict) and pull.get('merged_at'):
         merged = timestamp(pull['merged_at'])
+    lanes, source = attribute_pr(item, merged)
     return {'repo': repo, 'number': item.get('number'),
             'created_at': timestamp(item.get('created_at')), 'merged_at': merged,
-            'lanes': sorted(parse_pr_attribution(item.get('body') or ''))}
+            'lanes': sorted(lanes), 'source': source,
+            'off_lane': None if lanes else off_lane_reason(item)}
 
 
 def collect_prs(repos, since, until, prs_file=None):
@@ -302,9 +366,10 @@ def collect_prs(repos, since, until, prs_file=None):
 
 
 def pr_counts(items, since, until):
-    """lane -> {'created','merged'} + the unattributed PRs, total AND per repo."""
-    counts = collections.defaultdict(lambda: {'created': 0, 'merged': 0})
-    unattributed = {'created': 0, 'merged': 0, 'any': 0, 'by_repo': {}}
+    """lane -> {'created','merged','sources'} + the unattributed PRs, total AND per repo."""
+    counts = collections.defaultdict(
+        lambda: {'created': 0, 'merged': 0, 'sources': collections.Counter()})
+    unattributed = {'created': 0, 'merged': 0, 'any': 0, 'by_repo': {}, 'off_lane': {}}
     for pr in items:
         created = pr['created_at'] is not None and since <= pr['created_at'] <= until
         merged = pr['merged_at'] is not None and since <= pr['merged_at'] <= until
@@ -314,6 +379,11 @@ def pr_counts(items, since, until):
             for lane in pr['lanes']:
                 counts[lane]['created'] += created
                 counts[lane]['merged'] += merged
+                counts[lane]['sources'][pr['source']] += 1
+            continue
+        if pr.get('off_lane'):
+            off = unattributed['off_lane']
+            off[pr['off_lane']] = off.get(pr['off_lane'], 0) + 1
             continue
         per_repo = unattributed['by_repo'].setdefault(
             pr['repo'], {'created': 0, 'merged': 0, 'any': 0})
@@ -441,14 +511,15 @@ def compute(rows, items, declared, since, until, gap, seuil_out, sessions=None, 
         pairs = doublon_pairs(spans, gap)
         last_fire = max((s[-1][1] for s in spans.values() if s), default=None)
         last_request = max((r['_time'] for r in lane_rows), default=None)
-        pr = prs.get(lane, {'created': 0, 'merged': 0})
+        pr = prs.get(lane, {'created': 0, 'merged': 0, 'sources': {}})
         entry = {'lane': lane, 'requests': requests, 'ledger_rows': len(lane_rows),
                  'out': out, 'in': sum(int(r.get('in') or 0) for r in lane_rows),
                  'cache_read': sum(int(r.get('cache_read') or 0) for r in lane_rows),
                  'cache_create': sum(int(r.get('cache_create') or 0) for r in lane_rows),
                  'payg_out': payg_out, 'cron_sessions': len(spans), 'fires': fires,
                  'doublon': [list(p) for p in pairs], 'pr_created': pr['created'],
-                 'pr_merged': pr['merged'], 'declared': declared.get(lane),
+                 'pr_merged': pr['merged'], 'pr_sources': dict(pr['sources']),
+                 'declared': declared.get(lane),
                  'repo': repo, 'unreadable_share_machine': machine_share,
                  'last_fire': iso(last_fire), 'last_request': iso(last_request)}
         notes = []
@@ -518,9 +589,20 @@ def tok(value):
     return f'{value / 1000:.0f}k'
 
 
+def sources_text(sources):
+    """`merge 3 head 1`: which of the three rules named the lane's PRs."""
+    return ' '.join(f'{name} {sources[name]}' for name in SOURCES if sources.get(name)) or '-'
+
+
 def per_repo_text(unattributed):
     parts = [f"{repo} {counts['created']}/{counts['merged']}"
              for repo, counts in unattributed['by_repo'].items()]
+    return ', '.join(parts) if parts else 'aucune'
+
+
+def off_lane_text(unattributed):
+    """The PRs set aside as nobody's lane work: named, so they are never silent."""
+    parts = [f'{reason} {n}' for reason, n in sorted(unattributed['off_lane'].items())]
     return ', '.join(parts) if parts else 'aucune'
 
 
@@ -546,13 +628,14 @@ def render(result, ledger_info, compact=False, seuil_note='', session_map=None):
             lines.append(warn)
     elif blind:
         print(warn, file=sys.stderr)
-    header = ('lane', 'verdict', 'PR c/m', 'out', 'PAYG out', 'req', 'tirs', 'sess', 'note')
+    header = ('lane', 'verdict', 'PR c/m', 'source PR', 'out', 'PAYG out', 'req', 'tirs', 'sess', 'note')
     if compact:
         header = header[:-1]
     table = [header]
     for lane in sorted(entries):
         e = entries[lane]
-        row = (lane, e['verdict'], f"{e['pr_created']}/{e['pr_merged']}", tok(e['out']),
+        row = (lane, e['verdict'], f"{e['pr_created']}/{e['pr_merged']}",
+               sources_text(e['pr_sources']), tok(e['out']),
                tok(e['payg_out']), str(e['requests']), str(e['fires']),
                str(e['cron_sessions']), e['notes'])
         table.append(row[:-1] if compact else row)
@@ -562,7 +645,8 @@ def render(result, ledger_info, compact=False, seuil_note='', session_map=None):
     unattributed = result['unattributed_prs']
     if compact:
         lines.append(f"lignes sans workspace : {sans['unreadable']} sur {sans['rows']} ({sans['share']} %) ; "
-                     f"PR non attribuees par depot (creees/fusionnees) : {per_repo_text(unattributed)}")
+                     f"PR non attribuees par depot (creees/fusionnees) : {per_repo_text(unattributed)} ; "
+                     f"PR hors lane : {off_lane_text(unattributed)}")
         return '\n'.join(lines)
     for seat, counter in rollup(entries).items():
         parts = ', '.join(f'{name}={counter[name]}' for name in VERDICTS + ('non attribue',)
@@ -571,6 +655,8 @@ def render(result, ledger_info, compact=False, seuil_note='', session_map=None):
     lines.append(f"PR non attribuees sur la fenetre : {unattributed['created']} creee(s), "
                  f"{unattributed['merged']} fusionnee(s) -- jamais comptees a une lane. "
                  f"Par depot (creees/fusionnees) : {per_repo_text(unattributed)}.")
+    lines.append(f"PR hors lane, ecartees du calcul (auteur bot ou corps ouvert par « Hors flotte ») : "
+                 f"{off_lane_text(unattributed)}.")
     machines = ', '.join(f"{seat} {entry['share']} %" for seat, entry in sans['by_machine'].items()
                          if entry['unreadable'])
     lines.append(f"Lignes sans workspace par machine : {machines or 'aucune'} "
@@ -578,7 +664,8 @@ def render(result, ledger_info, compact=False, seuil_note='', session_map=None):
     lines.append("Angles morts : un sidecar AUTONOMOUS n'ecrit aucune ligne (une lane peut lire arrete a tort) ; "
                  "une session qui enchaine ses tours masque ses tirs ; un tir sans requete est invisible ; "
                  "un cron de 3 h ou plus a besoin de plusieurs jours de journal ; "
-                 "l'attribution d'une PR ne lit que la ligne Grain: ou le trailer Lane: (perdu au squash) ; "
+                 "l'attribution d'une PR lit le trailer Lane: du commit de fusion, sinon du commit de tete, "
+                 "sinon le corps ; un trailer porte par un commit anterieur de la branche n'est pas lu ; "
                  "un doublon nomme deux sessions qui tirent ensemble : a recouper avec le registre des crons "
                  "avant de parler de split-brain.")
     return '\n'.join(lines)
