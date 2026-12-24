@@ -36,17 +36,23 @@ import {
   classifyNominalBucket,
   consumeStreamNotice,
   earliestWalledReprobeAt,
+  ensureFailoverRulesLoaded,
   getFailoverRule,
   getSessionDwellPinForTests,
   initFailover,
+  isAutoArmEnabled,
   isBucketWalled,
   isFailoverActive,
+  isQuotaExhaustion,
   isRecovering,
   machineArmBucket,
   markStepFailed,
   namedStreamNoticeTextForHeader,
   namesShortWindow,
+  nativeBucketFor,
+  onNominalRefusal,
   onNominalSuccess,
+  parseResetAtFromBody,
   recordServedStepForNotices,
   resetAllStepFailures,
   resetFailoverForTests,
@@ -1296,5 +1302,459 @@ describe("#1825 × #1826 — the cooldown covers a recovery yield after a gap re
     const back = resolveFailoverTargetForSession("sonnet", session, BUCKET);
     expect(back.stepIndex).toBe(1);
     expect(getSessionDwellPinForTests("sonnet", session)?.stepIndex).toBe(1);
+  });
+});
+
+// #822 — Z.AI announces its reset in UTC+8. MEASURED 2026-11-02 (hub, three wall
+// episodes): the offset is ~8h00, UTC and UTC+1 refuted outright. The parser
+// tries the UTC+8 reading only when the UTC reading fails its plausibility
+// guard, and the guard judges the shifted value too — a body that really were
+// UTC yields a past instant, is declined, and today's backoff applies
+// unchanged. Kill switch `CLAUDISH_FAILOVER_RESET_TZ_CANDIDATES=0`.
+//
+// Port note (v15): this branch's `docs/reference/budget-failover.md` and
+// `docker-compose.yml` already carried #822's measurement, its section and its
+// kill-switch line — the CODE had not been ported. It comes here, with #875
+// (the wall that consumes the parsed reset) and #1905 (the native headers that
+// announce one).
+describe("#822 — the UTC+8 candidate reads Z.AI's reset", () => {
+  const realNow = Date.now;
+  let clock = 0;
+
+  beforeEach(() => {
+    Date.now = () => clock;
+  });
+  afterEach(() => {
+    Date.now = realNow;
+  });
+
+  it("accepts a reset further off than its window via the UTC+8 candidate — Z.AI means Shanghai", () => {
+    clock = Date.UTC(1970, 0, 1, 0, 16, 40);
+    // 12h ahead while the body says the window is 5h: impossible under UTC, exact
+    // shape of the production 1308 corpus (8-12h ahead, PR #822). The shifted
+    // reading lands 4h ahead — inside the window the body itself states.
+    const got = parseResetAtFromBody(
+      '{"error":{"code":"1308","message":"Usage limit reached for 5 hour. Your limit will reset at 1970-01-01 12:16:40"}}'
+    );
+    expect(got?.getTime()).toBe(clock + 4 * 3600_000);
+  });
+
+  it("declines a reset implausible under BOTH readings (3 days ahead of a 5h window)", () => {
+    clock = Date.UTC(1970, 0, 1, 0, 16, 40);
+    const got = parseResetAtFromBody(
+      '{"error":{"code":"1308","message":"Usage limit reached for 5 hour. Your limit will reset at 1970-01-04 03:16:40"}}'
+    );
+    expect(got).toBeUndefined();
+  });
+
+  it("parses the real 2026-11-02 Z.AI bodies at announced − 8h", () => {
+    const pad = (n: number) => String(n).padStart(2, "0");
+    // [refusal h:m:s, announced reset h:m:s] — all three agree on exactly 8h.
+    const cases: Array<[[number, number, number], [number, number, number]]> = [
+      [
+        [2, 38, 58],
+        [10, 56, 47],
+      ],
+      [
+        [8, 16, 12],
+        [16, 19, 6],
+      ],
+      [
+        [13, 27, 6],
+        [21, 56, 50],
+      ],
+    ];
+    for (const [[rh, rm, rs], [xh, xm, xs]] of cases) {
+      clock = Date.UTC(2026, 10, 2, rh, rm, rs);
+      const body = `{"error":{"code":"1308","message":"Usage limit reached for 5 hour. Your limit will reset at 2026-11-02 ${pad(xh)}:${pad(xm)}:${pad(xs)}"}}`;
+      expect(parseResetAtFromBody(body)?.getTime()).toBe(Date.UTC(2026, 10, 2, xh - 8, xm, xs));
+    }
+  });
+
+  it("kill switch CLAUDISH_FAILOVER_RESET_TZ_CANDIDATES=0 restores the UTC-only reading", () => {
+    initFailover({ CLAUDISH_FAILOVER_RESET_TZ_CANDIDATES: "0" } as NodeJS.ProcessEnv);
+    clock = Date.UTC(2026, 10, 2, 2, 38, 58);
+    const body =
+      '{"error":{"code":"1308","message":"Usage limit reached for 5 hour. Your limit will reset at 2026-11-02 10:56:47"}}';
+    expect(parseResetAtFromBody(body)).toBeUndefined();
+    initFailover({} as NodeJS.ProcessEnv);
+  });
+
+  it("resetFailoverForTests() with no env restores the parser switch, so one test's kill switch cannot leak", () => {
+    // The switch is restored only in resetFailoverForTests's no-env branch — a
+    // describe's initFailover({"…": "0"}) must not reach the next one. Read the
+    // no-arg reset DIRECTLY: any later initFailover() re-reads the switch, so a
+    // probe that inits again afterwards would pass even with the restore removed.
+    // The real 02/11 body, read through the candidate (announced − 8h).
+    clock = Date.UTC(2026, 10, 2, 2, 38, 58);
+    const body =
+      '{"error":{"code":"1308","message":"Usage limit reached for 5 hour. Your limit will reset at 2026-11-02 10:56:47"}}';
+    initFailover({ CLAUDISH_FAILOVER_RESET_TZ_CANDIDATES: "0" } as NodeJS.ProcessEnv);
+    expect(parseResetAtFromBody(body)).toBeUndefined(); // the switch bites
+    resetFailoverForTests(); // no env: the no-arg reset the file's own beforeEach runs
+    expect(parseResetAtFromBody(body)?.getTime()).toBe(clock + 17 * 60_000 + 49 * 1000);
+  });
+
+  it("a rules-only warm-up after the no-arg reset cannot inherit a leaked wall switch", () => {
+    // Bench A9 — this is the path that makes the restore line load-bearing.
+    // ensureFailoverRulesLoaded() (#993, the MCP read surface) re-populates
+    // `rules` and `autoArmEnabled` WITHOUT touching wallTtlFromReset: it is not
+    // initFailover(). So after resetFailoverForTests() with no env, a warm-up +
+    // armFailover() reads whatever the switch was left at — if the reset failed
+    // to restore it, a kill switch from a previous describe would leak into
+    // every later arm and silence the #875 shortening.
+    const atArm = Date.UTC(2026, 10, 2, 2, 38, 58);
+    const resetAt = new Date(atArm + 4 * 60_000);
+    clock = atArm;
+    initFailover({
+      CLAUDISH_FAILOVER_SONNET: "ds@deepseek-v4-flash",
+      CLAUDISH_FAILOVER_AUTO: "1",
+      CLAUDISH_FAILOVER_ARM_AFTER: "1",
+      CLAUDISH_FAILOVER_WALL_TTL_FROM_RESET: "0", // the switch OFF
+    } as NodeJS.ProcessEnv);
+    expect(armFailover("sonnet", "wall", "*", resetAt)).toBe(true);
+    clock = resetAt.getTime() + 31_000;
+    expect(isFailoverActive("sonnet")).toBe(true); // the rung holds: a reset 4 min ahead is NOT used
+
+    resetFailoverForTests(); // no env: clears rules, auto-arm AND must restore the switch
+    expect(isFailoverActive("sonnet")).toBe(false);
+    // The warm-up path: rules + auto-arm come back from a normal env, the switch
+    // is NOT re-read here.
+    clock = atArm;
+    ensureFailoverRulesLoaded({
+      CLAUDISH_FAILOVER_SONNET: "ds@deepseek-v4-flash",
+      CLAUDISH_FAILOVER_AUTO: "1",
+    } as NodeJS.ProcessEnv);
+    expect(isAutoArmEnabled()).toBe(true);
+    expect(armFailover("sonnet", "wall", "*", resetAt)).toBe(true);
+    clock = resetAt.getTime() + 29_000;
+    expect(isFailoverActive("sonnet")).toBe(true);
+    clock = resetAt.getTime() + 31_000;
+    expect(isFailoverActive("sonnet")).toBe(false); // lifted at the reset + 30 s, not at the rung
+  });
+});
+
+// #875 — the bucket wall took its TTL from the ladder alone, so a wall re-armed
+// just before an announced reset benched the nominal for a whole rung after its
+// window reopened. Hub 05/11: re-ARMED 10:33:04Z on the 40-min rung, 47 s before
+// the 10:33:51Z reset (Z.AI announces `18:33:51`, UTC+8 — #822's candidate
+// reads it); the lane served PAYG until the next probe ~11:13Z. The refusal's
+// own reset now bounds the wall — shorten only, never lengthen, ladder unchanged
+// otherwise.
+describe("#875 — the bucket wall lifts at the announced reset", () => {
+  const ENV = {
+    CLAUDISH_FAILOVER_SONNET: "ds@deepseek-v4-flash",
+    CLAUDISH_FAILOVER_SONNET_LABEL: "DeepSeek",
+    CLAUDISH_FAILOVER_AUTO: "1",
+    CLAUDISH_FAILOVER_ARM_AFTER: "1",
+  } as NodeJS.ProcessEnv;
+  // The real 05/11 08:00:46Z body: reset announced in Asia/Shanghai.
+  const BODY_1308 =
+    '{"error":{"code":"1308","message":"Usage limit reached for 5 hour. Your limit will reset at 2026-11-05 18:33:51"}}';
+  const AT_REARM = Date.UTC(2026, 10, 5, 10, 33, 4); // 47 s before 10:33:51Z
+  const sec = (n: number) => n * 1000;
+  const min = (n: number) => n * 60 * 1000;
+
+  const realNow = Date.now;
+  let clock = 0;
+
+  beforeEach(() => {
+    Date.now = () => clock;
+  });
+  afterEach(() => {
+    Date.now = realNow;
+  });
+
+  /** Two reset-less disarms so the next arm sits on the 40-min rung, landing at AT_REARM. */
+  function escalateToTopRung(): void {
+    clock = AT_REARM - min(32);
+    expect(armFailover("sonnet", "wall")).toBe(true); // 10 min
+    clock += min(11);
+    expect(isFailoverActive("sonnet")).toBe(false); // disarm #1
+    expect(armFailover("sonnet", "still walled")).toBe(true); // 20 min
+    clock += min(21);
+    expect(isFailoverActive("sonnet")).toBe(false); // disarm #2 — now at AT_REARM
+    expect(clock).toBe(AT_REARM);
+  }
+
+  it("the measured case: armed 47 s before the reset on the 40-min rung → lifts at reset + 30 s", () => {
+    initFailover(ENV);
+    escalateToTopRung();
+    expect(onNominalRefusal("sonnet", "1308", null, BODY_1308).outcome).toBe("armed");
+    clock += sec(76); // 47 s to the reset + 29 s of margin
+    expect(isFailoverActive("sonnet")).toBe(true);
+    clock += sec(2); // reset + 31 s — was benched until +40 min
+    expect(isFailoverActive("sonnet")).toBe(false);
+  });
+
+  it("a refusal still naming a reset that is now PAST arms on the ladder (no 30-s re-probe loop)", () => {
+    initFailover(ENV);
+    escalateToTopRung();
+    expect(onNominalRefusal("sonnet", "1308", null, BODY_1308).outcome).toBe("armed");
+    clock += sec(78);
+    expect(isFailoverActive("sonnet")).toBe(false); // lifted at the reset (disarm #3)
+    // The provider still refuses with the SAME reset, 31 s behind us: the parser
+    // accepts it (its -5 min skew tolerance), the wall must not.
+    expect(parseResetAtFromBody(BODY_1308)?.getTime()).toBe(Date.UTC(2026, 10, 5, 10, 33, 51));
+    expect(onNominalRefusal("sonnet", "1308", null, BODY_1308).outcome).toBe("armed");
+    clock += min(39);
+    expect(isFailoverActive("sonnet")).toBe(true); // the 40-min rung held
+    clock += min(2);
+    expect(isFailoverActive("sonnet")).toBe(false);
+  });
+
+  it("a stale reset the parser declines leaves the ladder unchanged", () => {
+    initFailover(ENV);
+    escalateToTopRung();
+    const stale = BODY_1308.replace("18:33:51", "18:20:00"); // 13 min behind as UTC+8
+    expect(parseResetAtFromBody(stale)).toBeUndefined();
+    expect(onNominalRefusal("sonnet", "1308", null, stale).outcome).toBe("armed");
+    clock += min(39);
+    expect(isFailoverActive("sonnet")).toBe(true);
+  });
+
+  it("a body without a reset keeps the ladder (base 10 min)", () => {
+    initFailover(ENV);
+    clock = AT_REARM;
+    const silent = '{"error":{"code":"1308","message":"Usage limit reached for 5 hour."}}';
+    expect(onNominalRefusal("sonnet", "1308", null, silent).outcome).toBe("armed");
+    clock += min(9);
+    expect(isFailoverActive("sonnet")).toBe(true);
+    clock += min(2);
+    expect(isFailoverActive("sonnet")).toBe(false);
+  });
+
+  it("a reset further off than the rung never LENGTHENS the wall", () => {
+    initFailover(ENV);
+    clock = AT_REARM;
+    // 12:33:51Z under UTC+8 — 2 h ahead, plausible, beyond the 10-min rung.
+    const far = BODY_1308.replace("18:33:51", "20:33:51");
+    expect(parseResetAtFromBody(far)?.getTime()).toBe(Date.UTC(2026, 10, 5, 12, 33, 51));
+    expect(onNominalRefusal("sonnet", "1308", null, far).outcome).toBe("armed");
+    clock += min(11);
+    expect(isFailoverActive("sonnet")).toBe(false); // the ladder's early probe kept
+  });
+
+  it("a reset-shortened wall still climbs the ladder on its disarm", () => {
+    initFailover(ENV);
+    clock = AT_REARM; // first arm of the episode: 10-min rung, reset 47 s ahead
+    expect(onNominalRefusal("sonnet", "1308", null, BODY_1308).outcome).toBe("armed");
+    clock += sec(78);
+    expect(isFailoverActive("sonnet")).toBe(false); // lifted at the reset → disarm #1
+    expect(armFailover("sonnet", "walled again, no reset named")).toBe(true);
+    clock += min(15);
+    expect(isFailoverActive("sonnet")).toBe(true); // 20-min rung, not the base 10
+  });
+
+  it("armFailover takes resetAt directly (any parser form) and shortens to it + 30 s", () => {
+    initFailover(ENV);
+    clock = AT_REARM;
+    expect(armFailover("sonnet", "wall", undefined, new Date(clock + min(2)))).toBe(true);
+    clock += min(2) + sec(29);
+    expect(isFailoverActive("sonnet")).toBe(true);
+    clock += sec(2);
+    expect(isFailoverActive("sonnet")).toBe(false);
+  });
+
+  it("kill switch CLAUDISH_FAILOVER_WALL_TTL_FROM_RESET=0 restores the ladder-only TTL", () => {
+    initFailover({ ...ENV, CLAUDISH_FAILOVER_WALL_TTL_FROM_RESET: "0" } as NodeJS.ProcessEnv);
+    escalateToTopRung();
+    expect(onNominalRefusal("sonnet", "1308", null, BODY_1308).outcome).toBe("armed");
+    clock += min(39);
+    expect(isFailoverActive("sonnet")).toBe(true); // pre-#875: the whole 40-min rung
+  });
+});
+
+// #1905 — a refusal can announce its reset somewhere its body does not say. A
+// native 429 keeps it in its `anthropic-ratelimit-*` headers, and
+// parseResetAtFromBody answers undefined for Anthropic's cap body. Measured
+// 22/12 (from #1876): five blind probes (06:10, 06:40, 07:20, 08:00, 08:50Z)
+// for a window that reopened at 08:57Z. The announced reset now reaches the
+// wall as onNominalRefusal's last argument; armFailover applies the #875 rule
+// to it — shorten only, never lengthen.
+describe("#1905 — a reset announced outside the body bounds the wall", () => {
+  const ENV = {
+    CLAUDISH_FAILOVER_OPUS: "ds@deepseek-v4-flash",
+    CLAUDISH_FAILOVER_OPUS_LABEL: "DeepSeek",
+    CLAUDISH_FAILOVER_AUTO: "1",
+    CLAUDISH_FAILOVER_ARM_AFTER: "1",
+  } as NodeJS.ProcessEnv;
+  // The 22/12 native cap body: it names no reset.
+  const NATIVE_CAP = JSON.stringify({
+    type: "error",
+    error: {
+      type: "rate_limit_error",
+      message: "This request would exceed your account's rate limit. Please try again later.",
+    },
+  });
+  const BUCKET = nativeBucketFor("claude-opus-5");
+  // The 22/12 episode's last rung: armed 08:40Z on the 40-min rung.
+  const AT_ARM = Date.UTC(2026, 11, 22, 8, 40, 0);
+  const WINDOW_RESET = Date.UTC(2026, 11, 22, 8, 57, 0);
+  const sec = (n: number) => n * 1000;
+  const min = (n: number) => n * 60 * 1000;
+
+  const realNow = Date.now;
+  let clock = 0;
+
+  beforeEach(() => {
+    Date.now = () => clock;
+  });
+  afterEach(() => {
+    Date.now = realNow;
+  });
+
+  /** Two reset-less disarms, so the next arm sits on the 40-min rung, landing at AT_ARM. */
+  function escalateToTopRung(): void {
+    clock = AT_ARM - min(32);
+    expect(armFailover("opus", "wall", BUCKET)).toBe(true); // 10 min
+    clock += min(11);
+    expect(isFailoverActive("opus", BUCKET)).toBe(false); // disarm #1
+    expect(armFailover("opus", "still walled", BUCKET)).toBe(true); // 20 min
+    clock += min(21);
+    expect(isFailoverActive("opus", BUCKET)).toBe(false); // disarm #2 — now at AT_ARM
+  }
+
+  const refuse = (announced?: Date, body: string = NATIVE_CAP) =>
+    onNominalRefusal("opus", "HTTP 429 from claude-opus-5", null, body, BUCKET, announced);
+
+  it("the cap body names no reset: the wall had nothing to read before", () => {
+    expect(isQuotaExhaustion(429, NATIVE_CAP)).toBe(true);
+    expect(parseResetAtFromBody(NATIVE_CAP)).toBeUndefined();
+  });
+
+  it("the measured case in native dress: reset 17 min ahead on the 40-min rung → lifts at reset + 30 s, not at 09:20", () => {
+    initFailover({ ...ENV });
+    escalateToTopRung();
+    expect(refuse(new Date(WINDOW_RESET)).outcome).toBe("armed");
+    clock = WINDOW_RESET + sec(29);
+    expect(isFailoverActive("opus", BUCKET)).toBe(true);
+    clock += sec(2); // 08:57:31Z — the rung would have benched the nominal until 09:20Z
+    expect(isFailoverActive("opus", BUCKET)).toBe(false);
+  });
+
+  it("the wall is the bucket's, as before: the native bucket is walled, no other is", () => {
+    initFailover({ ...ENV });
+    clock = AT_ARM;
+    expect(refuse(new Date(clock + min(4))).outcome).toBe("armed");
+    expect(isBucketWalled(BUCKET)).toBe(true);
+    expect(isBucketWalled("*")).toBe(false); // the role-wide bucket is untouched
+    expect(isFailoverActive("opus", BUCKET)).toBe(true);
+    expect(isFailoverActive("opus", nativeBucketFor("claude-sonnet-5"))).toBe(false); // another nominal's meter
+  });
+
+  it("a reset further off than the rung never LENGTHENS the wall", () => {
+    initFailover({ ...ENV });
+    clock = AT_ARM;
+    expect(refuse(new Date(clock + min(120))).outcome).toBe("armed");
+    clock += min(9) + sec(59);
+    expect(isFailoverActive("opus", BUCKET)).toBe(true);
+    clock += sec(2); // the 10-min rung's early probe is kept
+    expect(isFailoverActive("opus", BUCKET)).toBe(false);
+  });
+
+  it("a reset already PAST leaves the ladder (no 30-s re-probe loop)", () => {
+    initFailover({ ...ENV });
+    clock = AT_ARM;
+    expect(refuse(new Date(clock - min(1))).outcome).toBe("armed");
+    clock += min(9) + sec(59);
+    expect(isFailoverActive("opus", BUCKET)).toBe(true);
+    clock += sec(2);
+    expect(isFailoverActive("opus", BUCKET)).toBe(false);
+  });
+
+  it("body first: a body that names a reset keeps today's reading — the announced one is not read", () => {
+    initFailover({ ...ENV });
+    // Port note (v15): the form carries its year — this branch's parser reads
+    // `MM-DD HH:mm:ss UTC` against the REAL clock's year, which would roll a
+    // November date forward depending on the day the suite runs.
+    clock = Date.UTC(2026, 10, 5, 10, 33, 4);
+    const body = JSON.stringify({
+      error: { message: "The quota will reset at 2026-11-05 10:35:00" },
+    });
+    const bodyReset = parseResetAtFromBody(body)!.getTime();
+    const announced = new Date(clock + min(9)); // 10:42:04 — not before the body's 10:35:00
+    expect(announced.getTime()).toBeGreaterThan(bodyReset);
+    expect(refuse(announced, body).outcome).toBe("armed");
+    clock = bodyReset + sec(29);
+    expect(isFailoverActive("opus", BUCKET)).toBe(true);
+    clock += sec(2); // lifted at the BODY's reset + 30 s
+    expect(isFailoverActive("opus", BUCKET)).toBe(false);
+  });
+
+  it("no announced reset: the ladder, exactly as before (omitted and undefined alike)", () => {
+    initFailover({ ...ENV });
+    clock = AT_ARM;
+    expect(refuse().outcome).toBe("armed");
+    clock += min(9) + sec(59);
+    expect(isFailoverActive("opus", BUCKET)).toBe(true);
+    clock += sec(2);
+    expect(isFailoverActive("opus", BUCKET)).toBe(false);
+    // A fresh episode for the explicit `undefined`: the same ladder.
+    initFailover({ ...ENV });
+    clock = AT_ARM;
+    expect(refuse(undefined).outcome).toBe("armed");
+    clock += min(9) + sec(59);
+    expect(isFailoverActive("opus", BUCKET)).toBe(true);
+    clock += sec(2);
+    expect(isFailoverActive("opus", BUCKET)).toBe(false);
+  });
+
+  it("the #875 kill switch covers the announced reset: ladder only", () => {
+    initFailover({ ...ENV, CLAUDISH_FAILOVER_WALL_TTL_FROM_RESET: "0" } as NodeJS.ProcessEnv);
+    escalateToTopRung();
+    expect(refuse(new Date(WINDOW_RESET)).outcome).toBe("armed");
+    clock = WINDOW_RESET + sec(31);
+    expect(isFailoverActive("opus", BUCKET)).toBe(true); // the whole 40-min rung
+  });
+
+  it("the ARMED line names the announced reset and the rung it cut", () => {
+    initFailover({ ...ENV });
+    escalateToTopRung();
+    const lines = captureStderr(() => {
+      expect(refuse(new Date(WINDOW_RESET)).outcome).toBe("armed");
+    });
+    const armed = lines.filter((l) => l.includes("[Failover] ARMED bucket"));
+    expect(armed).toHaveLength(1);
+    expect(armed[0]).toContain(
+      `lifts at the announced reset ${new Date(WINDOW_RESET).toISOString()} + 30s`
+    );
+    expect(armed[0]).toContain("ladder step was 40min");
+  });
+
+  it("a reset further off leaves no `lifts at` on the ARMED line", () => {
+    initFailover({ ...ENV });
+    clock = AT_ARM;
+    const lines = captureStderr(() => {
+      expect(refuse(new Date(clock + min(120))).outcome).toBe("armed");
+    });
+    expect(lines.filter((l) => l.includes("lifts at the announced reset"))).toEqual([]);
+  });
+
+  it("a burst is still a burst: a short retry-after never arms, announced reset or not", () => {
+    initFailover({ ...ENV });
+    clock = AT_ARM;
+    const v = onNominalRefusal(
+      "opus",
+      "HTTP 429",
+      "30",
+      NATIVE_CAP,
+      BUCKET,
+      new Date(clock + min(4))
+    );
+    expect(v.outcome).toBe("burst");
+    expect(isFailoverActive("opus", BUCKET)).toBe(false);
+  });
+
+  it("under ARM_AFTER=2 the refusal that ARMS is the one whose reset is read", () => {
+    initFailover({ ...ENV, CLAUDISH_FAILOVER_ARM_AFTER: "2" } as NodeJS.ProcessEnv);
+    clock = AT_ARM;
+    // First qualifying refusal: grace. Its reset must not leak into the arm.
+    expect(refuse(new Date(clock + min(2))).outcome).toBe("grace");
+    expect(refuse(new Date(clock + min(6))).outcome).toBe("armed");
+    clock += min(6) + sec(29);
+    expect(isFailoverActive("opus", BUCKET)).toBe(true);
+    clock += sec(2);
+    expect(isFailoverActive("opus", BUCKET)).toBe(false);
   });
 });

@@ -870,6 +870,46 @@ Kill switch `CLAUDISH_FAILOVER_WALL_TTL_FROM_RESET=0` (startup read, like
 `RESET_TZ_CANDIDATES`; on a compose deploy the env is fixed at create anyway, #310).
 Pins: `failover.test.ts` → *"#875 — the bucket wall lifts at the announced reset"*.
 
+### A native 429 keeps its reset in its headers, not in its body (#1905, 2026-12-23)
+
+`parseResetAtFromBody` reads bodies, and Anthropic's cap refusal names none: the
+22/12 05:52→08:57Z native refusals said only *"would exceed your account's rate
+limit"*, so the rule above had nothing to hand `armFailover` and the wall sat on
+its rung. The reset is on the wire anyway, in the `anthropic-ratelimit-unified-*`
+headers (#1876).
+
+- **Body first.** `onNominalRefusal(role, reason, retryAfter, errBody, bucket,
+  announcedReset?)` reads the announced reset only when the body names none, so
+  every provider that announces in its body arms exactly as before.
+- **The hand-off rides the request, nothing else.** `NativeHandler` notes the
+  reset on `c.req.raw` (`noteAnnouncedWallReset`, a `WeakMap` in
+  `anthropic-usage-watch.ts`); both call sites of `onNominalRefusal` in
+  `proxy-server.ts` — the nominal's and the delegated nominal's — read it
+  (`announcedWallResetFor`). No header, no body byte, no log line of its own: the
+  answer to the client is the same with the headers and without.
+- **A 429's only.** Any other status notes nothing — a 402 that carries the same
+  headers arms on the ladder — and a refusal that names no reset clears an
+  earlier note of the same request: every arm reads its own refusal.
+- **Each attempt reads its own note.** The cascade loop drops the note at the top
+  of EVERY attempt (`clearAnnouncedWallReset`): a native refusal that never
+  reaches `onNominalRefusal` (an answer returned to the client as-is, a
+  non-qualifying status) would otherwise leave its reset behind for the next
+  step — measured: `CLAUDISH_FAILOVER_OPUS=role:sonnet` with a NON-native sonnet
+  nominal, where the endpoint's 402 inherited the native 429's reset.
+- **The same two rules, the same switch.** `armFailover` applies shorten-only and
+  strictly-future to an announced reset as to a body's;
+  `CLAUDISH_FAILOVER_WALL_TTL_FROM_RESET=0` covers both. No knob of its own. The
+  wall's time is the reset `rateLimitResetAt` names on the durable
+  `[AnthropicUsage]` line — the same reading, so the line and the wall never
+  disagree.
+
+**Not established:** no live 429 has been recorded carrying these headers — the
+#1876 recording is a 200's, the refusal fixtures are synthetic. Whether a real
+refusal carries them is to be read off a capture.
+Pins: `anthropic-usage-watch.test.ts` → *"#1905 — the announced reset of a native
+429"*, `failover.test.ts` → *"#1905 — a reset announced outside the body bounds the
+wall"*, `proxy-server-anthropic-wall-reset-route.test.ts` (through the real proxy).
+
 ## What a recreate costs the ladder, and the steps that fall together (measured 2026-11-01)
 
 The 00:41:30Z deploy of `main` gave the first full-window reading of the ladder
@@ -1094,3 +1134,22 @@ Both refusals (budget and stop) log a `[Lane…] REFUSE` **stdout** line
 streams, but an operator capturing `2> file` would read a false zero) — the
 lane report's refusal feed, since a refused request writes no capture (it
 never reaches `logRequest`).
+
+## Anthropic's subscription gauges on the native lane (#1876)
+
+`anthropicUsage` on `/health` is the same kind of field for api.anthropic.com:
+`windows.5h` / `windows.7d` (`utilization` as a fraction, `resetAt` epoch
+seconds), `status`, `representativeClaim`, and `readAtMs` per field. One entry
+per **access token**, not per login — a token is renewed several times a day,
+so one machine can hold several entries: **take the one with the newest
+`readAtMs`**. An entry nobody has read for more than 12 h leaves the list, and
+its `slot` is never reused.
+
+```sh
+curl -s http://<hub>:3000/health | jq .anthropicUsage          # from the LAN
+docker logs claudish-proxy --since 24h 2>&1 | grep -F '[AnthropicUsage]'   # on the hub's host
+```
+
+Port note (v15): this branch has no `codexUsage` field (#1667 is not ported
+yet), so the section stands alone; on `main` it sits beside that one as the
+"sibling on the native lane".
