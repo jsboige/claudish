@@ -21,6 +21,14 @@ import { isClientGoneResponse } from "./shared/client-gone.js";
 import { decideHopFailure } from "./shared/hop-decision.js";
 import { hasQuotaExhaustionWording } from "./shared/quota-exhaustion.js";
 import { isSubscriptionProvider } from "./shared/remote-provider-types.js";
+import {
+  markCascadeStepAttempt,
+  markStepSkipEligible,
+  cascadeStepBusyWaitMs,
+  readStepBusyWaitMs,
+  readStepSkip,
+  stepSkipDisabled,
+} from "./shared/step-skip.js";
 import type { ModelHandler } from "./types.js";
 
 // Moved to `hop-decision.ts`, which the probe shares; re-exported for the
@@ -66,184 +74,242 @@ export class FallbackHandler implements ModelHandler {
     // again, renew the key) is the one a user can act on, so an exhausted chain
     // still shows it.
     let firstRejection: { name: string; response: Response; body: string } | undefined;
+    // #1973 — the plain route (local engine → GLM → DeepSeek) bounds a
+    // NON-LAST candidate's concurrency wait exactly like a #431 cascade step:
+    // the request-scoped marks below arm the bounded wait inside
+    // ComposedHandler, whose bounded-busy 529 carries the `busy` skip header.
+    // Without the marks the candidate waits in an unbounded FIFO (the turn
+    // hangs); with them a full candidate yields at the bound and the route
+    // tries the next. The LAST candidate keeps today's unbounded FIFO.
+    const skipOn = !stepSkipDisabled();
+    const busyWaitMs = skipOn ? readStepBusyWaitMs() : 0;
+    // Preserve whatever an outer caller (the cascade loop) marked on this
+    // context so the finally below restores it rather than clobbering it.
+    const outerBudget = cascadeStepBusyWaitMs(c as unknown as object);
+    // #1973 pin 4: once the route has advanced PAST a busy candidate, the
+    // candidate that ends up serving did so on an overflow minute — it must
+    // NOT become the sticky preference. Crediting it would silently leave the
+    // local engine for good, which is exactly the bug this lot exists to kill.
+    let busyAdvanced = false;
 
-    for (let attempt = 0; attempt < this.candidates.length; attempt++) {
-      const idx = (startIndex + attempt) % this.candidates.length;
-      const { name, handler, provider } = this.candidates[idx];
-      const isLast = attempt === this.candidates.length - 1;
-      // An internal call whose deadline passed (call-context.ts) never reaches
-      // another hop. Never true for a request from Claude Code.
-      if (callAborted(c)) return abortedResponse();
+    try {
+      for (let attempt = 0; attempt < this.candidates.length; attempt++) {
+        const idx = (startIndex + attempt) % this.candidates.length;
+        const { name, handler, provider } = this.candidates[idx];
+        const isLast = attempt === this.candidates.length - 1;
+        // An internal call whose deadline passed (call-context.ts) never reaches
+        // another hop. Never true for a request from Claude Code.
+        if (callAborted(c)) return abortedResponse();
 
-      try {
-        // If previous attempts failed, signal the winning handler to include fallback metadata
-        // in its own stats event. This avoids a duplicate stats event with incomplete data.
-        if (errors.length > 0 && handler instanceof ComposedHandler) {
-          try {
-            handler.setFallbackMeta(
-              this.candidates.map((c) => c.name),
-              errors.length
-            );
-          } catch {
-            // Stats must never crash claudish
-          }
+        // Arm the bounded wait ONLY on a non-last attempt. `0` (the kill
+        // switch, or CLAUDISH_FAILOVER_STEP_BUSY_WAIT_MS=0) clears the mark,
+        // which the transports read as "no bound" — the unbounded FIFO.
+        if (!isLast && busyWaitMs > 0) {
+          markCascadeStepAttempt(c as unknown as object, busyWaitMs);
+          markStepSkipEligible(c as unknown as object, true);
+        } else {
+          markCascadeStepAttempt(c as unknown as object, 0);
+          markStepSkipEligible(c as unknown as object, false);
         }
 
-        const response = await handler.handle(c, payload);
-        // The caller stopped waiting while this hop ran: its answer goes back
-        // as it is, before any retry decision or stderr line.
-        if (callAborted(c)) return response;
-
-        // #1209 (2/2): the client left — the marked answer is a NON-state. No
-        // candidate "served", so none is credited and no retry is spent on a
-        // client that will never read it.
-        if (isClientGoneResponse(response)) return response;
-
-        // Success — cache the working provider index and return immediately
-        if (response.ok) {
-          this.lastSuccessIndex = idx;
-          if (errors.length > 0) {
-            logStderr(`[Fallback] ${name} succeeded after ${errors.length} failed attempt(s)`);
-            // Update status bar to show the actual provider used
-            if (handler instanceof ComposedHandler) {
-              handler.getTokenTracker()?.setProviderDisplayName(name);
+        try {
+          // If previous attempts failed, signal the winning handler to include fallback metadata
+          // in its own stats event. This avoids a duplicate stats event with incomplete data.
+          if (errors.length > 0 && handler instanceof ComposedHandler) {
+            try {
+              handler.setFallbackMeta(
+                this.candidates.map((c) => c.name),
+                errors.length
+              );
+            } catch {
+              // Stats must never crash claudish
             }
           }
-          return response;
-        }
 
-        // Clone before reading body so we can still return the original if needed.
-        // Read BEFORE the decision, also for a recovery hold, a stream failure and
-        // a credential verdict: all three are claudish's own small JSON bodies,
-        // and each is still returned verbatim below.
-        const errorBody = await response.clone().text();
+          const response = await handler.handle(c, payload);
+          // The caller stopped waiting while this hop ran: its answer goes back
+          // as it is, before any retry decision or stderr line.
+          if (callAborted(c)) return response;
 
-        // ONE decision, shared with the probe (`hop-decision.ts`, which carries
-        // the reasons for its order). Each reason maps onto exactly the branch
-        // this handler has always taken for it.
-        const decision = decideHopFailure({
-          kind: "response",
-          status: response.status,
-          headers: response.headers,
-          body: errorBody,
-          name,
-        });
+          // #1209 (2/2): the client left — the marked answer is a NON-state. No
+          // candidate "served", so none is credited and no retry is spent on a
+          // client that will never read it.
+          if (isClientGoneResponse(response)) return response;
 
-        switch (decision.reason) {
-          // ── THE RECOVERY MARKER ─────────────────────────────────────────────
-          //
-          // A recovery-exhaustion 503 is OUR status, not an upstream one. It says
-          // "claudish held this request for its whole deadline, could not reach
-          // the host, and a surface is painting that fact" — so it must leave
-          // this handler UNTOUCHED, for two separate reasons:
-          //
-          //   1. It is not a reason to advance the chain. During a network outage
-          //      the next candidate is unreachable for the same reason, so the
-          //      chain would burn every candidate — and per the standing CLAUDE.md
-          //      invariant, advancing off a SUBSCRIPTION_PROVIDERS candidate onto
-          //      a metered one quotes the user a real per-token price for a fault
-          //      that had nothing to do with any provider.
-          //   2. It must not be FOLDED into a combined error either. Below,
-          //      `formatCombinedError` emits `exhaustedChainStatus(errors)`, which
-          //      returns 503 only if EVERY accumulated error is transient — so one
-          //      earlier auth/404 failure would turn our 503 into a terminal 400,
-          //      Claude Code would never re-POST, and tier 2 would never begin.
-          //
-          // Returning it verbatim answers both at once.
-          case "recovery-hold":
-            logStderr(
-              `[Fallback] ${name} is unreachable and claudish is still retrying it — ` +
-                "holding the chain here rather than switching providers mid-outage."
-            );
-            return response;
-
-          // ── THE STREAM-FAILURE MARKER, SAME REASONS ─────────────────────────
-          //
-          // A non-streamed turn whose stream ended on an SSE `error` (the provider
-          // answered 200, then the stream failed) is answered by the JSON collector
-          // with an error response. In streaming mode the same failure never comes
-          // back through here as an error, so neither may this one: it is not the
-          // provider's verdict on the request. Neither advanced past nor folded.
-          case "stream-failure":
-            return response;
-
-          // A CREDENTIAL VERDICT leaves this handler untouched too, for the
-          // recovery hold's second reason: folded into `formatCombinedError`, a
-          // transient 503 behind an earlier candidate's 404 became a terminal 400,
-          // so Claude Code stopped instead of retrying the same hop, and the
-          // verdict header was dropped. A terminal verdict keeps its exact message
-          // and `upstream_status` the same way (`auth-failure.ts`).
-          case "credential-hold":
-            if (errors.length > 0) {
-              const verdict = authVerdict(response.headers);
+          // #1973 — the bounded busy wait expired on a NON-LAST candidate.
+          // This is NOT a failure and NOT a success: nothing was served, so
+          // the candidate is not credited (lastSuccessIndex stays put — the
+          // pin that keeps the route on the local engine) and nothing is
+          // pushed to `errors`. Advance past it; the 529 and its skip header
+          // never reach the client.
+          if (!isLast && skipOn) {
+            const skip = readStepSkip(response);
+            if (skip?.reason === "busy") {
+              const waited = skip.detail?.match(/wait=(\d+ms)/)?.[1] ?? "?";
               logStderr(
-                `[Fallback] ${name}: credential ${verdict === "terminal" ? "rejected" : "temporarily unavailable"} — stopping the chain here.`
+                `[Fallback] ${name} busy (wait=${waited}) — advancing to the next candidate (#1973)`
+              );
+              busyAdvanced = true;
+              continue;
+            }
+          }
+
+          // Success — cache the working provider index and return immediately.
+          // #1973 pin 4: NOT when we got here by advancing past a busy
+          // candidate — the sticky preference stays on the local engine, so
+          // the next request tries it first again.
+          if (response.ok) {
+            if (!busyAdvanced) this.lastSuccessIndex = idx;
+            if (errors.length > 0) {
+              logStderr(`[Fallback] ${name} succeeded after ${errors.length} failed attempt(s)`);
+              // Update status bar to show the actual provider used
+              if (handler instanceof ComposedHandler) {
+                handler.getTokenTracker()?.setProviderDisplayName(name);
+              }
+            }
+            return response;
+          }
+
+          // Clone before reading body so we can still return the original if needed.
+          // Read BEFORE the decision, also for a recovery hold, a stream failure and
+          // a credential verdict: all three are claudish's own small JSON bodies,
+          // and each is still returned verbatim below.
+          const errorBody = await response.clone().text();
+
+          // ONE decision, shared with the probe (`hop-decision.ts`, which carries
+          // the reasons for its order). Each reason maps onto exactly the branch
+          // this handler has always taken for it.
+          const decision = decideHopFailure({
+            kind: "response",
+            status: response.status,
+            headers: response.headers,
+            body: errorBody,
+            name,
+          });
+
+          switch (decision.reason) {
+            // ── THE RECOVERY MARKER ─────────────────────────────────────────────
+            //
+            // A recovery-exhaustion 503 is OUR status, not an upstream one. It says
+            // "claudish held this request for its whole deadline, could not reach
+            // the host, and a surface is painting that fact" — so it must leave
+            // this handler UNTOUCHED, for two separate reasons:
+            //
+            //   1. It is not a reason to advance the chain. During a network outage
+            //      the next candidate is unreachable for the same reason, so the
+            //      chain would burn every candidate — and per the standing CLAUDE.md
+            //      invariant, advancing off a SUBSCRIPTION_PROVIDERS candidate onto
+            //      a metered one quotes the user a real per-token price for a fault
+            //      that had nothing to do with any provider.
+            //   2. It must not be FOLDED into a combined error either. Below,
+            //      `formatCombinedError` emits `exhaustedChainStatus(errors)`, which
+            //      returns 503 only if EVERY accumulated error is transient — so one
+            //      earlier auth/404 failure would turn our 503 into a terminal 400,
+            //      Claude Code would never re-POST, and tier 2 would never begin.
+            //
+            // Returning it verbatim answers both at once.
+            case "recovery-hold":
+              logStderr(
+                `[Fallback] ${name} is unreachable and claudish is still retrying it — ` +
+                  "holding the chain here rather than switching providers mid-outage."
+              );
+              return response;
+
+            // ── THE STREAM-FAILURE MARKER, SAME REASONS ─────────────────────────
+            //
+            // A non-streamed turn whose stream ended on an SSE `error` (the provider
+            // answered 200, then the stream failed) is answered by the JSON collector
+            // with an error response. In streaming mode the same failure never comes
+            // back through here as an error, so neither may this one: it is not the
+            // provider's verdict on the request. Neither advanced past nor folded.
+            case "stream-failure":
+              return response;
+
+            // A CREDENTIAL VERDICT leaves this handler untouched too, for the
+            // recovery hold's second reason: folded into `formatCombinedError`, a
+            // transient 503 behind an earlier candidate's 404 became a terminal 400,
+            // so Claude Code stopped instead of retrying the same hop, and the
+            // verdict header was dropped. A terminal verdict keeps its exact message
+            // and `upstream_status` the same way (`auth-failure.ts`).
+            case "credential-hold":
+              if (errors.length > 0) {
+                const verdict = authVerdict(response.headers);
+                logStderr(
+                  `[Fallback] ${name}: credential ${verdict === "terminal" ? "rejected" : "temporarily unavailable"} — stopping the chain here.`
+                );
+              }
+              return response;
+
+            // A TERMINAL verdict (an expired, wrong or revoked key or login) moves
+            // to the next hop on every tier, metered included (project owner,
+            // 2026-10-21 for subscriptions, 2026-11-12 for metered native APIs and
+            // gateways): a dead key must not block the chain, and a metered key
+            // the user configured is consent to be billed by it. The move is
+            // announced, once per provider and status.
+            case "credential-rejected": {
+              errors.push({ provider: name, status: response.status, message: errorBody });
+              if (!firstRejection) firstRejection = { name, response, body: errorBody };
+              if (!isLast) {
+                const next = this.candidates[(idx + 1) % this.candidates.length];
+                announceCredentialRejection({ name, provider }, response.status, errorBody, next);
+              }
+              continue;
+            }
+
+            // Non-retryable error (rate limit, server error, bad format) — stop trying
+            case "non-retryable":
+              if (errors.length > 0) {
+                // We had previous fallback attempts; show combined error
+                errors.push({ provider: name, status: response.status, message: errorBody });
+                return this.formatCombinedError(c, errors, payload.model, firstRejection);
+              }
+              // First and only attempt — return original response as-is
+              return response;
+          }
+
+          // Retryable (auth/not-found) — log and try next provider
+          errors.push({ provider: name, status: response.status, message: errorBody });
+          if (!isLast) {
+            // A spent allowance or balance is said out loud with BOTH hops'
+            // billing: the user did not choose the move (claudish assembled the
+            // chain), and a move from a subscription onto a metered hop changes
+            // their cost model. Each side's billing is read from its provider, so
+            // a metered hop is never called a subscription and a subscription is
+            // never called per-token. Wording, not status — same reason as the
+            // retryability check: by here a terminal 429 has been remapped to 400,
+            // so a status-gated test would advance SILENTLY and lose the notice.
+            if (hasQuotaExhaustionWording(errorBody)) {
+              const next = this.candidates[(idx + 1) % this.candidates.length];
+              announceSpentAllowance({ name, provider }, response.status, errorBody, next);
+            } else {
+              logStderr(
+                `[Fallback] ${name} failed (HTTP ${response.status}), trying next provider...`
               );
             }
-            return response;
-
-          // A TERMINAL verdict (an expired, wrong or revoked key or login) moves
-          // to the next hop on every tier, metered included (project owner,
-          // 2026-10-21 for subscriptions, 2026-11-12 for metered native APIs and
-          // gateways): a dead key must not block the chain, and a metered key
-          // the user configured is consent to be billed by it. The move is
-          // announced, once per provider and status.
-          case "credential-rejected": {
-            errors.push({ provider: name, status: response.status, message: errorBody });
-            if (!firstRejection) firstRejection = { name, response, body: errorBody };
+          }
+        } catch (err: any) {
+          if (callAborted(c)) return abortedResponse();
+          // A thrown hop advances (`decideHopFailure({kind: "thrown"})`), as it
+          // always has; the probe judges a thrown hop by the same rule.
+          if (decideHopFailure({ kind: "thrown" }).action === "advance") {
+            errors.push({
+              provider: name,
+              status: 0,
+              message: redactForClient(String(err?.message)),
+            });
             if (!isLast) {
-              const next = this.candidates[(idx + 1) % this.candidates.length];
-              announceCredentialRejection({ name, provider }, response.status, errorBody, next);
+              logStderr(`[Fallback] ${name} error: ${err.message}, trying next provider...`);
             }
-            continue;
-          }
-
-          // Non-retryable error (rate limit, server error, bad format) — stop trying
-          case "non-retryable":
-            if (errors.length > 0) {
-              // We had previous fallback attempts; show combined error
-              errors.push({ provider: name, status: response.status, message: errorBody });
-              return this.formatCombinedError(c, errors, payload.model, firstRejection);
-            }
-            // First and only attempt — return original response as-is
-            return response;
-        }
-
-        // Retryable (auth/not-found) — log and try next provider
-        errors.push({ provider: name, status: response.status, message: errorBody });
-        if (!isLast) {
-          // A spent allowance or balance is said out loud with BOTH hops'
-          // billing: the user did not choose the move (claudish assembled the
-          // chain), and a move from a subscription onto a metered hop changes
-          // their cost model. Each side's billing is read from its provider, so
-          // a metered hop is never called a subscription and a subscription is
-          // never called per-token. Wording, not status — same reason as the
-          // retryability check: by here a terminal 429 has been remapped to 400,
-          // so a status-gated test would advance SILENTLY and lose the notice.
-          if (hasQuotaExhaustionWording(errorBody)) {
-            const next = this.candidates[(idx + 1) % this.candidates.length];
-            announceSpentAllowance({ name, provider }, response.status, errorBody, next);
-          } else {
-            logStderr(
-              `[Fallback] ${name} failed (HTTP ${response.status}), trying next provider...`
-            );
-          }
-        }
-      } catch (err: any) {
-        if (callAborted(c)) return abortedResponse();
-        // A thrown hop advances (`decideHopFailure({kind: "thrown"})`), as it
-        // always has; the probe judges a thrown hop by the same rule.
-        if (decideHopFailure({ kind: "thrown" }).action === "advance") {
-          errors.push({
-            provider: name,
-            status: 0,
-            message: redactForClient(String(err?.message)),
-          });
-          if (!isLast) {
-            logStderr(`[Fallback] ${name} error: ${err.message}, trying next provider...`);
           }
         }
       }
+    } finally {
+      // Restore the outer caller's marks (or clear ours): a request-scoped
+      // budget left behind would bound a later NOMINAL/LAST attempt with this
+      // route's step value — exactly the leak the cascade loop's own finally
+      // exists to prevent.
+      markCascadeStepAttempt(c as unknown as object, outerBudget ?? 0);
+      markStepSkipEligible(c as unknown as object, false);
     }
 
     // The rejected credential was the only failure (a chain whose other hops
