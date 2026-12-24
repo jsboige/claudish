@@ -253,6 +253,17 @@ share, the ended turns and the floor. Two figures it does NOT answer, and says s
 condensations (no request body in the ledger — `compaction-census.py` on the corpus) and the
 FULL session id (the ledger publishes 8 chars; the switch compares the full id exactly, so a
 pasted `session8` scopes NOTHING and the trial would measure an unscoped run).
+Three reading rules the trial depends on, each printed in the instrument's own output: the
+**denominator is the PROVEN main thread** (`subagent: false`; the ledger's `true` and its `null`
+= "no proof, never guessed" are counted beside it, never inside the floor — a null is not a main
+turn); a **missing input counter leaves the share** (a null is unknown, not 0, and a share over
+nothing prints `n/a` / JSON null); and a **day of the window with no file is named**, an
+unreadable line counted, so a half-covered window never reads complete. Under the floor the exit
+code is **3** (0 = met, 2 = a bad argument), in text and JSON alike, and `--min-req < 1` is
+refused. **Not checked here** (read them on the seat and in the container): whether the trim
+actually ran — the `[ReasoningTrim]` lines, the image the hub is running and the effective scope
+of `CLAUDISH_OLD_REASONING_TRIM_SESSIONS`. A custom `--models` that names a never-trimmed
+concrete (`deepseek*`, `kimi*`…) does not widen the subset: the code's never-list wins.
 Revert = unset the gate, or empty the session list, same gesture. Tests:
 `handlers/shared/old-reasoning-trim.test.ts` (unit),
 `handlers/composed-handler-reasoning-trim.test.ts` (the cut on the wire) and
