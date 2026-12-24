@@ -57,13 +57,31 @@
  *  - NEVER THROWS, NEVER TRIMS WITHOUT A SESSION ID: with nothing to hold
  *    the cut point still, the cut would move at every request and cost more
  *    cache than it saves.
+ *  - SESSION SCOPE (#1955), env only, UNSET BY DEFAULT, read per request:
+ *    `CLAUDISH_OLD_REASONING_TRIM_SESSIONS`, a comma-separated list of the
+ *    session ids the trim applies to. UNSET, EMPTY OR BLANK = EVERY SESSION —
+ *    that is the behavior of the gate before this knob existed, and the empty
+ *    string is what compose injects for an unset name, so "empty" must never
+ *    mean "nobody" (the trial would silently trim nothing). With a non-empty
+ *    list, only the listed sessions are trimmed; a sub-agent carries its
+ *    parent's id (#317) and follows it. This narrows the gate, never widens
+ *    it: the model list, the never-list and the wire still apply first.
+ *    Comparison is EXACT on the id, with the entries' surrounding spaces
+ *    dropped — a session id is not a pattern, and a glob on it would name
+ *    sessions the operator never listed.
  *
- * State is keyed by the session id the client sends (`extractSessionKey`).
- * Sub-agents share their parent's id (#317), so a request SHORTER than the
- * conversation that earned the cut is not taken for that conversation: it is
- * left untouched and leaves the state alone.
+ * State is keyed by the session id the client sends (`extractSessionKey`)
+ * AND by the conversation inside it (#1914): a digest of the first `user`
+ * message of the incoming request. Sub-agents share their parent's id (#317)
+ * and open with their own brief, so two conversations under one id never read
+ * or write each other's cut point — each earns its own. Under one key the
+ * conversation only grows: a request with FEWER messages than the one that
+ * earned the cut is a compaction, and the stored cut is dropped — the
+ * conversation that grows from there is cut at its own point, never at one
+ * another conversation earned.
  */
 
+import { createHash } from "node:crypto";
 import { logStderr } from "../../logger.js";
 import { parseModelSpec } from "../../providers/model-parser.js";
 // Port note (#641 lot C): main imports this grammar from `./persistence-note.js`
@@ -74,6 +92,8 @@ import { parsePersistenceNotePatterns, persistenceNoteMatches } from "./model-sp
 export const REASONING_TRIM_ENV = "CLAUDISH_OLD_REASONING_TRIM";
 /** The list: served-concrete patterns (#1751 grammar). Unset means the default list. */
 export const REASONING_TRIM_MODELS_ENV = "CLAUDISH_OLD_REASONING_TRIM_MODELS";
+/** #1955: the sessions the trim applies to. Unset/empty/blank = every session, as before. */
+export const REASONING_TRIM_SESSIONS_ENV = "CLAUDISH_OLD_REASONING_TRIM_SESSIONS";
 /** The issue's own perimeter: "Per-model list, GLM and Qwen only at first." */
 export const DEFAULT_REASONING_TRIM_MODELS = "glm*,qwen*";
 /**
@@ -170,6 +190,40 @@ const modelHalf = (target: string): string => {
   return parsed.isExplicitProvider ? parsed.model : target;
 };
 
+/**
+ * #1955 — the scope, as ids. `null` = no scope: the gate keeps its old,
+ * process-wide behavior (unset, empty or blank all land here — see the module
+ * doc for why "" is "everybody" and not "nobody"). An empty ARRAY is a list
+ * that names nobody: a value made of separators and spaces alone.
+ */
+export function parseReasoningTrimSessions(raw: string | null | undefined): string[] | null {
+  if (raw == null || raw.trim().length === 0) return null;
+  return raw
+    .split(",")
+    .map((id) => id.trim())
+    .filter((id) => id.length > 0);
+}
+
+/** The scope in force for this request. Read per request, never cached. */
+export function readReasoningTrimSessions(): string[] | null {
+  // Dot access, like the gate and the list above: the #310 compose-coverage
+  // scanner reads this shape, and a name it cannot see fails that gate.
+  return parseReasoningTrimSessions(process.env.CLAUDISH_OLD_REASONING_TRIM_SESSIONS);
+}
+
+/**
+ * Does the scope let this session through? No scope = yes (today's behavior).
+ * A session the scope does not name, or no session at all, is never trimmed.
+ */
+export function reasoningTrimSessionInScope(
+  sessionKey: string | null | undefined,
+  scope: string[] | null
+): boolean {
+  if (scope === null) return true;
+  if (!sessionKey) return false;
+  return scope.includes(sessionKey);
+}
+
 /** True for a concrete the never-list names. */
 export function reasoningTrimNever(target: string): boolean {
   const model = modelHalf(target).toLowerCase();
@@ -189,6 +243,13 @@ export interface ReasoningTrimRequest {
   config: ReasoningTrimConfig;
   /** The session id the client sent; null = no session, nothing is trimmed. */
   sessionKey: string | null;
+  /**
+   * #1914 — the conversation inside that session: the digest of the first
+   * `user` message (`anthropicConversationDigest`). A sub-agent shares its
+   * parent's id and not its first message. null = nothing to hold the cut
+   * point still: nothing is trimmed.
+   */
+  conversation: string | null;
   /** Messages in the incoming request. */
   messageCount: number;
   /** The incoming request's size, in the units `window` is expressed in. */
@@ -238,6 +299,35 @@ export function anthropicHumanBoundary(incoming: unknown): HumanBoundary {
   return { boundaryBefore: before, assistantsAfterBoundary: total - before };
 }
 
+/**
+ * #1914 — what tells two conversations under one session id apart: a digest
+ * of the text of the first `user` message of the INCOMING Anthropic request.
+ * A sub-agent opens with its brief, its parent with the user's first message,
+ * a compaction with its summary; the turns that follow never touch the first
+ * one, so the digest holds for the life of a conversation. Only the text is
+ * hashed — a string content as is, else each `text` block's text, with the
+ * type of every other block — never an image, never a tool result, so the
+ * cost never follows their size. No `user` message → null. Never throws.
+ */
+export function anthropicConversationDigest(incoming: unknown): string | null {
+  const list: any[] = Array.isArray(incoming) ? incoming : [];
+  const first = list.find((m) => m?.role === "user");
+  if (!first) return null;
+  const content: unknown = first.content;
+  let text = "";
+  if (typeof content === "string") text = content;
+  else if (Array.isArray(content)) {
+    text = content
+      .map((b: any) => {
+        if (typeof b === "string") return b;
+        if (b?.type === "text" && typeof b.text === "string") return b.text;
+        return `[${typeof b?.type === "string" ? b.type : "block"}]`;
+      })
+      .join("\n");
+  }
+  return createHash("sha256").update(text).digest("hex").slice(0, 16);
+}
+
 export interface ReasoningTrimOutcome {
   /** Characters of reasoning left out of this body. */
   removedChars: number;
@@ -268,12 +358,25 @@ interface TrimState {
 }
 
 /**
- * Cut points, by session id. An entry exists only for a conversation whose
- * cut moved; a full map drops the oldest, which costs that one conversation
- * a step (its next cut is a superset of the last — never a restored prefix).
+ * Cut points, by conversation: the session id and its first message (#1914).
+ * An entry exists only for a conversation whose cut moved; a full map drops
+ * the oldest, which costs that one conversation a step (its next cut is a
+ * superset of the last — never a restored prefix).
  */
 const sessions = new Map<string, TrimState>();
 const MAX_TRACKED_SESSIONS = 256;
+
+/**
+ * The state key (#1914): the session id the client sends AND the
+ * conversation inside it. Either half alone shares cut points — the session
+ * id alone between a sub-agent and its parent (#317), the conversation alone
+ * between two sessions opened with the same message (a scheduled prompt).
+ * Either half missing = nothing to hold the cut point still.
+ */
+function stateKey(r: ReasoningTrimRequest): string | null {
+  if (!r.sessionKey || !r.conversation) return null;
+  return `${r.sessionKey}\u0000${r.conversation}`;
+}
 
 /** Assistant messages in a converted body. */
 function countAssistants(messages: ReadonlyArray<{ role?: unknown }>): number {
@@ -342,18 +445,18 @@ export function trimOldReasoning(messages: any[], r: ReasoningTrimRequest): Reas
   // ever cut (AC3), however long the loop.
   const target = Math.min(Math.max(0, assistants - keep), boundary);
   const above = r.estimate >= share * r.window;
-  const key = r.sessionKey || null;
-  const state = key ? sessions.get(key) : undefined;
-  const sameConversation = state !== undefined && r.messageCount >= state.nAtCut;
-
-  if (state && sameConversation && !above) {
-    // The conversation that earned the cut is now under the share (it was
-    // compacted): that cut is over. A SHORTER conversation under the same
-    // id — a sub-agent's, or the compacted one — is not evidence of that
-    // and leaves the state alone.
+  const key = stateKey(r);
+  let state = key ? sessions.get(key) : undefined;
+  // #1914 — a stored cut belongs to ONE conversation, and under one key that
+  // conversation only grows. A request with FEWER messages than the one that
+  // earned the cut is a compaction: the client rewrote the conversation, and
+  // the stored point is not the new one's. A conversation back under the
+  // share loses its cut as well — a cut is only carried past the share.
+  if (state && (r.messageCount < state.nAtCut || !above)) {
     sessions.delete(key as string);
+    state = undefined;
   }
-  if (!above || !key || (state && !sameConversation)) {
+  if (!above || !key) {
     return { ...NOTHING, assistants };
   }
 
@@ -379,8 +482,8 @@ export function trimOldReasoning(messages: any[], r: ReasoningTrimRequest): Reas
     stepped = true;
   }
   // What is stored is what the wire carries: the keep floor or the boundary
-  // can sit below an older point (a shorter conversation under the same id),
-  // and the stored point must never be higher than what was cut.
+  // can sit below an older point (the same conversation carrying few
+  // assistants), and the stored point must never be higher than what was cut.
   const effective = Math.min(cutBefore, target);
   const applied = applyCut(messages, effective);
 

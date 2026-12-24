@@ -328,6 +328,15 @@ const configArmedRoles = new Set<FailoverRole>();
 const configArmedMachines = new Map<FailoverRole, Set<string>>();
 const MACHINE_BUCKET_PREFIX = "machine:";
 
+/** #1490 — CLAUDISH_MACHINE_NOMINAL: `<role>@<machine>=<target>` pieces, role →
+ * machine (lowercased, like every machine key on the request side) → the target
+ * that machine's requests resolve to as the role's nominal. An operator-held
+ * ROUTING choice, not an arm: the override serves as that machine's own nominal
+ * (unannounced — it is not a substitution), and the role's fleet nominal becomes
+ * its first substitute when the override's bucket walls. No other machine sees
+ * it, and no cascade step is rewritten. */
+const machineNominals = new Map<FailoverRole, Map<string, string>>();
+
 /** #693 — CLAUDISH_FAILOVER_STEP_EXCLUDE: per-machine step exclusions, keyed
  * `${role}|${machine}` → indexes that machine's requests must never serve.
  * The mandate shape: ONE global cascade per role stays the source of truth
@@ -856,6 +865,55 @@ export function initFailover(env: NodeJS.ProcessEnv = process.env): void {
         }
       }
     }
+  }
+
+  // #1490 — per-machine role nominals. Parsed AFTER the cascade rules exist:
+  // the accepted-piece line says whether the role has a cascade beneath it.
+  machineNominals.clear();
+  for (const piece of (env.CLAUDISH_MACHINE_NOMINAL || "")
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean)) {
+    const at = piece.indexOf("@");
+    const eq = piece.indexOf("=");
+    const role = at > 0 ? piece.slice(0, at) : "";
+    const machine = at > 0 ? piece.slice(at + 1, eq > at ? eq : undefined).trim() : "";
+    const target = eq > at ? piece.slice(eq + 1).trim() : "";
+    // Same reading as CLAUDISH_FAILOVER_ACTIVE's own pieces (#552): a machine
+    // carrying a structural character (`@`, `=`, `,`) or whitespace is a name no
+    // header can ever carry — an override that silently never bites. The target
+    // is the LAST field and an explicit `provider@model` is its normal shape, so
+    // `@` is legal there; only what would split or end the piece is not.
+    const structural = (s: string): boolean => /[\s,=@]/.test(s);
+    const targetFlawed = (s: string): boolean => /[\s,=]/.test(s);
+    const flaw = !FAILOVER_ROLES.includes(role.toLowerCase() as FailoverRole)
+      ? "unknown role"
+      : !machine || structural(machine)
+        ? "malformed machine"
+        : !target || targetFlawed(target)
+          ? "malformed target"
+          : null;
+    if (flaw) {
+      logStderr(
+        `[Nominal] Ignoring malformed CLAUDISH_MACHINE_NOMINAL piece '${piece}' — ${flaw} (want '<role>@<machine>=<target>').`
+      );
+      continue;
+    }
+    const r = role.toLowerCase() as FailoverRole;
+    const m = machine.toLowerCase();
+    let machines = machineNominals.get(r);
+    if (!machines) {
+      machines = new Map();
+      machineNominals.set(r, machines);
+    }
+    machines.set(m, target);
+    logStderr(
+      `[Nominal] machine override ${r}@${m} = ${target} — that machine's ${r} requests resolve here first; ${
+        rules.has(r)
+          ? `then the fleet nominal, then the ${r} cascade (#1490).`
+          : `with NO ${r} cascade (CLAUDISH_FAILOVER_${r.toUpperCase()} is unset) — nothing beneath it (#1490).`
+      }`
+    );
   }
 
   if (configArmedRoles.size > 0 || walled.size > 0 || rules.size > 0) {
@@ -2353,6 +2411,34 @@ export function machineArmBucket(
   return `${MACHINE_BUCKET_PREFIX}${m}`;
 }
 
+/**
+ * #1490 — the machine nominal declared for `(role, machine)` by
+ * `CLAUDISH_MACHINE_NOMINAL`, if any. The header's value is trimmed and
+ * lowercased like `machineArmBucket` does, so both features read one spelling
+ * of a machine name. Undefined for a role without an override, a machine
+ * without one, and a request that carried no X-Claudish-Machine at all — such a
+ * request never matches (the fleet nominal serves, as for every other machine).
+ */
+export function machineNominalFor(
+  role: FailoverRole | null | undefined,
+  machine: string | null | undefined
+): string | undefined {
+  if (!role) return undefined;
+  const m = (machine || "").trim().toLowerCase();
+  if (!m) return undefined;
+  return machineNominals.get(role)?.get(m);
+}
+
+/** #1490 — the declared pieces, in declaration order (status, tests). */
+export function getMachineNominals(): { role: FailoverRole; machine: string; target: string }[] {
+  const out: { role: FailoverRole; machine: string; target: string }[] = [];
+  for (const role of FAILOVER_ROLES) {
+    for (const [machine, target] of machineNominals.get(role) ?? [])
+      out.push({ role, machine, target });
+  }
+  return out;
+}
+
 /** Currently-armed (role, bucket) pairs with their resolved step, in stable order.
  * Roles config-armed resolve once (bucket "*"); each walled bucket is reported for
  * every role that has actually been serving under it (servedUnderWall) — a wall
@@ -2908,6 +2994,11 @@ export interface ServedStepRecord {
    * steps for the "ahead of it" clause: the indexes belong to different
    * cascades. */
   via?: FailoverRole;
+  /** #1490: set when the serve is the role's FLEET nominal, substituted for a
+   * MACHINE nominal (`CLAUDISH_MACHINE_NOMINAL`) that cannot serve — its bucket
+   * is walled, or this host cannot route it. stepIndex is -1 (a nominal-class
+   * serve, never a cascade rung) and `step` carries the fleet target itself. */
+  machineNominal?: { target: string; label: string };
   /** #1515: served by the #299-B one-shot OVERLOAD WALK — a substitution that
    * by contract writes NO failure state (no arm, mark, wall or pin). The
    * stream-notice gate keys on `isFailoverActive`, so such a serve would stay
@@ -2940,6 +3031,10 @@ export function recordServedStepForNotices(
   step: FailoverStep | null | undefined,
   stepIndex: number,
   via?: FailoverRole,
+  /** #1490: the machine nominal this serve substitutes for (a -1 record of
+   * its own: the fleet nominal is not a rung, and no other role's cascade is
+   * involved, so `via` would misname it). */
+  machineNominal?: { target: string; label: string },
   /** #1515: this serve came from the #299-B one-shot overload walk. The record
    * says so, which is what lets the notice builders announce a substitution
    * that wrote no failure state — nothing else changes. `triggerStatus` is the
@@ -2959,7 +3054,9 @@ export function recordServedStepForNotices(
   // with no trace of why the record went missing. The very mis-naming #431 CR B1
   // was written to end. Say it out loud instead; the behaviour is unchanged
   // (no record, no banner) so no nominal path moves.
-  if (stepIndex < 0 && !via) {
+  // #1490: a fleet-nominal record (machineNominal set) is the other legitimate
+  // -1 — same reason as `via`: the serve IS a substitution that must be announced.
+  if (stepIndex < 0 && !via && !machineNominal) {
     logStderr(
       `[Failover] NOTICE-RECORD DROP: step '${step?.target ?? "?"}' served with stepIndex ${stepIndex} and no via — no record written, the banner falls back to the generic resolver (#681)`
     );
@@ -2970,6 +3067,7 @@ export function recordServedStepForNotices(
     step: step as FailoverStep,
     stepIndex,
     via,
+    machineNominal,
     ...(opts?.walk ? { walk: opts.walk } : {}),
   });
 }
@@ -3003,7 +3101,11 @@ export function buildFailoverNotice(
   bucket?: string,
   served?: ServedStepRecord
 ): string | null {
-  const active: (ResolvedFailover & { bucket: string; via?: FailoverRole })[] = [];
+  const active: (ResolvedFailover & {
+    bucket: string;
+    via?: FailoverRole;
+    machineNominal?: ServedStepRecord["machineNominal"];
+  })[] = [];
   // #1515: a WALK-served turn gets the walk's own text. The condensation form
   // below describes an ARMED role ("the requests that follow it are not being
   // served by the nominal model", "the nominal plan is exhausted") — both false
@@ -3031,6 +3133,7 @@ export function buildFailoverNotice(
         stepIndex: servedRec.stepIndex,
         bucket: bucket ?? LEGACY_ROLE_WIDE_BUCKET,
         via: servedRec.via,
+        machineNominal: servedRec.machineNominal,
       });
     } else {
       const { step, stepIndex } = resolveFailoverTarget(role, bucket);
@@ -3050,8 +3153,11 @@ export function buildFailoverNotice(
     // to the TARGET cascade; the names would come from the wrong list). A -1
     // index on a via-record is the TARGET role's NOMINAL (the synthesized #681
     // record), not a fallback rung.
-    const suffix =
-      a.via && a.via !== a.role
+    // #1490: the fleet nominal standing in for a machine's own nominal is a
+    // nominal-class serve (-1): named as what it is, never as a fallback rung.
+    const suffix = a.machineNominal
+      ? `the fleet \`${a.role}\` nominal — this machine's own nominal ${a.machineNominal.label} is temporarily exhausted`
+      : a.via && a.via !== a.role
         ? stepIndex < 0
           ? `the \`${a.via}\` nominal (context re-route #681)`
           : `the ${ordinal(stepIndex)} fallback of the \`${a.via}\` cascade (context re-route #681)`
@@ -3142,9 +3248,25 @@ function buildStreamNoticeText(
   role: FailoverRole,
   step: FailoverStep,
   stepIndex: number,
-  heldBy?: { machine: string | null }
+  heldBy?: { machine: string | null },
+  /** #1490: the machine nominal this serve stands in for. */
+  machineNominal?: { target: string; label: string }
 ): string {
   const roleLabel = role.charAt(0).toUpperCase() + role.slice(1);
+  // Name the steps still downstream — a serving step read alone looks like the
+  // rest of the cascade (e.g. Kimi) was dropped from the config.
+  const remaining = rules.get(role)!.steps.slice(stepIndex + 1);
+  const remainder =
+    remaining.length > 0
+      ? `Remaining fallbacks: ${remaining.map((s) => s.label).join(", ")}. `
+      : "";
+  if (machineNominal) {
+    // A nominal-class serve (stepIndex -1): the whole cascade is downstream.
+    // Facts only — which model answers, whose nominal it is, what is exhausted.
+    // The tail is one of the three fixed capability sentences, so the #747
+    // history strip still recognises the banner.
+    return `[claudish] You are serving this session as ${step.label} (\`${step.target}\`) — the fleet ${roleLabel} nominal, in place of this machine's own nominal ${machineNominal.label} (\`${machineNominal.target}\`), which is temporarily exhausted. ${remainder}Capability is roughly equivalent; continue the work as normal.`;
+  }
   const aheadLabels = rules
     .get(role)!
     .steps.slice(0, stepIndex)
@@ -3165,13 +3287,6 @@ function buildStreamNoticeText(
   // capability sentence — the condensation notice already carried it, the
   // per-session notice did not.
   const note = step.note ? ` ${step.note}` : "";
-  // Name the steps still downstream — a serving step read alone looks like the
-  // rest of the cascade (e.g. Kimi) was dropped from the config.
-  const remaining = rules.get(role)!.steps.slice(stepIndex + 1);
-  const remainder =
-    remaining.length > 0
-      ? `Remaining fallbacks: ${remaining.map((s) => s.label).join(", ")}. `
-      : "";
   if (step.direction === "degraded") {
     return (
       prefix +
@@ -3194,7 +3309,7 @@ function buildStreamNoticeText(
 }
 
 /** The operator config-arm holding this (role, bucket) diversion, if any. */
-function configArmHolding(
+export function configArmHolding(
   role: FailoverRole,
   bucket?: string
 ): { machine: string | null } | undefined {
@@ -3320,9 +3435,17 @@ export function buildServingNoteForRequest(
   role: FailoverRole,
   step: FailoverStep,
   stepIndex: number,
-  bucket?: string
+  bucket?: string,
+  /** #1490: the machine nominal this serve stands in for. */
+  machineNominal?: { target: string; label: string }
 ): string {
-  return buildStreamNoticeText(role, step, stepIndex, configArmHolding(role, bucket));
+  return buildStreamNoticeText(
+    role,
+    step,
+    stepIndex,
+    configArmHolding(role, bucket),
+    machineNominal
+  );
 }
 
 /**
@@ -3484,13 +3607,22 @@ function armedStreamSubstitution(
   bucket: string | undefined,
   served?: ServedStepRecord
 ): { stepIndex: number; text: string } | null {
-  if (!isFailoverActive(role, bucket)) return null;
   const servedRec = served && served.role === role ? served : undefined;
+  // #1490: a fleet nominal standing in for a machine nominal is announced even
+  // with no wall anywhere — an override this host cannot route hands the turn
+  // to the fleet nominal the same way, and it is still a substitution.
+  if (!isFailoverActive(role, bucket) && !served?.machineNominal) return null;
   const { step, stepIndex } = servedRec ?? resolveFailoverTarget(role, bucket);
   if (!step) return null;
   return {
     stepIndex,
-    text: buildStreamNoticeText(role, step, stepIndex, configArmHolding(role, bucket)),
+    text: buildStreamNoticeText(
+      role,
+      step,
+      stepIndex,
+      configArmHolding(role, bucket),
+      servedRec?.machineNominal
+    ),
   };
 }
 
@@ -3639,6 +3771,7 @@ export function resetFailoverForTests(env?: NodeJS.ProcessEnv): void {
     walled.clear();
     configArmedRoles.clear();
     configArmedMachines.clear();
+    machineNominals.clear();
     stepFailures.clear();
     stepExclusions.clear();
     recovering.clear();

@@ -92,30 +92,43 @@ function openaiUpstream(): Response {
 
 const THINKING_CHARS = 120;
 
+/** The assistant half of turn `i`: an answer that thought. */
+const answer = (i: number): any => ({
+  role: "assistant",
+  content: [
+    {
+      type: "thinking",
+      thinking: `thinking ${i} `.padEnd(THINKING_CHARS, "t"),
+      signature: `sig-${i}`,
+    },
+    { type: "text", text: `answer ${i}` },
+  ],
+});
+
+/** One completed turn: a question, then its answer. */
+function turn(i: number, question: string): any[] {
+  return [{ role: "user", content: question }, answer(i)];
+}
+
 function claudeRequest(opts: {
   turns: number;
   fillerChars: number;
   loop?: number;
   sessionId?: string | null;
   model?: string;
+  /** #1914: the text before the filler — the first user message of THAT conversation. */
+  opening?: string;
 }): any {
   const messages: any[] = [];
   for (let i = 0; i < opts.turns; i++) {
-    messages.push({
-      role: "user",
-      content: i === 0 ? `question 0 ${"x".repeat(opts.fillerChars)}` : `question ${i}`,
-    });
-    messages.push({
-      role: "assistant",
-      content: [
-        {
-          type: "thinking",
-          thinking: `thinking ${i} `.padEnd(THINKING_CHARS, "t"),
-          signature: `sig-${i}`,
-        },
-        { type: "text", text: `answer ${i}` },
-      ],
-    });
+    messages.push(
+      ...turn(
+        i,
+        i === 0
+          ? `${opts.opening ?? "question 0"} ${"x".repeat(opts.fillerChars)}`
+          : `question ${i}`
+      )
+    );
   }
   messages.push({ role: "user", content: "the current question" });
   for (let i = 0; i < (opts.loop ?? 0); i++) {
@@ -154,7 +167,7 @@ function claudeRequest(opts: {
 function calibrated(
   turns: number,
   targetEst: number,
-  extra: { loop?: number; sessionId?: string | null; model?: string } = {}
+  extra: { loop?: number; sessionId?: string | null; model?: string; opening?: string } = {}
 ): any {
   const probe = claudeRequest({ turns, fillerChars: 0, ...extra });
   const base = estimateClampTokens(probe);
@@ -365,15 +378,27 @@ const loopT = (i: number, beside?: string) => ({
   ],
 });
 
-/** A request carrying `messages`, its clamp estimate pushed to `targetEst`. */
-function sized(messages: any[], targetEst: number, sessionId: string): any {
-  const payload = (msgs: any[]) => ({
+/** A request carrying `messages` under `sessionId`, as Claude Code sends one. */
+function payloadOf(messages: any[], sessionId: string): any {
+  return {
     model: GLM,
     max_tokens: 1024,
     stream: true,
-    messages: msgs,
+    messages,
     metadata: { user_id: JSON.stringify({ device_id: "d", session_id: sessionId }) },
-  });
+  };
+}
+
+/** A request carrying `messages`, its clamp estimate pushed to `targetEst`. */
+function sized(
+  messages: any[],
+  targetEst: number,
+  sessionId: string,
+  /** #1914: an opening already padded — sent as is, so every request is the same conversation. */
+  opening?: any
+): any {
+  if (opening) return payloadOf([opening, ...messages.slice(1)], sessionId);
+  const payload = (msgs: any[]) => payloadOf(msgs, sessionId);
   const base = estimateClampTokens(payload(messages));
   const filler = "x".repeat(Math.max(0, 4 * (targetEst - base)));
   const first = messages[0];
@@ -392,9 +417,12 @@ describe("#1877 — the human boundary is read on the incoming request, not on t
     c.push({ role: "user", content: "again" });
     for (let i = 6; i < 30; i++) c.push(loopA(i), loopT(i));
     const rows: string[][] = [];
+    // The opening is padded once, then sent as is (#1914): ten requests of
+    // ONE conversation, as a client sends them — not ten conversations.
+    const opening = sized(c, ABOVE, "s-p1").messages[0];
     for (let k = 0; k < 10; k++) {
       if (k === 5) c.push({ role: "user", content: "next question" });
-      const wire = await run(sized(c, ABOVE, "s-p1"));
+      const wire = await run(sized(c, ABOVE, "s-p1", opening));
       expect(wire).toBeDefined();
       rows.push(reasonings(wire));
       c.push(loopA(100 + k), loopT(100 + k));
@@ -441,10 +469,18 @@ describe("#1877 — one [ReasoningTrim] line per step (AC7)", () => {
       lines.push(args.map(String).join(" "));
     };
     try {
-      const first = await run(calibrated(12, ABOVE, { sessionId: "s-line" }));
+      const base = calibrated(12, ABOVE, { sessionId: "s-line" });
+      const first = await run(base);
       expect(first).toBeDefined();
       expect(reasonings(first)[0]).toBe("");
-      const second = await run(calibrated(13, ABOVE, { sessionId: "s-line" }));
+      // The next request of the SAME conversation, one turn further: the turn
+      // is appended and the opening left as it was (#1914 — two `calibrated`
+      // payloads are padded differently, i.e. they are two conversations).
+      const current = base.messages[base.messages.length - 1];
+      const second = await run({
+        ...base,
+        messages: [...base.messages.slice(0, -1), ...turn(12, "question 12"), current],
+      });
       expect(second).toBeDefined();
       expect(reasonings(second)[0]).toBe("");
     } finally {
@@ -634,5 +670,151 @@ describe("#1877 × #641 lot C — the window this line's handler reads", () => {
     // Under the stated window the estimate is past the share; under the
     // declared one it would not be. The cut is the proof of precedence.
     expect(reasonings(wireBody)[0]).toBe("");
+  });
+});
+
+/** Turns `from` to `to − 1` after an opening message, closed by the current question. */
+function conversation(opening: string, from: number, to: number): any[] {
+  return [
+    { role: "user", content: opening },
+    ...Array.from({ length: to - from }, (_, k) => turn(from + k, `question ${from + k}`)).flat(),
+    { role: "user", content: "the current question" },
+  ];
+}
+
+/**
+ * #1914 — the filler rides ONE chosen user message, never the opening: the
+ * first user message is what the state key reads, so a fixture must be able
+ * to pad a conversation without changing its identity.
+ */
+function fillAt(messages: any[], targetEst: number, at: number, sessionId: string): any[] {
+  if (typeof messages[at]?.content !== "string") {
+    throw new Error(`fillAt: message ${at} has no string content`);
+  }
+  const base = estimateClampTokens(payloadOf(messages, sessionId));
+  const filler = "x".repeat(Math.max(0, 4 * (targetEst - base)));
+  return messages.map((m, i) => (i === at ? { ...m, content: `${m.content} ${filler}` } : m));
+}
+
+const cutCount = (wireBody: any): number => reasonings(wireBody).filter((x) => x === "").length;
+
+/** The outbound body of one run, and the `[ReasoningTrim]` lines it printed. */
+async function runCountingLines(payload: any): Promise<{ wire: any; lines: string[] }> {
+  const printed: string[] = [];
+  const original = console.log;
+  console.log = (...args: any[]) => {
+    printed.push(args.map(String).join(" "));
+  };
+  try {
+    const wire = await run(payload);
+    return { wire, lines: printed.filter((l) => l.includes("[ReasoningTrim]")) };
+  } finally {
+    console.log = original;
+  }
+}
+
+describe("#1914 — two conversations under one session id never read or write each other's cut point", () => {
+  test("W1 (AC2): parent past its cut → sub-agent, same id, more messages → the parent again, its prefix byte-identical", async () => {
+    process.env[REASONING_TRIM_ENV] = "0.7:8";
+    const id = "s-1914";
+    // The parent, 12 turns, past the share: 12 assistants, keep 8 → cut point 4.
+    const parent = fillAt(conversation("the parent's opening", 0, 12), ABOVE, 3, id);
+    const before = await run(payloadOf(parent, id));
+    expect(cutCount(before)).toBe(4);
+
+    // #317: the sub-agent sends the parent's session id. Its own brief opens
+    // it, it has more than twice the turns, and it is past the share too:
+    // its OWN first cut (30 assistants, keep 8 → 22).
+    const subAgent = fillAt(conversation("the sub-agent's brief", 0, 30), ABOVE, 3, id);
+    const own = await run(payloadOf(subAgent, id));
+    expect(cutCount(own)).toBe(22);
+    expect(
+      reasonings(own)
+        .slice(22)
+        .every((x) => typeof x === "string" && x.length > 0)
+    ).toBe(true);
+
+    // The parent again, as a client sends its next request: append-only — the
+    // question it asked is answered (turn 12), a new one is asked. Every
+    // message it sent before is still there, byte for byte, in the same place
+    // (`JSON.parse` keeps the key order, so a re-serialised message IS the
+    // text that was sent).
+    const after = await run(payloadOf([...parent, answer(12), parent[parent.length - 1]], id));
+    before.messages.forEach((m: any, i: number) => {
+      expect(JSON.stringify(after.messages[i]), `outbound message ${i}`).toBe(JSON.stringify(m));
+    });
+    // The outbound array opens with exactly the bytes of the one sent before
+    // (the needle's closing `]` dropped: the array goes on after it).
+    expect(
+      JSON.stringify(after.messages).startsWith(JSON.stringify(before.messages).slice(0, -1))
+    ).toBe(true);
+    expect(after.messages.length).toBe(before.messages.length + 2);
+    expect({ ...after, messages: undefined }).toEqual({ ...before, messages: undefined });
+    expect(cutCount(after)).toBe(4);
+  });
+
+  test("W2 (AC3): the client compacts, then grows past the share again — the second cut is computed from the new conversation", async () => {
+    process.env[REASONING_TRIM_ENV] = "0.7:8";
+    const id = "s-1914-compaction";
+    const opening = "an opening the compaction keeps";
+    const firstCut = fillAt(conversation(opening, 0, 12), ABOVE, 3, id);
+    const before = await runCountingLines(payloadOf(firstCut, id));
+    expect(cutCount(before.wire)).toBe(4);
+    expect(before.lines).toHaveLength(1);
+
+    // Compacted: the same opening, the two last turns, far fewer tokens.
+    const compacted = await run(payloadOf(conversation(opening, 10, 12), id));
+    expect(reasonings(compacted)).toEqual([THINKING(10), THINKING(11)]);
+
+    // It grows back past the share with FEWER messages than it had at its
+    // first cut: the count is all that says this is a new conversation.
+    // 11 assistants, keep 8: the new conversation's point is 3 — neither the
+    // old conversation's 4, nor "nothing until it is as long again" — and it
+    // is a FIRST cut: one line for it.
+    const regrownMessages = fillAt(conversation(opening, 10, 21), ABOVE, 23, id);
+    expect(regrownMessages.length).toBeLessThan(firstCut.length);
+    const regrown = await runCountingLines(payloadOf(regrownMessages, id));
+    expect(reasonings(regrown.wire)).toEqual([
+      "",
+      "",
+      "",
+      ...Array.from({ length: 8 }, (_, k) => THINKING(13 + k)),
+    ]);
+    expect(regrown.lines).toHaveLength(1);
+    expect(regrown.lines[0]).toContain("cut=3/11");
+  });
+
+  test("W2b (AC3): a compaction that lands still past the share drops the cut too — the new conversation's cut is a first one", async () => {
+    process.env[REASONING_TRIM_ENV] = "0.7:8";
+    const id = "s-1914-compaction-past-the-share";
+    const opening = "an opening that survives";
+    // 12 turns past the share: one cut (4/12), one line.
+    const firstCut = fillAt(conversation(opening, 0, 12), ABOVE, 3, id);
+    const before = await runCountingLines(payloadOf(firstCut, id));
+    expect(cutCount(before.wire)).toBe(4);
+    expect(before.lines).toHaveLength(1);
+
+    // Compacted to 11 turns and STILL past the share: fewer messages than the
+    // request that earned the cut — the count is all that says the
+    // conversation was rewritten. 11 assistants, keep 8 → its own point, 3,
+    // and a FIRST cut: one line for this conversation.
+    const compactedMessages = fillAt(conversation(opening, 10, 21), ABOVE, 3, id);
+    expect(compactedMessages.length).toBeLessThan(firstCut.length);
+    const compacted = await runCountingLines(payloadOf(compactedMessages, id));
+    expect(reasonings(compacted.wire)).toEqual([
+      "",
+      "",
+      "",
+      ...Array.from({ length: 8 }, (_, k) => THINKING(13 + k)),
+    ]);
+    expect(compacted.lines).toHaveLength(1);
+    expect(compacted.lines[0]).toContain("cut=3/11");
+
+    // It grows: the point holds — the dwell is this conversation's own.
+    const grown = await runCountingLines(
+      payloadOf(fillAt(conversation(opening, 10, 23), ABOVE, 3, id), id)
+    );
+    expect(cutCount(grown.wire)).toBe(3);
+    expect(grown.lines).toHaveLength(0);
   });
 });

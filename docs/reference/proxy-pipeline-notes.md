@@ -201,11 +201,26 @@ Measured 22/12: the catalog gives **1 000 000** tokens to `glm-5.3-flash`, `glm-
 700 000, past the compaction our clients do near 300 k); the operator picks `<share>` knowingly.
 A model whose window nothing states is never trimmed and says so once per process.
 
-**State** is keyed by the session id the client sends (`extractSessionKey`, `metadata.user_id`),
-bounded at 256 conversations (oldest dropped, and its next cut is a superset — never a restored
-prefix). A request **without** a session id, or **shorter** than the conversation that earned the
-cut (a sub-agent shares its parent's id, #317; a compacted main is short again), is left untouched
-and leaves the state alone; a conversation that fell under the share loses its cut.
+**State** is keyed by the session id the client sends (`extractSessionKey`, `metadata.user_id`)
+**and** by the conversation inside it (#1914): a digest of the first `user` message of the
+incoming request (`anthropicConversationDigest` — the text as is, else each `text` block's text
+and the type of every other block, sha256 cut to 16 hex; an image or a tool result is never
+hashed). A sub-agent shares its parent's id (#317) and opens with its own brief, so the two
+never read or write each other's cut point — each earns its own. Neither half alone holds: the
+session id alone shares a cut between parent and sub-agent, the conversation alone between two
+sessions opened with the same message. Bounded at 256 conversations (oldest dropped, and its
+next cut is a superset — never a restored prefix). Under one key the conversation only grows: a
+request with **fewer** messages than the one that earned the cut is a compaction, and the stored
+cut is dropped, so the conversation that grows from there is cut at its own point; a
+conversation that fell under the share loses its cut as well. A request without either half is
+left untouched. Known limits: a compaction that still presents the same opening and fewer
+messages is caught by the message count alone (Claude Code's own compaction rewrites the first
+message too, which changes the key anyway); a forked sub-agent replaying the parent's whole
+history under the same opening shares the parent's key (benign — the cut is a superset); two
+sub-agents with byte-identical briefs share one key; an under-the-share request of the same
+conversation (a truncated auxiliary request with the same opening) drops the state, costing at
+most one earlier step and one `[ReasoningTrim]` line; the line still names `session=` only, so a
+sub-agent's step reads like its parent's.
 
 **Accounting.** One `[ReasoningTrim]` line per step (AC7): `model= session= estTokensBefore=
 window= share= removedChars= messages= cut=<point>/<assistants>` — the clamp estimate, never
@@ -213,11 +228,34 @@ request content. `input_tokens` is what the provider counted after the cut (AC6)
 the client delays its own compaction. Mutation proved on the seat (AC8): `MIN_REQUESTS_BETWEEN_CUTS
 = 0` turns AC2 red (S1 and S2), restored value green.
 
-**Before switching it on** (issue's own condition): the hub's env is fixed at create (#310), so
-arming is a drained recreate announced on `global` first; then one non-student session, 24 h
-before/after (compactions per 100 requests, cache-read share, rate of turns without a tool call).
-Revert = unset the variable, same gesture. Tests: `handlers/shared/old-reasoning-trim.test.ts`
-(unit) and `handlers/composed-handler-reasoning-trim.test.ts` (outbound wire).
+**Session scope (#1955) — `CLAUDISH_OLD_REASONING_TRIM_SESSIONS`**, env only, unset by default,
+read per request: a comma-separated list of the session ids the trim applies to (the
+`session_id` of the client's `metadata.user_id`, `extractSessionKey`). **Unset, empty or blank =
+every session, exactly as before this knob existed** — "" is what compose injects for an unset
+name (#310), so "empty" must never read as "nobody". Set, only the listed sessions are trimmed;
+a request of another session, or without a session id, is sent as when the gate is off. Ids are
+compared **exactly**, case-sensitively, entries' surrounding spaces dropped — never a glob, never
+a prefix: a pattern would name sessions the operator did not list. A sub-agent shares its
+parent's id (#317), so the sub-agents of a listed session are in the scope. The scope NARROWS the
+gate, never widens it: model list, never-list and wire still apply, and it is not a state key —
+the cut point stays per session AND conversation (#1914).
+
+**Why the scope is by session and not by machine and workspace.** Measured on myia-po-2024 on
+23/12: its client sends `x-claudish-machine: myia-po-2024` and **no `x-claudish-workspace`**
+(header names only, read from the client settings by a script), so a `machine:workspace` scope
+would select nothing on the very lane the trial proposes, and a machine-only scope would take
+every workspace of that machine. The session id is present, exact, and already read here.
+
+**Before switching it on** (#1877's own condition, carried by #1955): the hub's env is fixed at
+create (#310), so arming is a drained recreate announced on `global` first. Then one non-student
+session, 24 h against its own 24 h before: compactions per 100 main-thread requests
+(`scripts/compaction-census.py --per-session`), cache-read share, turns ending without a tool
+call (`scripts/turn-end-census.py`), plus the `[ReasoningTrim]` lines. The session, the request
+floor and the stop conditions are written in #1955, before the measure.
+Revert = unset the gate, or empty the session list, same gesture. Tests:
+`handlers/shared/old-reasoning-trim.test.ts` (unit),
+`handlers/composed-handler-reasoning-trim.test.ts` (the cut on the wire) and
+`handlers/composed-handler-reasoning-trim-sessions.test.ts` (the scope on the wire).
 
 ---
 
