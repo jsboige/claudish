@@ -989,6 +989,45 @@ Not covered, stated: the native lane's own 401s (#296 is a 403, the OAuth-refres
 elsewhere) are not marked, so they are not converted; the marker is per-process, so it does not
 survive a hub hop — which is exactly what the NOMINAL-forward rule needs.
 
+### The stored-key startup probe (C) — opt-in, an observation, never an actuator
+
+(A) and (B) make a dead stored key *survivable*; they do not say it is dead. The third measure is
+the one that would have surfaced the root cause before a caller hit it: a **bounded probe of the
+stored keys against their issuer's own free read-only auth endpoint**, run once at startup.
+
+- **Off unless asked.** `CLAUDISH_STORED_KEY_PROBE=1` (or `true`/`yes`) arms it; unset, empty, `0`
+  or anything else = no fetch, no line beyond #1525's, and `/health` carries **no** `storedKeyProbe`
+  field at all — "not measured" must never read as "all keys fine". Both names are in the compose
+  pass-through list (`${VAR:-}` makes *empty* the fleet default, which is off).
+- **Bounded, after the server listens, fire-and-forget.** `standalone-proxy.ts` calls
+  `startStoredKeyProbe()` after `createProxyServer` resolves; a start never waits on an issuer. One
+  pass at a time, sequential (a start is the wrong moment for a burst of egress), each key bounded
+  by `CLAUDISH_STORED_KEY_PROBE_TIMEOUT_MS` (default 5 000 ms, floor 500, ceiling 30 000; empty,
+  garbage, `0` or out-of-range fall back to the default — a bound must never be unbounded).
+- **Only providers that publish a free read-only auth endpoint are probed** (today:
+  `OPENROUTER_API_KEY` → `GET https://openrouter.ai/api/v1/auth/key`, Bearer). A provider without
+  one is not approximated by a paid call. Adding one is one row in `KEY_PROBE_SPECS` plus a test.
+- **Never a credential in a line or on /health.** The verdict names the VARIABLE and the issuer's
+  HTTP status, and carries a **12-hex SHA-256 prefix of the key** — the same fingerprint the
+  coordinator and ai-01 compared by hand on 24/12 to establish that both seats hold the same refused
+  key. The issuer's *body* is never read into a line: it can quote what was sent, and its
+  "User not found." is the exact sentence that read as the caller's own key being unknown.
+- **The vocabulary separates a dead key from a dead network**: `ok` · `refused` (401/403) ·
+  `unreachable` · `timeout`. A 5xx from the issuer is *not* a refusal (the credential was read; the
+  issuer's own state is another matter). A refusal adds one `[KeyProbe] <VAR>: refused HTTP 401
+  (key sha256:<fp>) — the issuer refuses this stored key; it stays in the chain until removed` line.
+- **It decides nothing.** No key is removed, no route changed, no failover armed: whether a refused
+  key is replaced or removed is the registry question `Q-OR-CLE-AI01`, and (A) already gives the
+  caller a retryable answer while it stands. On `/health`, an armed probe with its first pass still
+  in flight reads `storedKeyProbe: { enabled: true, keys: [] }`.
+
+Pins: `fork/server/stored-key-probe.test.ts` (17: opt-in grammar, bound grammar, target selection,
+fingerprint shape, the four verdicts, the never-leak assertions on both the line and the serialized
+/health field, no-double-egress, and two route pins on the real proxy — field absent with the switch
+off, verdict published with it on). The bound pin is awaited through `settleWithin` with a keep-alive
+interval: on bun 1.3.13 an abort-only wait neither aborts nor times the test out (#1487's trap, met
+here — the first version of this pin wedged the run with no `(fail)` line).
+
 ---
 
 # Migrated verbatim from the repo-level `CLAUDE.md` (#445 A1, 2026-10-12)

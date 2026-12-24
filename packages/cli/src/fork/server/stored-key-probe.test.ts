@@ -1,0 +1,409 @@
+/**
+ * #1963 (C) — the stored-key startup probe. What is pinned:
+ *   - OFF unless asked, and a key never appears anywhere (line, /health, error);
+ *   - a refused key is named BY VARIABLE, with the issuer's status and the
+ *     12-hex fingerprint two seats compare;
+ *   - a dead network is NOT a dead key ("unreachable"/"timeout", never "refused");
+ *   - the probe is bounded, fire-and-forget after the server listens, and
+ *     cannot take a start down;
+ *   - /health carries the field ONLY when the probe was armed.
+ *
+ * The route pins at the end spin the real proxy in-process with a stubbed
+ * fetch (#604: never Bun.serve after a node:http server in this process).
+ */
+
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { settleWithin } from "../../test-support/settle-within.js";
+import {
+  KEY_PROBE_PREFIX,
+  type KeyProbeSpec,
+  __resetStoredKeyProbe,
+  keyFingerprint,
+  keyProbeLine,
+  probeStoredKey,
+  startStoredKeyProbe,
+  storedKeyProbeEnabled,
+  storedKeyProbeHealth,
+  storedKeyProbeTargets,
+  storedKeyProbeTimeoutMs,
+} from "./stored-key-probe.js";
+
+// #1487 (measured on this seat, bun 1.3.13): a test whose only pending handle is
+// an `AbortSignal.timeout`/abort timer never fires the abort AND never fires
+// bun's own per-test timeout — the process hangs with no output. The bound pin
+// below therefore (a) keeps one ref'd interval alive for the duration and (b)
+// awaits through `settleWithin`, so a probe that never settles goes RED BY NAME
+// instead of wedging the run.
+
+const SPEC: KeyProbeSpec = {
+  name: "OPENROUTER_API_KEY",
+  url: "https://openrouter.ai/api/v1/auth/key",
+  auth: "bearer",
+};
+const DEAD = "sk-or-dead-1963";
+
+/** A fetch stand-in that records what it was given and answers what it is told. */
+function fakeFetch(
+  answer: (url: string, init: RequestInit | undefined) => Response | Promise<Response>
+): { fetchImpl: typeof fetch; calls: { url: string; init: RequestInit | undefined }[] } {
+  const calls: { url: string; init: RequestInit | undefined }[] = [];
+  const fetchImpl = (async (url: unknown, init?: RequestInit) => {
+    const u = String(url);
+    calls.push({ url: u, init });
+    return answer(u, init);
+  }) as unknown as typeof fetch;
+  return { fetchImpl, calls };
+}
+
+const okJson = () => new Response('{"data":{"label":"k"}}', { status: 200 });
+const refused = () =>
+  new Response('{"error":{"message":"User not found.","code":401}}', { status: 401 });
+
+beforeEach(() => __resetStoredKeyProbe());
+afterEach(() => __resetStoredKeyProbe());
+
+describe("#1963 (C) — the opt-in and the bound", () => {
+  test("OFF unless asked: unset, empty, '0', 'no', garbage — only 1/true/yes arm it, case-insensitively", () => {
+    for (const v of [undefined, "", " ", "0", "no", "off", "2", "enabled"]) {
+      expect(storedKeyProbeEnabled({ CLAUDISH_STORED_KEY_PROBE: v } as NodeJS.ProcessEnv)).toBe(
+        false
+      );
+    }
+    for (const v of ["1", "true", "TRUE", "yes", " Yes "]) {
+      expect(storedKeyProbeEnabled({ CLAUDISH_STORED_KEY_PROBE: v } as NodeJS.ProcessEnv)).toBe(
+        true
+      );
+    }
+  });
+
+  test("the bound is never unbounded and never zero: empty/garbage/0/negative → 5000; sane values pass", () => {
+    const at = (v: string | undefined) =>
+      storedKeyProbeTimeoutMs({ CLAUDISH_STORED_KEY_PROBE_TIMEOUT_MS: v } as NodeJS.ProcessEnv);
+    // The compose ${VAR:-} spelling makes "" the fleet's default: it is the default, not 0.
+    expect(at(undefined)).toBe(5000);
+    expect(at("")).toBe(5000);
+    expect(at("abc")).toBe(5000);
+    expect(at("0")).toBe(5000); // Number("") === 0 trap, refused by the range
+    expect(at("-1")).toBe(5000);
+    expect(at("100")).toBe(5000); // below the 500 ms floor
+    expect(at("99999999")).toBe(5000); // above the 30 s ceiling
+    expect(at("1500")).toBe(1500);
+    expect(at(" 2000 ")).toBe(2000);
+    expect(at("30000")).toBe(30000);
+  });
+
+  test("only the probeable variables that are PRESENT and non-empty are targeted", () => {
+    expect(storedKeyProbeTargets({} as NodeJS.ProcessEnv)).toEqual([]);
+    expect(storedKeyProbeTargets({ OPENROUTER_API_KEY: "" } as NodeJS.ProcessEnv)).toEqual([]);
+    expect(storedKeyProbeTargets({ OPENROUTER_API_KEY: "   " } as NodeJS.ProcessEnv)).toEqual([]);
+    // An unknown provider is not approximated by a paid call.
+    expect(storedKeyProbeTargets({ SOME_OTHER_KEY: "sk-x" } as NodeJS.ProcessEnv)).toEqual([]);
+    const targets = storedKeyProbeTargets({ OPENROUTER_API_KEY: DEAD } as NodeJS.ProcessEnv);
+    expect(targets).toHaveLength(1);
+    expect(targets[0].name).toBe("OPENROUTER_API_KEY");
+    expect(targets[0].url).toBe("https://openrouter.ai/api/v1/auth/key");
+  });
+
+  test("the fingerprint is the 12-hex SHA-256 prefix the two seats compared on 24/12, and never the key", () => {
+    const fp = keyFingerprint(DEAD);
+    expect(fp).toMatch(/^[0-9a-f]{12}$/);
+    expect(keyFingerprint(DEAD)).toBe(fp); // stable
+    expect(keyFingerprint(`${DEAD}x`)).not.toBe(fp);
+    expect(fp).not.toContain(DEAD.slice(0, 6));
+  });
+});
+
+describe("#1963 (C) — one probe", () => {
+  test("a 200 → ok, and the credential went out as a Bearer to the issuer's own auth URL", async () => {
+    const { fetchImpl, calls } = fakeFetch(() => okJson());
+    const r = await probeStoredKey(SPEC, DEAD, 2000, fetchImpl);
+    expect(r.verdict).toBe("ok");
+    expect(r.status).toBe(200);
+    expect(r.name).toBe("OPENROUTER_API_KEY");
+    expect(r.fingerprint).toBe(keyFingerprint(DEAD));
+    expect(calls).toHaveLength(1);
+    expect(calls[0].url).toBe(SPEC.url);
+    expect(calls[0].init?.method).toBe("GET");
+    expect((calls[0].init?.headers as Record<string, string>).authorization).toBe(`Bearer ${DEAD}`);
+  });
+
+  test("401 AND 403 → refused (the measured class), other statuses are not a refusal", async () => {
+    for (const status of [401, 403]) {
+      const { fetchImpl } = fakeFetch(() => new Response("{}", { status }));
+      const r = await probeStoredKey(SPEC, DEAD, 2000, fetchImpl);
+      expect(r.verdict).toBe("refused");
+      expect(r.status).toBe(status);
+    }
+    // A 500 is the ISSUER's state, not a verdict on the key: never "refused".
+    for (const status of [429, 500, 503]) {
+      const { fetchImpl } = fakeFetch(() => new Response("{}", { status }));
+      const r = await probeStoredKey(SPEC, DEAD, 2000, fetchImpl);
+      expect(r.verdict).toBe("ok"); // the endpoint answered: the credential was read
+      expect(r.status).toBe(status);
+    }
+  });
+
+  test("a refused key's issuer MESSAGE is never read into the line — the body is dropped", async () => {
+    const { fetchImpl } = fakeFetch(() => refused());
+    const r = await probeStoredKey(SPEC, DEAD, 2000, fetchImpl);
+    const line = keyProbeLine(r);
+    expect(line).toContain(KEY_PROBE_PREFIX);
+    expect(line).toContain("OPENROUTER_API_KEY");
+    expect(line).toContain("refused");
+    expect(line).toContain("HTTP 401");
+    expect(line).toContain(keyFingerprint(DEAD));
+    // The measured trap: the issuer's sentence reads as the CALLER's key being
+    // unknown. It is not relayed, and no part of the key is either.
+    expect(line).not.toContain("User not found.");
+    expect(line).not.toContain(DEAD);
+  });
+
+  test("a network failure → unreachable, NOT refused (a dead network is not a dead key)", async () => {
+    const { fetchImpl } = fakeFetch(() => {
+      throw new Error("ECONNREFUSED");
+    });
+    const r = await probeStoredKey(SPEC, DEAD, 2000, fetchImpl);
+    expect(r.verdict).toBe("unreachable");
+    expect(r.status).toBeUndefined();
+  });
+
+  test("a hung issuer → timeout at the bound, NOT refused — the probe settles", async () => {
+    const { fetchImpl } = fakeFetch(
+      (_u, init) =>
+        new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener("abort", () =>
+            reject(new DOMException("The operation was aborted.", "AbortError"))
+          );
+        })
+    );
+    const started = Date.now();
+    // Keep-alive for the abort-only-wait trap above; cleared in finally.
+    const keepAlive = setInterval(() => {}, 1000);
+    try {
+      const settled = await settleWithin(probeStoredKey(SPEC, DEAD, 600, fetchImpl), 5000);
+      expect(settled.status).toBe("fulfilled"); // red BY NAME if the probe never settles
+      if (settled.status !== "fulfilled") return;
+      const r = settled.value as Awaited<ReturnType<typeof probeStoredKey>>;
+      expect(r.verdict).toBe("timeout");
+      expect(Date.now() - started).toBeLessThan(5000);
+      expect(r.status).toBeUndefined();
+    } finally {
+      clearInterval(keepAlive);
+    }
+  });
+
+  test("the x-api-key auth shape sends no Bearer", async () => {
+    const spec: KeyProbeSpec = {
+      name: "X_API",
+      url: "https://example.invalid/auth",
+      auth: "x-api-key",
+    };
+    const { fetchImpl, calls } = fakeFetch(() => okJson());
+    await probeStoredKey(spec, "k", 2000, fetchImpl);
+    expect((calls[0].init?.headers as Record<string, string>)["x-api-key"]).toBe("k");
+    expect((calls[0].init?.headers as Record<string, string>).authorization).toBeUndefined();
+  });
+});
+
+describe("#1963 (C) — the start hook and the /health field", () => {
+  test("NOT armed → no fetch at all, and /health carries NO field (not measured ≠ all keys fine)", async () => {
+    const { fetchImpl, calls } = fakeFetch(() => refused());
+    startStoredKeyProbe(
+      { OPENROUTER_API_KEY: DEAD } as NodeJS.ProcessEnv, // the switch is absent
+      fetchImpl
+    );
+    await new Promise((r) => setTimeout(r, 50));
+    expect(calls).toHaveLength(0);
+    expect(storedKeyProbeHealth()).toEqual({});
+  });
+
+  test("armed → the refused key is published with its status and fingerprint, and the line is written", async () => {
+    const { fetchImpl, calls } = fakeFetch(() => refused());
+    const stderr: string[] = [];
+    const realWrite = process.stderr.write;
+    process.stderr.write = ((chunk: unknown) => {
+      stderr.push(String(chunk));
+      return true;
+    }) as typeof process.stderr.write;
+    try {
+      startStoredKeyProbe(
+        { CLAUDISH_STORED_KEY_PROBE: "1", OPENROUTER_API_KEY: DEAD } as NodeJS.ProcessEnv,
+        fetchImpl
+      );
+      // Fire-and-forget: the start did not wait. Poll the snapshot, bounded.
+      const deadline = Date.now() + 3000;
+      while (storedKeyProbeHealth().storedKeyProbe?.keys.length !== 1 && Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 10));
+      }
+      const health = storedKeyProbeHealth();
+      expect(health.storedKeyProbe?.enabled).toBe(true);
+      expect(health.storedKeyProbe?.keys).toHaveLength(1);
+      expect(health.storedKeyProbe?.keys[0]).toMatchObject({
+        name: "OPENROUTER_API_KEY",
+        verdict: "refused",
+        status: 401,
+        fingerprint: keyFingerprint(DEAD),
+      });
+      expect(calls).toHaveLength(1);
+      // The serialized field must not carry the key anywhere.
+      expect(JSON.stringify(health)).not.toContain(DEAD);
+      expect(stderr.join("")).toContain(`${KEY_PROBE_PREFIX} OPENROUTER_API_KEY: refused HTTP 401`);
+      expect(stderr.join("")).not.toContain(DEAD);
+    } finally {
+      process.stderr.write = realWrite;
+    }
+  });
+
+  test("armed but nothing probeable present → enabled with an empty list, zero fetch", async () => {
+    const { fetchImpl, calls } = fakeFetch(() => okJson());
+    startStoredKeyProbe({ CLAUDISH_STORED_KEY_PROBE: "1" } as NodeJS.ProcessEnv, fetchImpl);
+    await new Promise((r) => setTimeout(r, 30));
+    expect(calls).toHaveLength(0);
+    expect(storedKeyProbeHealth()).toEqual({ storedKeyProbe: { enabled: true, keys: [] } });
+  });
+
+  test("an issuer that throws inside the probe never takes the start down", async () => {
+    const { fetchImpl } = fakeFetch(() => {
+      throw new Error("socket exploded");
+    });
+    expect(() =>
+      startStoredKeyProbe(
+        { CLAUDISH_STORED_KEY_PROBE: "1", OPENROUTER_API_KEY: DEAD } as NodeJS.ProcessEnv,
+        fetchImpl
+      )
+    ).not.toThrow();
+    const deadline = Date.now() + 3000;
+    while (storedKeyProbeHealth().storedKeyProbe?.keys.length !== 1 && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    expect(storedKeyProbeHealth().storedKeyProbe?.keys[0]?.verdict).toBe("unreachable");
+  });
+
+  test("a second start while one is in flight does not double the egress", async () => {
+    const { fetchImpl, calls } = fakeFetch(
+      () => new Promise<Response>((resolve) => setTimeout(() => resolve(okJson()), 100))
+    );
+    const env = { CLAUDISH_STORED_KEY_PROBE: "1", OPENROUTER_API_KEY: DEAD } as NodeJS.ProcessEnv;
+    startStoredKeyProbe(env, fetchImpl);
+    startStoredKeyProbe(env, fetchImpl);
+    const deadline = Date.now() + 3000;
+    while (storedKeyProbeHealth().storedKeyProbe?.keys.length !== 1 && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    expect(calls).toHaveLength(1);
+  });
+});
+
+// ---- the /health route, on the real proxy ------------------------------------
+
+describe("#1963 (C) — /health on the real proxy", () => {
+  const nativeFetch = globalThis.fetch;
+  let proxy: { port: number; shutdown: () => Promise<void> } | null = null;
+  let restoreFetch: (() => void) | null = null;
+  const savedEnv: Record<string, string | undefined> = {};
+  const KEYS = [
+    "CLAUDISH_STORED_KEY_PROBE",
+    "CLAUDISH_STORED_KEY_PROBE_TIMEOUT_MS",
+    "CLAUDISH_CONFIG_PATH",
+    "OPENROUTER_API_KEY",
+  ];
+
+  beforeEach(() => {
+    for (const k of KEYS) {
+      savedEnv[k] = process.env[k];
+      delete process.env[k];
+    }
+    // A scratch config (#791): this file resolves no path under the home (#1696).
+    process.env.CLAUDISH_CONFIG_PATH = join(
+      tmpdir(),
+      `claudish-keyprobe-health-${process.pid}.json`
+    );
+  });
+
+  afterEach(async () => {
+    if (proxy) {
+      await proxy.shutdown();
+      proxy = null;
+    }
+    restoreFetch?.();
+    restoreFetch = null;
+    for (const k of KEYS) {
+      if (savedEnv[k] === undefined) delete process.env[k];
+      else process.env[k] = savedEnv[k];
+    }
+  });
+
+  const health = async (port: number) => {
+    const res = await nativeFetch(`http://127.0.0.1:${port}/health`, {
+      headers: { connection: "close" },
+    });
+    return (await res.json()) as Record<string, unknown>;
+  };
+
+  test("with the switch OFF, /health carries no storedKeyProbe field and no probe fetch happens", async () => {
+    const { installStubFetch } = await import("../../test-support/stub-fetch.js");
+    const { createProxyServer } = await import("../../proxy-server.js");
+    let probeCalls = 0;
+    restoreFetch = installStubFetch((req) => {
+      if (/^https?:\/\/(127\.0\.0\.1|localhost|\[::1\])(:|\/)/.test(req.url))
+        return nativeFetch(req);
+      if (req.url.includes("/auth/key")) probeCalls += 1;
+      return new Response("{}", { status: 503, headers: { "content-type": "application/json" } });
+    });
+    process.env.OPENROUTER_API_KEY = DEAD; // present, but the switch is off
+    proxy = await createProxyServer(0, undefined, undefined, false, undefined, undefined, {
+      quiet: true,
+    });
+    const body = await health(proxy.port);
+    expect(body.status).toBeDefined();
+    expect("storedKeyProbe" in body).toBe(false);
+    expect(probeCalls).toBe(0);
+  });
+
+  test("with the switch ON, an armed start publishes the refused key's verdict on /health", async () => {
+    const { installStubFetch } = await import("../../test-support/stub-fetch.js");
+    const { createProxyServer } = await import("../../proxy-server.js");
+    const probeCalls: string[] = [];
+    restoreFetch = installStubFetch((req) => {
+      if (/^https?:\/\/(127\.0\.0\.1|localhost|\[::1\])(:|\/)/.test(req.url))
+        return nativeFetch(req);
+      if (req.url.includes("/auth/key")) {
+        probeCalls.push(req.url);
+        return refused();
+      }
+      return new Response("{}", { status: 503, headers: { "content-type": "application/json" } });
+    });
+    process.env.OPENROUTER_API_KEY = DEAD;
+    process.env.CLAUDISH_STORED_KEY_PROBE = "1";
+    proxy = await createProxyServer(0, undefined, undefined, false, undefined, undefined, {
+      quiet: true,
+    });
+    // The container's start calls the hook AFTER createProxyServer resolves —
+    // same gesture here (standalone-proxy.ts owns it in production).
+    startStoredKeyProbe();
+    const deadline = Date.now() + 4000;
+    let body: Record<string, unknown> = {};
+    while (Date.now() < deadline) {
+      body = await health(proxy.port);
+      const field = body.storedKeyProbe as { keys?: unknown[] } | undefined;
+      if (field && (field.keys?.length ?? 0) > 0) break;
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    const field = body.storedKeyProbe as {
+      enabled: boolean;
+      keys: { name: string; verdict: string; status: number; fingerprint: string }[];
+    };
+    expect(field.enabled).toBe(true);
+    expect(field.keys).toHaveLength(1);
+    expect(field.keys[0]).toMatchObject({
+      name: "OPENROUTER_API_KEY",
+      verdict: "refused",
+      status: 401,
+      fingerprint: keyFingerprint(DEAD),
+    });
+    expect(probeCalls).toEqual(["https://openrouter.ai/api/v1/auth/key"]);
+    expect(JSON.stringify(body)).not.toContain(DEAD);
+  });
+});
