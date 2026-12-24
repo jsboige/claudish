@@ -28,6 +28,10 @@
  *      fires, and "" becomes a live value (Number("") === 0 turned the
  *      overflow floor OFF; the catalog URL chain fetched ""). Reads of those
  *      names must treat "" as unset at the site.
+ *   4. compose → itself (#1956 review): a line that interpolates reads the
+ *      variable it sets. `A=${B:-}` passes directions 1 and 2 — A is injected,
+ *      A is read — while the value the operator writes under A goes nowhere
+ *      and B's value silently drives two knobs.
  *
  * Read shapes covered: `.NAME` dot access on `process.env` (or the `env`
  * parameter objects that carry it), `["NAME"]` bracket access with a literal
@@ -87,12 +91,76 @@ const EXEMPT: ReadonlyArray<{ name: string; why: string }> = [
     why: "gates the MCP stdio server (--mcp), a host-side process; no MCP server runs in the proxy container",
   },
   {
+    name: "CLAUDISH_MCP_MODELS_LIST_PATH",
+    why: "#1028 overrides the model-list file of the host-side search_models MCP server (--mcp); the proxy container never reads it",
+  },
+  {
     name: "CLAUDISH_CATALOG_TTL_HOURS",
     why: "launcher cache-warm CLI knob; the proxy reads CLAUDISH_CATALOG_URL, not the warm TTL",
   },
   {
-    name: "CLAUDISH_CONFIG_PATH",
-    why: "#791 host-side (CLI/test) override of the config file location; the container's path is fixed by the compose bind mount (~/.claudish/config.json), and the fleet state is unset — never a proxy-container knob",
+    name: "CLAUDISH_CONFIG",
+    why: "#791 host-side (CLI/test) override of the config file location — v15 renamed main's CLAUDISH_CONFIG_PATH to CLAUDISH_CONFIG (config-override.ts); the container's path is fixed by the compose bind mount (~/.claudish/config.json), and the fleet state is unset — never a proxy-container knob",
+  },
+  {
+    name: "CLAUDISH_DEBUG",
+    why: "MCP stdio server debug knob (mcp-server.ts) — the MCP server is a host-side process; no MCP server runs in the proxy container",
+  },
+  {
+    name: "CLAUDISH_HERDR",
+    why: "host-side herdr front-end (herdr/front-end.ts) — the container serves no TUI front-end",
+  },
+  {
+    name: "CLAUDISH_HERDR_TITLE",
+    why: "host-side view CLI title (view/view-cli.ts) — same family as CLAUDISH_HERDR",
+  },
+  {
+    name: "CLAUDISH_THEME",
+    why: "host-side theme mode (theme/theme-mode.ts) — the container serves no TUI",
+  },
+  {
+    name: "CLAUDISH_PICKER",
+    why: "host-side model selector (model-selector.ts) — the container serves no picker",
+  },
+  {
+    name: "CLAUDISH_MAGMUX_VERSION_TIMEOUT_MS",
+    why: "host-side pane launcher (pane/pane-launch.ts) — no pane runs in the container",
+  },
+  {
+    name: "CLAUDISH_LAUNCHER_PID",
+    why: "MCP parent-session bookkeeping (mcp-session/parent-session.ts) — host-side",
+  },
+  {
+    name: "CLAUDISH_LAUNCHER_PPID",
+    why: "MCP parent-session bookkeeping (mcp-session/parent-session.ts) — host-side",
+  },
+  {
+    name: "CLAUDISH_SESSIONS_DIR",
+    why: "MCP session directory (mcp-session/home-dir.ts) — host-side sessions, not the container's",
+  },
+  {
+    name: "CLAUDISH_PRO_ON_ULTRACODE",
+    why: "CLI-side flag (cli.ts) — a host-side gesture, never a proxy-container knob",
+  },
+  {
+    name: "CLAUDISH_RECOVERY",
+    why: "recovery-contract black-box harness (recovery-contract/child-proxy-run.ts) — a test harness that sets the flag for its own child proxy, not a proxy knob",
+  },
+  {
+    name: "CLAUDISH_ACCOUNTS_FAULT",
+    why: "accounts fault-injection fixture (handlers/test-helpers/composed-handler-accounts-2a.ts) — test-only",
+  },
+  {
+    name: "CLAUDISH_TEST_UPSTREAM",
+    why: "test-only upstream override (auth/accounts/*.test-helper.ts, handlers/test-helpers/*) — the suites point the proxy at a fake upstream",
+  },
+  {
+    name: "CLAUDISH_GUARD_RUN_HOME",
+    why: "test harness preload (test-preload.ts) — the run-home proof, never a proxy knob",
+  },
+  {
+    name: "CLAUDISH_STRICT_WALL_CLOCK_MS",
+    why: "strict test runner knob (test-support/strict-runner.ts) — a harness bound, not a proxy knob",
   },
   { name: "CLAUDISH_TEST_ENV_ALLOW", why: "test harness gate (test-support/env-gate.ts)" },
   { name: "CLAUDISH_TEST_ENV_STRICT", why: "test harness gate (test-support/env-gate.ts)" },
@@ -126,6 +194,11 @@ const ENDPOINT_BUDGET_FAMILY_RE = /^CLAUDISH_ENDPOINT_(?:TOKEN_BUDGET|BIG_LIMIT)
 const PAYG_VAULT_NAMES: ReadonlySet<string> = new Set([
   "CLAUDISH_ANTHROPIC_PAYG_KEY",
   "CLAUDISH_OPENAI_PAYG_KEY",
+  // 01/12: a PAYG key dedicated to one consumer repo (CoursIA).
+  "CLAUDISH_ANTHROPIC_PAYG_COURSIA_KEY",
+  // 03/12 #1351: the voltron-harness inbound key (hub only, not PAYG credit)
+  // — same vault mechanics, same single reader.
+  "CLAUDISH_VOLTRON_KEY",
 ]);
 
 /** Recursively collect non-test .ts files under packages/cli/src. */
@@ -216,6 +289,32 @@ export function composeEnvNames(composeText: string): Set<string> {
     names.add(m[1]);
   }
   return names;
+}
+
+/** A compose environment line whose value comes from another variable. */
+// biome-ignore lint/suspicious/noExportsInTest: shared scan library, imported by src/fork/session-budget.ts and sibling suites
+export interface CrossedLine {
+  name: string;
+  reads: string;
+}
+
+/**
+ * Direction 4 verdict. Every `NAME=` line of the file counts, not only the
+ * CLAUDISH_* ones: the provider keys cross the same way. The name compared is
+ * the first one interpolated — a fallback nested behind it (`${A:-${B:-}}`) is
+ * a chain, not a cross. A line without `${` (`NODE_ENV=production`) is a
+ * literal and reads nothing.
+ */
+// biome-ignore lint/suspicious/noExportsInTest: shared scan library, imported by src/fork/session-budget.ts and sibling suites
+export function composeEnvLines(composeText: string): { lines: number; crossed: CrossedLine[] } {
+  let lines = 0;
+  const crossed: CrossedLine[] = [];
+  for (const m of composeText.matchAll(/^\s*- ["']?([A-Z][A-Z0-9_]*)=(.*)$/gm)) {
+    lines++;
+    const reads = m[2].match(/\$\{([A-Za-z_][A-Za-z0-9_]*)/)?.[1];
+    if (reads !== undefined && reads !== m[1]) crossed.push({ name: m[1], reads });
+  }
+  return { lines, crossed };
 }
 
 /**
@@ -458,14 +557,18 @@ describe("#310 compose env coverage (all CLAUDISH_*)", () => {
 
   test("the 06/11 PAYG vault literals are pinned and only live while the ${VAR} resolver is", () => {
     // Same two-direction pin as the #654 family above: (1) the detector sees
-    // the generic ${VAR} apiKey resolver; (2) the two deployment literals
-    // stay in compose (without the interpolation line the value never reaches
-    // the container — #310's whole failure mode) and are counted as read.
+    // the generic ${VAR} apiKey resolver; (2) EVERY vault literal stays in
+    // compose (without the interpolation line the value never reaches the
+    // container — #310's whole failure mode) and is counted as read. The loop
+    // runs over PAYG_VAULT_NAMES itself, so a name added to the set is pinned
+    // the moment it is added — a hand-written list once left the 01/12 CoursIA
+    // key out of both checks.
     expect(scan.dynamicApiKeyExpansion).toBe(true);
-    expect(composeNames.has("CLAUDISH_ANTHROPIC_PAYG_KEY")).toBe(true);
-    expect(composeNames.has("CLAUDISH_OPENAI_PAYG_KEY")).toBe(true);
-    expect(deadComposeEntries(scan, composeNames)).not.toContain("CLAUDISH_ANTHROPIC_PAYG_KEY");
-    expect(deadComposeEntries(scan, composeNames)).not.toContain("CLAUDISH_OPENAI_PAYG_KEY");
+    expect(PAYG_VAULT_NAMES.size).toBeGreaterThanOrEqual(3);
+    const notInCompose = [...PAYG_VAULT_NAMES].filter((n) => !composeNames.has(n));
+    expect(notInCompose).toEqual([]);
+    const dead = new Set(deadComposeEntries(scan, composeNames));
+    expect([...PAYG_VAULT_NAMES].filter((n) => dead.has(n))).toEqual([]);
     // The allowance is keyed to the live resolver read: kill the read and the
     // literals are dead again — the allowance can never outlive its code.
     const noResolver = scanSources([{ path: "synthetic-none.ts", text: "const x = 1;\n" }]);
@@ -495,35 +598,91 @@ describe("#310 compose env coverage (all CLAUDISH_*)", () => {
     expect(synthetic.staticReads.has("CLAUDISH_BRACKET_FIXTURE")).toBe(true);
   });
 
-  // LANDING BLOCKER (main-forward sync): v14's tree and main's docker-compose.yml diverge on the env surface — measured gaps below need fleet reconciliation, not a silent green.
-  test.skip("every env name the code reads is injected or exempted (#310 AC1)", () => {
+  test("every env name the code reads is injected or exempted (#310 AC1)", () => {
     const gaps = coverageGaps(scan, composeNames);
-    expect(gaps).toEqual([]);
+    // The message goes in expect()'s 2nd arg — measured on bun 1.3.13, a 2nd
+    // toEqual argument is never printed, so this diagnostic lived nowhere until
+    // #310's CR moved it here.
+    const detail = gaps.map((g) => {
+      const where = scan.staticReads.get(g) ?? ["(dynamic role-family read)"];
+      const exempt = EXEMPT.find((e) => e.name === g);
+      return `  ${g} — read at ${where.join(", ")}${exempt ? ` (exempt: ${exempt.why})` : ""}`;
+    });
+    expect(
+      gaps,
+      `names read in code but absent from docker-compose.yml environment:\n${detail.join("\n")}\n(the env file only interpolates — these never reach a container; add them to compose or to EXEMPT with a reason)`
+    ).toEqual([]);
   });
 
-  // LANDING BLOCKER: same divergence, direction 2 — note at least one verdict (CLAUDISH_GLM_THINKING) contradicts a live read in openai-request-to-anthropic.ts, so the scan scope itself needs v14 retuning.
-  test.skip("every CLAUDISH_* compose entry is read by the code (no dead knobs)", () => {
+  test("every CLAUDISH_* compose entry is read by the code (no dead knobs)", () => {
     const dead = deadComposeEntries(scan, composeNames);
-    expect(dead).toEqual([]);
+    expect(
+      dead,
+      "compose entries the code never reads (renamed knob? stale line?):\n  " + dead.join("\n  ")
+    ).toEqual([]);
   });
 
-  // LANDING BLOCKER: CLAUDISH_CONFIG_PATH is main's #894 name; v14 reads CLAUDISH_CONFIG.
-  test.skip("no stale exemptions — every EXEMPT name is still read somewhere", () => {
+  test("every compose line reads the variable it sets (no crossed line)", () => {
+    const { lines, crossed } = composeEnvLines(composeText);
+    // Parser alive: it sees at least every name the CLAUDISH_* parser sees.
+    expect(lines).toBeGreaterThanOrEqual(composeNames.size);
+    expect(
+      crossed,
+      "compose lines fed by another variable — the operator's value for the name never arrives:\n" +
+        crossed.map((c) => `  ${c.name}=\${${c.reads}…}`).join("\n")
+    ).toEqual([]);
+  });
+
+  test("positive control (mutation): a crossed line is named, a literal and a nested fallback are not", () => {
+    // The real compose with one line fed by its neighbour: the copy-paste slip
+    // directions 1 and 2 both accept.
+    const slipped = composeText.replace(
+      "- CLAUDISH_OLD_REASONING_TRIM_SESSIONS=${CLAUDISH_OLD_REASONING_TRIM_SESSIONS:-}",
+      "- CLAUDISH_OLD_REASONING_TRIM_SESSIONS=${CLAUDISH_OLD_REASONING_TRIM_MODELS:-}"
+    );
+    expect(slipped).not.toBe(composeText);
+    expect(composeEnvLines(slipped).crossed).toEqual([
+      { name: "CLAUDISH_OLD_REASONING_TRIM_SESSIONS", reads: "CLAUDISH_OLD_REASONING_TRIM_MODELS" },
+    ]);
+    expect(coverageGaps(scan, composeEnvNames(slipped))).toEqual([]);
+    expect(deadComposeEntries(scan, composeEnvNames(slipped))).toEqual([]);
+
+    const shapes = [
+      "      - NODE_ENV=production",
+      "      - A_KEY=${A_KEY:-${B_KEY:-}}",
+      '      - "C_KEY=${C_KEY-}"',
+      '      - "D_KEY=${E_KEY-}"',
+      "      # - F_KEY=${G_KEY:-}",
+    ].join("\n");
+    expect(composeEnvLines(shapes)).toEqual({
+      lines: 4,
+      crossed: [{ name: "D_KEY", reads: "E_KEY" }],
+    });
+  });
+
+  test("no stale exemptions — every EXEMPT name is still read somewhere", () => {
     // An exemption that no longer corresponds to a read is how a future gap
     // hides: the name would be skipped forever for a reason that no longer
     // exists. Each must anchor to a live read.
     const stale = EXEMPT.filter((e) => !scan.staticReads.has(e.name));
-    expect(stale.map((e) => e.name)).toEqual([]);
+    expect(
+      stale.map((e) => e.name),
+      "exemptions whose read disappeared (rename? deletion?) — remove them:\n" +
+        stale.map((e) => `  ${e.name} — ${e.why}`).join("\n")
+    ).toEqual([]);
   });
 
-  // LANDING BLOCKER: CLAUDISH_CATALOG_URL ?? chain lives in v14's catalog-client.ts with a different default-RHS shape.
-  test.skip("empty-string safety: no compose-injected name is read with `?? <non-empty>` (#310 review)", () => {
+  test("empty-string safety: no compose-injected name is read with `?? <non-empty>` (#310 review)", () => {
     // compose injects every listed name as "" — for those names "" must behave
     // like unset, and `?? nonEmpty` is the one read shape where it does not.
     // First real catch (pre-fix tree, this PR): openrouter.ts:21
     // CLAUDISH_CATALOG_URL ?? FIREBASE_CATALOG_URL ?? "https://…cloudfunctions…".
     const traps = emptyUnsafeNullishReads(files, composeNames);
-    expect(traps).toEqual([]);
+    expect(
+      traps,
+      'compose injects these names as "" — a ?? whose effective RHS is not "" makes "" a live value:\n' +
+        traps.map((t) => `  ${t.name} — ?? ${t.rhs} (${t.where})`).join("\n")
+    ).toEqual([]);
   });
 
   test("positive control: the empty-string trap detector fires on the pre-fix openrouter shape", () => {

@@ -161,19 +161,11 @@ services:
       # sidecar machine, set these in the per-machine .env:
       #   CLAUDISH_RELAY_UPSTREAM — hub URL (LAN http://192.168.0.50:3000, WAN https://models.myia.io)
       #   CLAUDISH_RELAY_COMPRESS — 1 on a WAN upstream only
-      #   CLAUDISH_NO_ANTHROPIC   — 1 on every machine except ai-01 (leak-policy backstop)
       #   CLAUDISH_RELAY_HEADER_TIMEOUT_MS — relay header budget (#320); empty = the
       #     360s hub-contract default, NEVER 0 (Number("") trap, #310 review)
-      #   CLAUDISH_RELAY_HEARTBEAT_TIMEOUT_MS — /health liveness budget; empty = the
-      #     4s LAN default. Raise it on a WAN upstream (measured 2026-10-27: a 4s
-      #     bound flapped po-2027 every ~5-8 min against an edge answering in 1-18s
-      #     and served 102 responses off-hub). Range 2s-9s; the max must stay under
-      #     the 10s tick. A recreate is needed (#310): the env is fixed at create.
       - CLAUDISH_RELAY_UPSTREAM=${CLAUDISH_RELAY_UPSTREAM:-}
       - CLAUDISH_RELAY_COMPRESS=${CLAUDISH_RELAY_COMPRESS:-}
       - CLAUDISH_RELAY_HEADER_TIMEOUT_MS=${CLAUDISH_RELAY_HEADER_TIMEOUT_MS:-}
-      - CLAUDISH_RELAY_HEARTBEAT_TIMEOUT_MS=${CLAUDISH_RELAY_HEARTBEAT_TIMEOUT_MS:-}
-      - CLAUDISH_NO_ANTHROPIC=${CLAUDISH_NO_ANTHROPIC:-}
       # Canonical fleet id (e.g. myia-po-2024), written into the sidecar .env by
       # `install-sidecar.ps1 -Machine`. Attached to THIS process's own liveness
       # probe (relay deepProbe) so hub attribution files it as the machine's
@@ -183,10 +175,8 @@ services:
       # interpolates: a name absent from this list never reaches the container.
       - CLAUDISH_MACHINE=${CLAUDISH_MACHINE:-}
       # Writable home for the model-catalog disk cache (volume declared below).
-      # The default points INSIDE the container on purpose: ~/.claudish is the
-      # read-only config bind, so leaving it empty would restore the
-      # `cache write skipped (EROFS)` the volume exists to fix.
-      - CLAUDISH_MODEL_CACHE_PATH=${CLAUDISH_MODEL_CACHE_PATH:-/var/cache/claudish/all-models.json}
+      # v15 pins the cache path in code (providers/all-models-cache.ts) — the
+      # override knob (#310) is not ported yet, so it is not declared here.
       # #651 — durable home for the LEARNED context caps. In memory they died
       # with every recreate, reopening the band between the engine's real window
       # and the reported floor until a refusal re-taught them (measured 24/10 on
@@ -232,10 +222,7 @@ services:
       # name here it enters the container only at a recreate.
       - CLAUDISH_NATIVE_HEADER_NAMES_LOG=${CLAUDISH_NATIVE_HEADER_NAMES_LOG:-}
       # v27 (#587 instrument gap) — one `[Health] hit peer=… machine=…` line per
-      # /health arrival, so a missed sidecar heartbeat can be split into "never
-      # arrived" vs "arrived, answered slowly". Only an explicit "0" silences
-      # it; empty = marker on (~6 lines/min at a 10 s probe cadence).
-      - CLAUDISH_HEALTH_ARRIVAL_LOG=${CLAUDISH_HEALTH_ARRIVAL_LOG:-}
+      # /health arrival: NOT PORTED to v15 (no reader in the tree yet).
       # Budget failover (fork extension). All empty → inert: no routing change,
       # no notice, zero added bytes. Belongs on the machine that actually CALLS
       # the models. That is the hub most of the time, but a sidecar calls them
@@ -384,10 +371,9 @@ services:
       # and surfaces the provider's own 400 instead of a labeled local refusal).
       # Empty = census ON. Read-per-request.
       - CLAUDISH_CONTEXT_ADMISSION=${CLAUDISH_CONTEXT_ADMISSION:-}
-      # #772 — frame-coherence kill switch: "0" relays every SSE frame exactly as
-      # the upstream sent it (no event/type repair). Empty = repair ON. Read once
-      # per stream, i.e. per request.
-      - CLAUDISH_FRAME_COHERENCE=${CLAUDISH_FRAME_COHERENCE:-}
+      # #772 — frame-coherence kill switch: NOT PORTED to v15 (the repair itself
+      # is not wired on this base — handlers/shared/stream-parsers/frame-coherence.ts
+      # has no call site yet), so the knob is not declared here.
       # #886 — Codex session-affinity kill switch: "0" restores the pre-#886
       # wire on the cx@ lane (a fresh x-session-id per request, no session-id
       # header, no prompt_cache_key). Empty = affinity ON. Read per request.
@@ -430,12 +416,8 @@ services:
       - CLAUDISH_UPSTREAM_COMPRESS=${CLAUDISH_UPSTREAM_COMPRESS:-}
       - CLAUDISH_UPSTREAM_COMPRESS_MIN_BYTES=${CLAUDISH_UPSTREAM_COMPRESS_MIN_BYTES:-}
       - CLAUDISH_STALL_THRESHOLD_MS=${CLAUDISH_STALL_THRESHOLD_MS:-}
-      # #630 — bound on the proxy's graceful shutdown (ms), the complement of
-      # stop_grace_period above: how long shutdown() waits for consumable work
-      # (a request fully received whose response is still being written) before
-      # cutting. Read once per shutdown; must stay under stop_grace_period or
-      # the runtime kill answers first. Empty = 30000.
-      - CLAUDISH_SHUTDOWN_GRACE_MS=${CLAUDISH_SHUTDOWN_GRACE_MS:-}
+      # #630 — bound on the proxy's graceful shutdown (ms): NOT PORTED to v15
+      # (the shutdown path pins its own bound), so the knob is not declared here.
       # #1209 (2/2) — boot capability probe: does THIS runtime surface a
       # stream:false client's departure before the first write? Published as
       # /health clientGoneDetect (bun 1.3.14: no — the cancellation is inert
@@ -464,10 +446,10 @@ services:
       - CLAUDISH_SWAP_ADVISOR_LOG=${CLAUDISH_SWAP_ADVISOR_LOG:-}
       - CLAUDISH_SWAP_ADVISOR_DUMP=${CLAUDISH_SWAP_ADVISOR_DUMP:-}
       # Qwen reasons by default and bills on output. disabled (default) |
-      # passthrough | budget:<n>. Re-read per request: flip without a restart.
-      - CLAUDISH_QWEN_THINKING=${CLAUDISH_QWEN_THINKING:-}
-      # GLM thinking switch: passthrough (default) | disabled.
-      - CLAUDISH_GLM_THINKING=${CLAUDISH_GLM_THINKING:-}
+      # passthrough | budget:<n>. NOT PORTED to v15 (the dialect pins its own
+      # policy), so the knob is not declared here.
+      # GLM thinking switch: passthrough (default) | disabled. NOT PORTED to
+      # v15, same reason.
       # #1877 old-reasoning trim, OFF by default, re-read per request:
       # <share>:<keep> (example 0.15:8 — the hub's ids state a 1 000 000-token
       # window and clients there compact near 300 k, so a share of 0.7 would
@@ -484,8 +466,8 @@ services:
       - CLAUDISH_GLM54_EFFORT=${CLAUDISH_GLM54_EFFORT:-medium}
       # MiniMax honors the client's thinking value exactly (CC sends disabled
       # for haiku/subagents). passthrough (default) | disabled | forced[:<n>].
-      # Re-read per request: flip without a restart.
-      - CLAUDISH_MINIMAX_THINKING=${CLAUDISH_MINIMAX_THINKING:-}
+      # NOT PORTED to v15 (the dialect pins its own policy), so the knob is not
+      # declared here.
       # DeepSeek reasons by default and PAYG bills on output tokens.
       # passthrough (default) | disabled. Re-read per request.
       - CLAUDISH_DEEPSEEK_THINKING=${CLAUDISH_DEEPSEEK_THINKING:-}
@@ -500,6 +482,55 @@ services:
       # the values reach the process at all (the env file only interpolates).
       - CLAUDISH_ANTHROPIC_PAYG_KEY=${CLAUDISH_ANTHROPIC_PAYG_KEY:-}
       - CLAUDISH_OPENAI_PAYG_KEY=${CLAUDISH_OPENAI_PAYG_KEY:-}
+      # 01/12: a PAYG key dedicated to one consumer repo (CoursIA), so its
+      # spend reads apart on the Anthropic console. Same vault rules: expanded
+      # by the anthropic-payg-coursia@ customEndpoint, reached only through a
+      # scoped inboundKey whose allowModels names that endpoint explicitly.
+      - CLAUDISH_ANTHROPIC_PAYG_COURSIA_KEY=${CLAUDISH_ANTHROPIC_PAYG_COURSIA_KEY:-}
+      # 03/12 #1351: the inbound key of the voltron-harness customEndpoint
+      # (hub only). NOT PAYG credit — it authenticates the Voltron service's
+      # callers; same vault mechanics because config.json apiKey ${VAR}
+      # expansion is the only reader. Addressable-only: no role or cascade
+      # step may reference it.
+      - CLAUDISH_VOLTRON_KEY=${CLAUDISH_VOLTRON_KEY:-}
+      # #1959 — the v15-only env surface, reconciled by the compose-env-coverage
+      # suite (packages/cli/src/test-support/compose-env-coverage.test.ts): every
+      # name below is read by the proxy process (or by a module the proxy
+      # imports), so the compose must carry it — the env file only interpolates.
+      # Each name is empty by default (${VAR:-}) and the suite's empty-string
+      # safety check proves "" behaves as "unset" at every read site.
+      # Served-model acceptance (handlers/composed-handler.ts, #1128).
+      - CLAUDISH_ACCEPT_SERVED_MODEL=${CLAUDISH_ACCEPT_SERVED_MODEL:-}
+      # Accounts pool (auth/accounts/* — read by handlers/composed-handler.ts).
+      - CLAUDISH_ACCOUNTS_DIR=${CLAUDISH_ACCOUNTS_DIR:-}
+      - CLAUDISH_ACCOUNT_STORE=${CLAUDISH_ACCOUNT_STORE:-}
+      - CLAUDISH_ACCOUNTS_LOG=${CLAUDISH_ACCOUNTS_LOG:-}
+      - CLAUDISH_ALLOWANCE_LEDGER=${CLAUDISH_ALLOWANCE_LEDGER:-}
+      # Permission-classifier passthrough (classifier-passthrough.ts).
+      - CLAUDISH_CLASSIFIER_DEBUG=${CLAUDISH_CLASSIFIER_DEBUG:-}
+      - CLAUDISH_CLASSIFIER_MODEL=${CLAUDISH_CLASSIFIER_MODEL:-}
+      - CLAUDISH_CLASSIFIER_PROVIDER=${CLAUDISH_CLASSIFIER_PROVIDER:-}
+      # Catalog surface (providers/catalog-*, providers/dynamic-models-catalog-store.ts).
+      - CLAUDISH_DISABLE_BUNDLED_LIST=${CLAUDISH_DISABLE_BUNDLED_LIST:-}
+      - CLAUDISH_DISABLE_CATALOG_WARM=${CLAUDISH_DISABLE_CATALOG_WARM:-}
+      - CLAUDISH_DYNAMIC_CATALOG_DIR=${CLAUDISH_DYNAMIC_CATALOG_DIR:-}
+      - CLAUDISH_DYNAMIC_CATALOG_KEY=${CLAUDISH_DYNAMIC_CATALOG_KEY:-}
+      - CLAUDISH_PLANS_URL=${CLAUDISH_PLANS_URL:-}
+      - CLAUDISH_PROBE_MODELS_URL=${CLAUDISH_PROBE_MODELS_URL:-}
+      # Credential sources (auth/credentials/*, providers/keychain.ts, providers/onepassword.ts).
+      - CLAUDISH_DISABLE_KEYCHAIN=${CLAUDISH_DISABLE_KEYCHAIN:-}
+      - CLAUDISH_DISABLE_OP=${CLAUDISH_DISABLE_OP:-}
+      - CLAUDISH_KEYCHAIN_FILE=${CLAUDISH_KEYCHAIN_FILE:-}
+      - CLAUDISH_NO_OP_HANDSHAKE_LOCK=${CLAUDISH_NO_OP_HANDSHAKE_LOCK:-}
+      - CLAUDISH_OP_LOCK_TRACE=${CLAUDISH_OP_LOCK_TRACE:-}
+      # Local model discovery (providers/lmstudio-devices.ts).
+      - CLAUDISH_LMS_BIN=${CLAUDISH_LMS_BIN:-}
+      # Session token files (session/token-file.ts — read by proxy-server.ts).
+      - CLAUDISH_TOKEN_FILE=${CLAUDISH_TOKEN_FILE:-}
+      - CLAUDISH_PUBLISHED_TOKEN_FILE=${CLAUDISH_PUBLISHED_TOKEN_FILE:-}
+      # Startup trace (startup-trace.ts, imported by index.ts and the proxy's
+      # credential path).
+      - CLAUDISH_STARTUP_TRACE=${CLAUDISH_STARTUP_TRACE:-}
     command: ["--port", "3000", "--host", "0.0.0.0"]
     healthcheck:
       # #1263 — LIVENESS, not "serving". `/health` answers 503
