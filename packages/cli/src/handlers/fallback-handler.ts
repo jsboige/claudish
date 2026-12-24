@@ -51,13 +51,22 @@ export interface FallbackCandidate {
   handler: ModelHandler;
 }
 
+export interface FallbackHandlerOptions {
+  /** Clock for the #1982 primary-retry period (tests inject; production = Date.now). */
+  now?: () => number;
+}
+
 export class FallbackHandler implements ModelHandler {
   private candidates: FallbackCandidate[];
   /** Index of the last provider that successfully handled a request. */
   private lastSuccessIndex = 0;
+  /** Clock reading when that preference was last taken (#1982 expiry anchor). */
+  private lastSuccessAt = 0;
+  private readonly now: () => number;
 
-  constructor(candidates: FallbackCandidate[]) {
+  constructor(candidates: FallbackCandidate[], opts: FallbackHandlerOptions = {}) {
     this.candidates = candidates;
+    this.now = opts.now ?? Date.now;
   }
 
   // INVARIANT: Each candidate handler (ComposedHandler) must NOT mutate the Hono
@@ -67,7 +76,7 @@ export class FallbackHandler implements ModelHandler {
   // changes to set headers before checking response.ok, this would need revisiting.
   async handle(c: Context, payload: any): Promise<Response> {
     const errors: Array<{ provider: string; status: number; message: string }> = [];
-    const startIndex = this.lastSuccessIndex;
+    const startIndex = this.resolveStartIndex();
     // The first candidate whose credential was rejected. The chain moves past
     // it like any retryable failure; this is kept because its message (log in
     // again, renew the key) is the one a user can act on, so an exhausted chain
@@ -178,7 +187,15 @@ export class FallbackHandler implements ModelHandler {
           // candidate — the sticky preference stays on the local engine, so
           // the next request tries it first again.
           if (response.ok) {
-            if (!busyAdvanced) this.lastSuccessIndex = idx;
+            if (!busyAdvanced) {
+              // #1982 — the period is anchored when the preference is TAKEN (or
+              // moves to another candidate), never renewed by every later success
+              // on the already-preferred candidate: under steady traffic that
+              // would extend it forever and the route would never return to its
+              // first candidate.
+              if (idx !== 0 && startIndex !== idx) this.lastSuccessAt = this.now();
+              this.lastSuccessIndex = idx;
+            }
             if (errors.length > 0) {
               logStderr(`[Fallback] ${name} succeeded after ${errors.length} failed attempt(s)`);
               // Update status bar to show the actual provider used
@@ -343,6 +360,30 @@ export class FallbackHandler implements ModelHandler {
 
     // All providers failed
     return this.formatCombinedError(c, errors, payload.model, firstRejection, busySkipped);
+  }
+
+  /**
+   * #1982 — which candidate this request starts at.
+   *
+   * A preference for a candidate other than the first is a detour taken after
+   * a failure, not a new route: it expires `CLAUDISH_ROUTE_PRIMARY_RETRY_MS`
+   * after it was taken, and the request that finds it expired starts at the
+   * FIRST candidate again. If that one fails, `handle()` advances as usual and
+   * the successor's success takes a fresh preference for one more period.
+   * `0` keeps today's behaviour: the preference never expires.
+   */
+  private resolveStartIndex(): number {
+    const preferred = this.lastSuccessIndex;
+    if (preferred === 0) return 0;
+    const retryMs = readRoutePrimaryRetryMs();
+    if (retryMs <= 0 || this.now() - this.lastSuccessAt < retryMs) return preferred;
+    const preferredName = this.candidates[preferred]?.name ?? `#${preferred}`;
+    const primaryName = this.candidates[0]?.name ?? "#0";
+    logStderr(
+      `[Fallback] returning to ${primaryName} first — preference for ${preferredName} expired after ${retryMs}ms (#1982)`
+    );
+    this.lastSuccessIndex = 0;
+    return 0;
   }
 
   /**
@@ -614,6 +655,22 @@ function parseErrorMessage(body: string): string {
 function queueExpiryWaitText(detail: string | undefined): string | null {
   const match = detail ? /\bwait=(\d+)ms\b/.exec(detail) : null;
   return match ? `${match[1]}ms` : null;
+}
+
+export const ROUTE_PRIMARY_RETRY_DEFAULT_MS = 600_000;
+
+/**
+ * `CLAUDISH_ROUTE_PRIMARY_RETRY_MS` — how long a plain route's preference for
+ * a candidate other than the first survives (#1982). Read per request.
+ * Unset, empty (compose injects the name as `""`) or anything that is not all
+ * digits → the 600000 ms default. `0` = today's behaviour: the preference
+ * never expires. STRICT integer parse (`readStepBusyWaitMs` lesson: `"600s"`
+ * is not 600 seconds).
+ */
+export function readRoutePrimaryRetryMs(env: NodeJS.ProcessEnv = process.env): number {
+  const raw = (env.CLAUDISH_ROUTE_PRIMARY_RETRY_MS || "").trim();
+  if (!/^\d+$/.test(raw)) return ROUTE_PRIMARY_RETRY_DEFAULT_MS;
+  return Number.parseInt(raw, 10);
 }
 
 function truncate(s: string, max: number): string {
