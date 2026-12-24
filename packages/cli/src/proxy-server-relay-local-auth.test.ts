@@ -96,8 +96,8 @@ const nativeFetch = globalThis.fetch;
 let restoreFetch: (() => void) | null = null;
 /** What the OpenRouter hop answers the seat's credential (default: the measured refusal). */
 let hopAnswer: () => Response;
-/** What the hub answers a NOMINAL forward; null = the upstream is unreachable (#622's dead port). */
-let hubAnswer: (() => Response) | null;
+/** What the hub answers a NOMINAL forward; null = the upstream is unreachable (#622's dead port). A handler may return the stub's own native fetch (a refused connect), hence the Promise arm. */
+let hubAnswer: (() => Response | Promise<Response>) | null;
 /** Authorization values the seat presented to the hop — names the credential that was refused. */
 let hopAuth: string[] = [];
 /** Forwards that reached the hub's messages route (the prober's /health is not one). */
@@ -530,6 +530,45 @@ describe("#1963 (A) — the conversion is the relay seat's alone", () => {
     const { result, lines } = await withJournal(() => ask(port));
 
     expect(forwards).toHaveLength(1);
+    expect(hopAuth).toHaveLength(0); // the local pipeline never ran
+    expect(result.status).toBe(401);
+    expect(result.headers.get("retry-after")).toBeNull();
+    expect(result.headers.get("x-claudish-relay-local")).toBeNull();
+    expect(authRefusalLine(lines)).toBeUndefined();
+  });
+
+  test("a FALL-THROUGH forward whose retry the hub answers 401 stays the HUB's answer — (A) converts the local pipeline's answer alone", async () => {
+    // THE STRUCTURAL INVARIANT this pins (and why it is written as an invariant,
+    // not as a mutation): on a relay seat an upstream 401 can reach the caller
+    // from exactly two places — a forward's answer, which RETURNS at the relay
+    // branch above the local-answer mark, or the local pipeline's. Only the
+    // second is (A)'s. The conversion gate therefore carries TWO conjuncts
+    // (typed marker AND local-answer mark). Removing the second is an
+    // EQUIVALENT mutant — measured 24/12 on this seat: 0 fail, on the nominal
+    // forward and on this one — because a forward that answered never bore the
+    // mark in the first place. What this test guarantees, independent of the
+    // gate's wording: a marked 401 coming back on a retried forward is NEVER
+    // relabelled into a local 503 + retry-after (the client would be sent back
+    // to the hub that just refused the credential).
+    let calls = 0;
+    hubAnswer = () => {
+      calls += 1;
+      if (calls === 1) return nativeFetch(new Request(`${RELAY_UPSTREAM}/v1/messages`)); // connect fails
+      return new Response(
+        JSON.stringify({
+          type: "error",
+          error: { type: "authentication_error", message: ISSUER_SENTENCE },
+        }),
+        {
+          status: 401,
+          headers: { "content-type": "application/json", "x-claudish-upstream-auth": "refused" },
+        }
+      );
+    };
+    const port = await spinRelay(true);
+    const { result, lines } = await withJournal(() => ask(port));
+
+    expect(calls).toBe(2); // the #80 retry: first forward refused, second answered
     expect(hopAuth).toHaveLength(0); // the local pipeline never ran
     expect(result.status).toBe(401);
     expect(result.headers.get("retry-after")).toBeNull();
