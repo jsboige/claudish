@@ -33,7 +33,8 @@
  * The #1979 review pins (R1/R2/P5, bottom of this file) instead drive the
  * REAL `ComposedHandler` over `installStubFetch` (#604): a provider's 1302
  * refusal must keep its patient backoff (not become a busy advance), and the
- * LAST attempt must keep the outer cascade step's bound.
+ * LAST attempt must keep the outer cascade step's bound. F1-F3 read that
+ * outer bound again AFTER the route returned.
  */
 
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
@@ -661,5 +662,73 @@ describe("#1979 review pins — a provider's 1302 refusal keeps its own path (re
     // last attempt: the OUTER cascade step's bound, not 0.
     expect(budgets[0]).toBe(50);
     expect(budgets[1]).toBe(OUTER);
+  }, 10_000);
+});
+
+// ── #1980 review follow-up: the `finally` restores the OUTER caller's bound ──
+//
+// P5 reads the bound DURING the last attempt. These read it AFTER the route
+// returned: a cascade step that calls this route marks its own bound on the
+// request, and must find it intact whatever happened inside —
+//
+//   F1  a non-last candidate serves (the common case);
+//   F2  a non-last candidate throws;
+//   F3  every candidate fails (the 502 path, after the loop).
+
+describe("#1973 follow-up — the route leaves an OUTER caller's bound in place", () => {
+  const OUTER = 1234;
+
+  function bench(candidates: ModelHandler[]) {
+    const fh = new FallbackHandler(candidates.map((handler, i) => ({ name: `c${i}`, handler })));
+    const seen: { after?: number } = {};
+    const app = new Hono();
+    app.post("/x", async (c) => {
+      markCascadeStepAttempt(c as unknown as object, OUTER);
+      const r = await fh.handle(c, PAYLOAD);
+      seen.after = cascadeStepBusyWaitMs(c as object);
+      return r;
+    });
+    // Not named `after`: biome reads a call named `after(` as a teardown hook.
+    return { app, outerBound: () => seen.after };
+  }
+
+  const serving = (text: string): ModelHandler => ({
+    handle: async () => okResponse(text),
+    shutdown: async () => {},
+  });
+  const refused = (): Response =>
+    new Response(JSON.stringify({ error: { message: "invalid api key" } }), {
+      status: 401,
+      headers: { "Content-Type": "application/json" },
+    });
+
+  test("F1: a NON-LAST candidate that SERVES under an outer bound leaves it in place", async () => {
+    const { app, outerBound } = bench([serving("from-first"), serving("from-last")]);
+    const r = await app.request("/x", { method: "POST" });
+    expect(await r.text()).toContain("from-first");
+    expect(outerBound()).toBe(OUTER); // neither the route's own bound nor a cleared 0
+  }, 10_000);
+
+  test("F2: a NON-LAST candidate that THROWS under an outer bound leaves it in place", async () => {
+    const throwing: ModelHandler = {
+      handle: async () => {
+        throw new Error("boom");
+      },
+      shutdown: async () => {},
+    };
+    const { app, outerBound } = bench([throwing, serving("from-last")]);
+    const r = await app.request("/x", { method: "POST" });
+    expect(await r.text()).toContain("from-last");
+    expect(outerBound()).toBe(OUTER);
+  }, 10_000);
+
+  test("F3: every candidate fails (502) → the outer bound is still in place", async () => {
+    const { app, outerBound } = bench([
+      { handle: async () => refused(), shutdown: async () => {} },
+      { handle: async () => refused(), shutdown: async () => {} },
+    ]);
+    const r = await app.request("/x", { method: "POST" });
+    expect(r.status).toBe(502);
+    expect(outerBound()).toBe(OUTER);
   }, 10_000);
 });
