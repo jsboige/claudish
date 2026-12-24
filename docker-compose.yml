@@ -477,6 +477,8 @@ services:
       - CLAUDISH_OLD_REASONING_TRIM=${CLAUDISH_OLD_REASONING_TRIM:-}
       # Served-model patterns it applies to (#1751 grammar); unset = glm*,qwen*.
       - CLAUDISH_OLD_REASONING_TRIM_MODELS=${CLAUDISH_OLD_REASONING_TRIM_MODELS:-}
+      # #1955 session ids it applies to, comma-separated; unset or empty = every session.
+      - CLAUDISH_OLD_REASONING_TRIM_SESSIONS=${CLAUDISH_OLD_REASONING_TRIM_SESSIONS:-}
       # GLM 5.4 reasoning_effort pin, sent verbatim: max | high | medium | low,
       # off = no pin. "high" is 5.4's default tier (probe 28/11). Re-read per request.
       - CLAUDISH_GLM54_EFFORT=${CLAUDISH_GLM54_EFFORT:-medium}
