@@ -4,6 +4,9 @@
  *   - a refused key is named BY VARIABLE, with the issuer's status and the
  *     12-hex fingerprint two seats compare;
  *   - a dead network is NOT a dead key ("unreachable"/"timeout", never "refused");
+ *   - an issuer that answers WITHOUT saying anything about the key (a 429, a
+ *     5xx, a redirect) is "inconclusive", never "ok" (review 24/12), and a
+ *     redirect is never followed with the credential;
  *   - the probe is bounded, fire-and-forget after the server listens, and
  *     cannot take a start down;
  *   - /health carries the field ONLY when the probe was armed.
@@ -20,6 +23,7 @@ import {
   KEY_PROBE_PREFIX,
   type KeyProbeSpec,
   __resetStoredKeyProbe,
+  classifyIssuerStatus,
   keyFingerprint,
   keyProbeLine,
   probeStoredKey,
@@ -60,6 +64,8 @@ function fakeFetch(
 const okJson = () => new Response('{"data":{"label":"k"}}', { status: 200 });
 const refused = () =>
   new Response('{"error":{"message":"User not found.","code":401}}', { status: 401 });
+/** A bare status, no body: valid for every status the Response constructor accepts. */
+const bare = (status: number) => new Response(null, { status });
 
 beforeEach(() => __resetStoredKeyProbe());
 afterEach(() => __resetStoredKeyProbe());
@@ -129,20 +135,63 @@ describe("#1963 (C) — one probe", () => {
     expect((calls[0].init?.headers as Record<string, string>).authorization).toBe(`Bearer ${DEAD}`);
   });
 
-  test("401 AND 403 → refused (the measured class), other statuses are not a refusal", async () => {
+  test("401 AND 403 → refused (the measured class), each carrying its status", async () => {
     for (const status of [401, 403]) {
-      const { fetchImpl } = fakeFetch(() => new Response("{}", { status }));
+      const { fetchImpl } = fakeFetch(() => bare(status));
       const r = await probeStoredKey(SPEC, DEAD, 2000, fetchImpl);
       expect(r.verdict).toBe("refused");
       expect(r.status).toBe(status);
     }
-    // A 500 is the ISSUER's state, not a verdict on the key: never "refused".
-    for (const status of [429, 500, 503]) {
-      const { fetchImpl } = fakeFetch(() => new Response("{}", { status }));
+  });
+
+  test("every 2xx is ok — 200, 204, 299 — and the table's edges are where they read", async () => {
+    for (const status of [200, 204, 299]) {
+      const { fetchImpl } = fakeFetch(() => bare(status));
       const r = await probeStoredKey(SPEC, DEAD, 2000, fetchImpl);
-      expect(r.verdict).toBe("ok"); // the endpoint answered: the credential was read
+      expect(r.verdict).toBe("ok");
       expect(r.status).toBe(status);
     }
+    // The table itself, edge by edge (a 1xx cannot be built as a Response).
+    expect(classifyIssuerStatus(199)).toBe("inconclusive");
+    expect(classifyIssuerStatus(300)).toBe("inconclusive");
+    expect(classifyIssuerStatus(399)).toBe("inconclusive");
+    expect(classifyIssuerStatus(400)).toBe("inconclusive");
+    expect(classifyIssuerStatus(499)).toBe("inconclusive");
+    expect(classifyIssuerStatus(599)).toBe("inconclusive");
+  });
+
+  test("an issuer that answers anything else says NOTHING about the key → inconclusive, carrying the status (review 24/12)", async () => {
+    // The review's case: a 429 or a 503 printed `<VAR>: ok HTTP 503`. The
+    // issuer's own state (rate limit, outage), a bad route, a redirect — none
+    // of them is a verdict on the key, and none of them may read "ok".
+    for (const status of [301, 302, 307, 308, 400, 404, 418, 429, 500, 502, 503, 504]) {
+      const { fetchImpl } = fakeFetch(() => bare(status));
+      const r = await probeStoredKey(SPEC, DEAD, 2000, fetchImpl);
+      expect(r.verdict).toBe("inconclusive");
+      expect(r.status).toBe(status);
+      const line = keyProbeLine(r);
+      expect(line).toContain(`OPENROUTER_API_KEY: inconclusive HTTP ${status}`);
+      expect(line).not.toContain(": ok");
+    }
+  });
+
+  test("a redirect is NEVER followed: the credential cannot leave the issuer's origin, and the 3xx is inconclusive", async () => {
+    // On a followed redirect `Authorization` is dropped across origins, but an
+    // `x-api-key` header is not guaranteed to be. `redirect: "manual"` closes
+    // the question at no cost: the 3xx is the answer, and it says nothing.
+    const { fetchImpl, calls } = fakeFetch(
+      () =>
+        new Response(null, {
+          status: 302,
+          headers: { location: "https://other.invalid/collect" },
+        })
+    );
+    const r = await probeStoredKey(SPEC, DEAD, 2000, fetchImpl);
+    expect(calls).toHaveLength(1);
+    expect(calls[0].url).toBe(SPEC.url);
+    expect(calls[0].init?.redirect).toBe("manual");
+    expect(r.verdict).toBe("inconclusive");
+    expect(r.status).toBe(302);
   });
 
   test("a refused key's issuer MESSAGE is never read into the line — the body is dropped", async () => {
@@ -251,6 +300,40 @@ describe("#1963 (C) — the start hook and the /health field", () => {
       expect(JSON.stringify(health)).not.toContain(DEAD);
       expect(stderr.join("")).toContain(`${KEY_PROBE_PREFIX} OPENROUTER_API_KEY: refused HTTP 401`);
       expect(stderr.join("")).not.toContain(DEAD);
+    } finally {
+      process.stderr.write = realWrite;
+    }
+  });
+
+  test("armed, the issuer answers 503 → /health publishes inconclusive WITH the status — never ok (review 24/12)", async () => {
+    const { fetchImpl } = fakeFetch(() => bare(503));
+    const stderr: string[] = [];
+    const realWrite = process.stderr.write;
+    process.stderr.write = ((chunk: unknown) => {
+      stderr.push(String(chunk));
+      return true;
+    }) as typeof process.stderr.write;
+    try {
+      startStoredKeyProbe(
+        { CLAUDISH_STORED_KEY_PROBE: "1", OPENROUTER_API_KEY: DEAD } as NodeJS.ProcessEnv,
+        fetchImpl
+      );
+      const deadline = Date.now() + 3000;
+      while (storedKeyProbeHealth().storedKeyProbe?.keys.length !== 1 && Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 10));
+      }
+      const health = storedKeyProbeHealth();
+      expect(health.storedKeyProbe?.keys[0]).toMatchObject({
+        name: "OPENROUTER_API_KEY",
+        verdict: "inconclusive",
+        status: 503,
+      });
+      const out = stderr.join("");
+      expect(out).toContain(`${KEY_PROBE_PREFIX} OPENROUTER_API_KEY: inconclusive HTTP 503`);
+      expect(out).toContain("no verdict on this key");
+      expect(out).not.toContain("OPENROUTER_API_KEY: ok");
+      expect(JSON.stringify(health)).not.toContain(DEAD);
+      expect(out).not.toContain(DEAD);
     } finally {
       process.stderr.write = realWrite;
     }
@@ -405,5 +488,50 @@ describe("#1963 (C) — /health on the real proxy", () => {
     });
     expect(probeCalls).toEqual(["https://openrouter.ai/api/v1/auth/key"]);
     expect(JSON.stringify(body)).not.toContain(DEAD);
+  });
+
+  test("with the switch ON and the issuer answering 503, the real /health publishes inconclusive — never ok (review 24/12)", async () => {
+    const { installStubFetch } = await import("../../test-support/stub-fetch.js");
+    const { createProxyServer } = await import("../../proxy-server.js");
+    const probeCalls: string[] = [];
+    restoreFetch = installStubFetch((req) => {
+      if (/^https?:\/\/(127\.0\.0\.1|localhost|\[::1\])(:|\/)/.test(req.url))
+        return nativeFetch(req);
+      if (req.url.includes("/auth/key")) {
+        probeCalls.push(req.url);
+        return bare(503);
+      }
+      return new Response("{}", { status: 503, headers: { "content-type": "application/json" } });
+    });
+    process.env.OPENROUTER_API_KEY = DEAD;
+    process.env.CLAUDISH_STORED_KEY_PROBE = "1";
+    proxy = await createProxyServer(0, undefined, undefined, false, undefined, undefined, {
+      quiet: true,
+    });
+    startStoredKeyProbe();
+    const deadline = Date.now() + 4000;
+    let body: Record<string, unknown> = {};
+    while (Date.now() < deadline) {
+      body = await health(proxy.port);
+      const field = body.storedKeyProbe as { keys?: unknown[] } | undefined;
+      if (field && (field.keys?.length ?? 0) > 0) break;
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    const field = body.storedKeyProbe as {
+      enabled: boolean;
+      keys: { name: string; verdict: string; status: number; fingerprint: string }[];
+    };
+    expect(field.enabled).toBe(true);
+    expect(field.keys).toHaveLength(1);
+    expect(field.keys[0]).toMatchObject({
+      name: "OPENROUTER_API_KEY",
+      verdict: "inconclusive",
+      status: 503,
+      fingerprint: keyFingerprint(DEAD),
+    });
+    // The serialized field, as an operator or a monitor would read it.
+    expect(JSON.stringify(body)).not.toContain('"verdict":"ok"');
+    expect(JSON.stringify(body)).not.toContain(DEAD);
+    expect(probeCalls).toEqual(["https://openrouter.ai/api/v1/auth/key"]);
   });
 });

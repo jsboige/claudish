@@ -1030,21 +1030,32 @@ stored keys against their issuer's own free read-only auth endpoint**, run once 
   coordinator and ai-01 compared by hand on 24/12 to establish that both seats hold the same refused
   key. The issuer's *body* is never read into a line: it can quote what was sent, and its
   "User not found." is the exact sentence that read as the caller's own key being unknown.
-- **The vocabulary separates a dead key from a dead network**: `ok` · `refused` (401/403) ·
-  `unreachable` · `timeout`. A 5xx from the issuer is *not* a refusal (the credential was read; the
-  issuer's own state is another matter). A refusal adds one `[KeyProbe] <VAR>: refused HTTP 401
-  (key sha256:<fp>) — the issuer refuses this stored key; it stays in the chain until removed` line.
+- **The vocabulary separates a verdict ON THE KEY from everything else** (review 24/12): `ok` — the
+  issuer answered **2xx**, nothing else; `refused` — 401/403; `inconclusive` — the issuer (or
+  something in front of it) answered *without saying anything about the key*: a 429, a 5xx, a 4xx
+  that is not 401/403, a 3xx — carrying the status; `unreachable` · `timeout` — nobody answered. A
+  probe built to stop a dead key from passing for a live one must not vouch for a key it did not look
+  at: a 503 reads `[KeyProbe] <VAR>: inconclusive HTTP 503 (key sha256:<fp>) — no verdict on this
+  key: the issuer answered, but not about it`, never `ok`. A **403 can come from an intermediary**
+  (a WAF, a geo block) rather than from the key: the status is on the line, so it reads as "refused
+  by something on the way" until confirmed against the issuer's own console. The probe never follows
+  a redirect (`redirect: "manual"`): on a followed one `Authorization` is dropped across origins,
+  while an `x-api-key` header is not guaranteed to be — the 3xx comes back as the answer and is
+  `inconclusive`. A refusal adds one `[KeyProbe] <VAR>: refused HTTP 401 (key sha256:<fp>) — the
+  issuer refuses this stored key; it stays in the chain until removed` line.
 - **It decides nothing.** No key is removed, no route changed, no failover armed: whether a refused
   key is replaced or removed is the registry question `Q-OR-CLE-AI01`, and (A) already gives the
   caller a retryable answer while it stands. On `/health`, an armed probe with its first pass still
   in flight reads `storedKeyProbe: { enabled: true, keys: [] }`.
 
-Pins: `fork/server/stored-key-probe.test.ts` (17: opt-in grammar, bound grammar, target selection,
-fingerprint shape, the four verdicts, the never-leak assertions on both the line and the serialized
-/health field, no-double-egress, and two route pins on the real proxy — field absent with the switch
-off, verdict published with it on). The bound pin is awaited through `settleWithin` with a keep-alive
-interval: on bun 1.3.13 an abort-only wait neither aborts nor times the test out (#1487's trap, met
-here — the first version of this pin wedged the run with no `(fail)` line).
+Pins: `fork/server/stored-key-probe.test.ts` (22: opt-in grammar, bound grammar, target selection,
+fingerprint shape, the five verdicts and their edges (2xx only is `ok`, 401/403 `refused`, every
+other status `inconclusive` with its status), the redirect never followed, the never-leak assertions
+on both the line and the serialized /health field, no-double-egress, and three route pins on the
+real proxy — field absent with the switch off, verdict published with it on, and an issuer's 503
+published as `inconclusive`, never `ok`). The bound pin is awaited through `settleWithin` with a
+keep-alive interval: on bun 1.3.13 an abort-only wait neither aborts nor times the test out (#1487's
+trap, met here — the first version of this pin wedged the run with no `(fail)` line).
 
 ---
 

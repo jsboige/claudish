@@ -54,19 +54,49 @@ export const KEY_PROBE_SPECS: readonly KeyProbeSpec[] = [
   { name: "OPENROUTER_API_KEY", url: "https://openrouter.ai/api/v1/auth/key", auth: "bearer" },
 ];
 
-/** The outcome of one probe, in a closed vocabulary. */
-export type KeyProbeVerdict = "ok" | "refused" | "unreachable" | "timeout";
+/**
+ * The outcome of one probe, in a closed vocabulary. `ok` and `refused` are
+ * verdicts ON THE KEY; `inconclusive`, `unreachable` and `timeout` say that
+ * there is none — none of the three may ever read as "the key is fine".
+ */
+export type KeyProbeVerdict = "ok" | "refused" | "inconclusive" | "unreachable" | "timeout";
 
 export interface KeyProbeResult {
   /** The variable's name (never its value). */
   name: string;
   verdict: KeyProbeVerdict;
-  /** The issuer's HTTP status when one answered — 401 is the measured class. */
+  /**
+   * The issuer's HTTP status whenever one answered — `ok`, `refused` and
+   * `inconclusive` all carry it (401 is the measured refusal). Absent only
+   * when nobody answered: `unreachable` / `timeout`.
+   */
   status?: number;
   /** First 12 hex of the SHA-256 of the probed key: the cross-seat comparison token. Never the key. */
   fingerprint: string;
   /** Wall-clock of the probe's end, epoch ms. */
   atMs: number;
+}
+
+/**
+ * What an issuer's HTTP status says about the KEY — and what it does not.
+ *
+ *   - **2xx**: the endpoint read the credential and accepted it → `ok`.
+ *   - **401 / 403**: `refused`. A 403 can come from an intermediary (a WAF, a
+ *     geo block) rather than from the key: the status rides the line, so an
+ *     operator reads it as "refused by something on the way" until confirmed.
+ *   - **anything else** — a 400, a 404, a 429, a 5xx, a 3xx: the issuer (or
+ *     something in front of it) answered, but not about the key →
+ *     `inconclusive`, carrying the status.
+ *
+ * Review of #1978 (24/12): everything that was neither 401 nor 403 used to
+ * read `ok`, so an issuer's 503 printed `<VAR>: ok HTTP 503` and `/health`
+ * published `ok` — a probe built to stop a dead key from passing for a live
+ * one vouched for a key it had not looked at.
+ */
+export function classifyIssuerStatus(status: number): KeyProbeVerdict {
+  if (status === 401 || status === 403) return "refused";
+  if (status >= 200 && status < 300) return "ok";
+  return "inconclusive";
 }
 
 export function keyFingerprint(key: string): string {
@@ -100,7 +130,8 @@ export function keyProbeLine(r: KeyProbeResult): string {
 /**
  * Probe one stored key against its issuer. Never throws; the verdict is
  * "unreachable"/"timeout" when no issuer answered, so a dead network is not
- * read as a dead key.
+ * read as a dead key, and "inconclusive" when an issuer answered without
+ * saying anything about the key.
  */
 export async function probeStoredKey(
   spec: KeyProbeSpec,
@@ -118,14 +149,23 @@ export async function probeStoredKey(
   try {
     const headers: Record<string, string> =
       spec.auth === "bearer" ? { authorization: `Bearer ${key}` } : { "x-api-key": key };
-    const res = await fetchImpl(spec.url, { method: "GET", headers, signal: controller.signal });
+    // `redirect: "manual"` (review 24/12): a followed redirect would carry the
+    // credential to whichever origin answers — `Authorization` is dropped across
+    // origins, `x-api-key` is not guaranteed to be. The 3xx comes back here
+    // instead, and says nothing about the key: `inconclusive`.
+    const res = await fetchImpl(spec.url, {
+      method: "GET",
+      headers,
+      signal: controller.signal,
+      redirect: "manual",
+    });
     // The body is never read: an issuer's message can quote what was sent.
     try {
       await res.body?.cancel();
     } catch {
       /* a body that will not cancel is not a fact about the key */
     }
-    const verdict: KeyProbeVerdict = res.status === 401 || res.status === 403 ? "refused" : "ok";
+    const verdict = classifyIssuerStatus(res.status);
     return { name: spec.name, verdict, status: res.status, fingerprint, atMs: at() };
   } catch (err) {
     const aborted = controller.signal.aborted || (err as { name?: string })?.name === "AbortError";
@@ -193,12 +233,15 @@ export function startStoredKeyProbe(
         const key = env[spec.name] ?? "";
         const r = await probeStoredKey(spec, key, timeoutMs, fetchImpl);
         results.push(r);
-        // One line per key; a REFUSAL is the line that must not be missed.
+        // One line per key; a REFUSAL is the line that must not be missed, and
+        // an INCONCLUSIVE one must never be skimmed as "ok".
         const line = keyProbeLine(r);
         if (r.verdict === "refused") {
           logStderr(
             `${line} — the issuer refuses this stored key; it stays in the chain until removed (see #1963)`
           );
+        } else if (r.verdict === "inconclusive") {
+          logStderr(`${line} — no verdict on this key: the issuer answered, but not about it`);
         } else {
           logStderr(line);
         }
