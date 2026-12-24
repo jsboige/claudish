@@ -19,6 +19,12 @@ other lane, never left null.  When the store declares no fleet, `blind` is
 null with a `blind_reason` -- an empty list alone is never written as "no blind
 machine".
 
+`complete_until` is the end of the last hour known to be fully read: under every
+ledger root the caller declares, a line exists at or after that bound and the
+day file of the hour before it was read to its end.  Otherwise it is null with a
+`complete_until_reason`; an hour with no line after it is unknown, not quiet.
+Only hub-traffic-hourly.py declares roots, right after its own ingestion pass.
+
 Run:
   python scripts/hub-traffic-export.py --db <store> --out <path>
 
@@ -67,6 +73,7 @@ KNOWN_BIASES = (
     "Registering and scheduling this exporter is a separate hub-seat gesture; this command performs one export only.",
     "A lane label is the store's normalised machine:workspace; an unattributed workspace is (unknown), a missing machine (none), a cwd-tail workspace its leaf or (worktree).",
     "blind is null with a blind_reason when the store declares no fleet; [] is written only when a fleet was assessed.",
+    "complete_until bounds the hours known to be fully read; null means not concluded, and complete_until_reason says why.",
 )
 NO_FLEET_REASON = ("not measured: the store declares no fleet"
                    " (usage_store.py ingest --fleet lists its machines)")
@@ -74,6 +81,41 @@ NO_FLEET_REASON = ("not measured: the store declares no fleet"
 
 def _hour(moment):
     return moment.strftime("%Y-%m-%dT%H")
+
+
+def completeness(conn, live_roots, until_dt):
+    """(complete_until, None), or (None, why the rule cannot conclude).
+
+    The hour H that ends at `until_dt` is complete when, for every live root:
+    the store holds a line of that root at or after `until_dt` (the ledger has
+    moved past H), and the cursor of H's day file is at the end of the file as
+    the last ingestion pass saw it (no line of H is left to read).
+    """
+    if not live_roots:
+        return None, "not measured: no ledger root was declared to check"
+    until = _hour(until_dt)
+    day = (until_dt - datetime.timedelta(hours=1)).strftime("%Y-%m-%d")
+    day_name = os.path.normcase("usage-%s%s" % (day, usage_store.LEDGER_SUFFIX))
+    cursors = conn.execute('SELECT "file", root, size, "offset" FROM files').fetchall()
+    for root in live_roots:
+        wanted = os.path.normcase(os.path.abspath(root))
+        held = [row for row in cursors if os.path.normcase(row[1]) == wanted]
+        if not held:
+            return None, "not concluded: no ledger file of %s was ingested" % root
+        moved_on = conn.execute(
+            'SELECT 1 FROM requests r JOIN files f ON f."file" = r."file"'
+            ' WHERE r."ts_hour" >= ? AND f.root = ? LIMIT 1', (until, held[0][1])).fetchone()
+        if moved_on is None:
+            return None, ("not concluded: no line at or after %s:00Z under %s;"
+                          " the hour before it is unknown, not quiet" % (until, root))
+        day_files = [row for row in held if os.path.basename(row[0]) == day_name]
+        if not day_files:
+            return None, "not concluded: no ledger file of %s was ingested under %s" % (day, root)
+        for name, _root, size, offset in day_files:
+            if offset < size:
+                return None, ("not concluded: the cursor of %s is behind (%d of %d bytes)"
+                              % (name, offset, size))
+    return until + ":00:00Z", None
 
 
 def _empty_window(since, until):
@@ -145,7 +187,7 @@ def _coverage_with_blind(coverage):
     return marked
 
 
-def build_payload(db, now=None):
+def build_payload(db, now=None, live_roots=()):
     """Read one store and return the serialisable export, writing nothing."""
     if now is None:
         now = datetime.datetime.now(datetime.timezone.utc)
@@ -155,6 +197,14 @@ def build_payload(db, now=None):
     until_dt = now.replace(minute=0, second=0, microsecond=0)
     payload = {"generated_at": now.replace(microsecond=0).isoformat().replace("+00:00", "Z"),
                "schema": SCHEMA, "coverage": {}, "known_biases": list(KNOWN_BIASES), "lanes": {}}
+    conn = usage_query._open(str(db))
+    try:
+        complete_until, reason = completeness(conn, live_roots, until_dt)
+    finally:
+        conn.close()
+    payload["complete_until"] = complete_until
+    if complete_until is None:
+        payload["complete_until_reason"] = reason
     for short, consumer, hours in sorted(WINDOWS, key=lambda item: item[2], reverse=True):
         since_dt = until_dt - datetime.timedelta(hours=hours)
         since, until = _hour(since_dt), _hour(until_dt)
