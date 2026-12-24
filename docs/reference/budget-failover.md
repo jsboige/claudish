@@ -1700,6 +1700,6 @@ docker logs claudish-proxy --since 24h 2>&1 | grep -F 'returning to'   # … (#1
 
 Pins: `packages/cli/src/handlers/fallback-handler-busy-advance.test.ts`
 (P1–P6, R1/R2/P5, F1–F3 = the outer bound left in place) and
-`packages/cli/src/handlers/fallback-handler-primary-retry.test.ts` (pins 1–4,
+`packages/cli/src/handlers/fallback-handler-primary-retry.test.ts` (pins 1–5,
 X1 = the cross of both grains, X2 = one probe per period).
 
