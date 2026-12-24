@@ -90,10 +90,16 @@ Describe 'Windows-only test manifest - markers and group liveness (#1918)' {
         @{ Text = 'const itWin32 = process.platform === "win32" ? it : it.skip;' }
         @{ Text = 'const testWin32 = process.platform === "win32" ? test : test.skip;' }
         @{ Text = 'const describeWin32 = process.platform === "win32" ? describe : describe.skip;' }
-        @{ Text = 'const itWin32 = isWindows ? it : it.skip;' }
+        @{ Text = 'const itWin32 = isWindows ? it : it.skip; const isWindows = process.platform === "win32";' }
         @{ Text = 'const localIt = it; const itWin32 = process.platform === "win32" ? localIt : localIt.skip;' }
         @{ Text = 'const flag = process.platform === "win32"; const itWin32 = flag ? it : it.skip;' }
         @{ Text = 'const flag = process.platform === "win32"; const localIt = it; const itWin32 = flag ? localIt : localIt.skip;' }
+        # The .skip on the YES arm: Windows-only when the condition is NOT
+        # Windows (blind until the review of #1949, 24/12).
+        @{ Text = 'const itWin32 = process.platform !== "win32" ? it.skip : it;' }
+        @{ Text = 'const testWin32 = process.platform != "win32" ? test.skip : test;' }
+        @{ Text = 'const notWin32 = process.platform !== "win32"; const itWin32 = notWin32 ? it.skip : it;' }
+        @{ Text = 'const localIt = it; const notWin32 = process.platform !== "win32"; const itWin32 = notWin32 ? localIt.skip : localIt;' }
     ) {
         (& $script:HitsMarker 'bun' $Text) | Should -BeTrue
     }
@@ -106,6 +112,11 @@ Describe 'Windows-only test manifest - markers and group liveness (#1918)' {
         @{ Text = 'const posixOnly = process.platform !== "win32" ? it : it.skip;' }
         @{ Text = 'const posixOnly = process.platform === "win32" ? it.skip : it;' }
         @{ Text = 'const unrelated = isEnabled ? it : it.skip;' }
+        # The same reversed spelling, read the other way round: a POSITIVE
+        # condition on the YES arm's .skip skips ON Windows.
+        @{ Text = 'const isWin32 = process.platform === "win32"; const posixOnly = isWin32 ? it.skip : it;' }
+        @{ Text = 'const posixOnly = process.platform !== "win32" ? it.skip : test;' }
+        @{ Text = 'const linuxOnly = process.platform !== "linux" ? it.skip : it;' }
     ) {
         (& $script:HitsMarker 'bun' $Text) | Should -BeFalse
     }
@@ -150,6 +161,22 @@ Describe 'Windows-only test manifest - markers and group liveness (#1918)' {
         )
         foreach ($text in $cases) {
             (Test-ClaudishBunTernary -Text $text -Name 'itWin32') | Should -BeFalse -Because $text
+        }
+    }
+
+    It 'reads a ternary whose skip arm is the YES arm by its condition, not by its spelling' {
+        # Review of #1949 (24/12): `!== "win32" ? it.skip : it` is Windows-only
+        # and was invisible - the resolver accepted the .skip on the NO arm
+        # only. Windows-only = skipped wherever this is NOT Windows.
+        $cases = @(
+            @{ Name = 'itWin32'; Text = 'const itWin32 = process.platform !== "win32" ? it.skip : it;'; Wanted = $true }
+            @{ Name = 'itWin32'; Text = 'const notWin32 = process.platform !== "win32"; const itWin32 = notWin32 ? it.skip : it;'; Wanted = $true }
+            @{ Name = 'itWin32'; Text = 'const localIt = it; const notWin32 = process.platform !== "win32"; const itWin32 = notWin32 ? localIt.skip : localIt;'; Wanted = $true }
+            @{ Name = 'itWin32'; Text = 'const isWin32 = process.platform === "win32"; const itWin32 = isWin32 ? it.skip : it;'; Wanted = $false }
+            @{ Name = 'itWin32'; Text = 'const itWin32 = process.platform === "win32" ? it.skip : it;'; Wanted = $false }
+        )
+        foreach ($case in $cases) {
+            (Test-ClaudishBunTernary -Text $case.Text -Name $case.Name) | Should -Be $case.Wanted -Because $case.Text
         }
     }
 
@@ -444,6 +471,51 @@ Describe 'Windows-only test manifest - the runner, from a child interpreter (#19
         $r = & $script:InvokeRunner $root @('-CheckOnly')
         $r.Code | Should -Be 1 -Because $r.Text
         $r.Text | Should -Match 'STALE entry packages/cli/src/team-failure-details\.test\.ts'
+    }
+
+    It 'goes red on a scratch tree carrying the negated reversed ternary, unlisted <Form>' -TestCases @(
+        @{ Form = 'inline'; Gate = 'const itWin = process.platform !== "win32" ? it.skip : it;' }
+        @{ Form = 'through a local flag'; Gate = 'const notWin32 = process.platform !== "win32"; const itWin = notWin32 ? it.skip : it;' }
+    ) {
+        $root = & $script:NewScratch ('reversed-' + ($Form -replace '[^a-z]', '-'))
+        $f = Join-Path $root 'packages/cli/src/team-reversed-gate.test.ts'
+        # A plain describe around the gated call: the shape a real file has.
+        [System.IO.File]::WriteAllText($f, ("import { describe, it } from 'bun:test';`n" + $Gate + "`n" +
+                "describe(`"a plain describe`", () => {`n  itWin(`"a gated test`", () => {});`n});`n"),
+            [System.Text.UTF8Encoding]::new($false))
+        $r = & $script:InvokeRunner $root @('-CheckOnly')
+        $r.Code | Should -Be 1 -Because $r.Text
+        $r.Text | Should -Match 'UNLISTED Windows-only group in packages/cli/src/team-reversed-gate\.test\.ts'
+    }
+
+    It 'stays green when the listed ternary group is rewritten to the reversed spelling' {
+        # Seen by the scan is one thing; LIVE under its entry is another: the
+        # entry itWin32 must not turn STALE under `notWin32 ? it.skip : it`.
+        $root = & $script:NewScratch 'reversed-live'
+        $f = Join-Path $root 'packages/cli/src/team-failure-details.test.ts'
+        $before = [System.IO.File]::ReadAllText($f)
+        $text = $before -replace 'const itWin32 = process\.platform === "win32" \? it : it\.skip;',
+            'const notWin32 = process.platform !== "win32"; const itWin32 = notWin32 ? it.skip : it;'
+        $text | Should -Not -Be $before -Because 'the rewrite must really change the gate'
+        [System.IO.File]::WriteAllText($f, $text, [System.Text.UTF8Encoding]::new($false))
+        $r = & $script:InvokeRunner $root @('-CheckOnly')
+        $r.Code | Should -Be 0 -Because $r.Text
+        $r.Text | Should -Match 'WINDOWS-ONLY-GUARD: OK'
+    }
+
+    It 'stays green on a scratch tree carrying a reversed ternary that is skipped ON Windows' {
+        # The control of the two red witnesses above: the same arm order with
+        # a POSITIVE condition is not a Windows-only group.
+        $root = & $script:NewScratch 'reversed-posix'
+        $f = Join-Path $root 'packages/cli/src/team-reversed-posix.test.ts'
+        [System.IO.File]::WriteAllText($f, ("import { describe, it } from 'bun:test';`n" +
+                "const posixOnly = process.platform === `"win32`" ? it.skip : it;`n" +
+                "describe(`"a plain describe`", () => {`n  posixOnly(`"a gated test`", () => {});`n});`n"),
+            [System.Text.UTF8Encoding]::new($false))
+        $r = & $script:InvokeRunner $root @('-CheckOnly')
+        $r.Code | Should -Be 0 -Because $r.Text
+        $r.Text | Should -Match 'WINDOWS-ONLY-GUARD: OK'
+        $r.Text | Should -Match '3 file\(s\) with a Windows-only marker'
     }
 
     It 'goes red on a scratch tree carrying an unlisted Windows-only group, and on nothing else' {

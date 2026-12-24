@@ -81,14 +81,25 @@ function Get-ClaudishWindowsOnlyTests {
 #       @unittest.skipIf(not IS_WIN, ...)
 #       describe.skipIf(process.platform !== "win32")
 # A condition spelled otherwise (a bare boolean defined far away, a
-# multi-line call) is not seen by this net; the manifest is the record.
+# multi-line call, a wrapper function around the primitive) is not seen by
+# this net; the manifest is the record.
 #
-# Bun also has a ternary form (#1949):
+# Bun also has a ternary form (#1949), in BOTH arm orders:
 #   const itWin32 = process.platform === "win32" ? it : it.skip;
+#   const itWin32 = process.platform !== "win32" ? it.skip : it;
+# The second one was the blind spot the review of #1949 (24/12) named: the
+# skip arm is the YES arm, so the condition has to be read the other way
+# round - the rule is ONE, whichever arm carries .skip:
+#     Windows-only = skipped wherever this is NOT Windows.
+# A positive condition with the skip on the YES arm is skipped ON Windows
+# (and must stay unlisted), and the NEGATED positive-order ternary
+# (`!== "win32" ? it : it.skip`, POSIX-only) stays unlisted too.
 # The operator is on ONE source line (the marker net is line based), and the
 # two arms must be the same Bun primitive. Local condition and callee aliases
 # are resolved in the file, bounded to eight indirections: no import or remote
-# lookup.
+# lookup. An arm that is an IMPORT alias (`import { it as itOnly }`) is not
+# resolvable here: the line net flags it, no manifest entry can make it live,
+# and the remedy is to name the primitive - the guard stays red on purpose.
 #
 # One normalizer for a skip/runIf CONDITION, shared by the scanner and the
 # group liveness check. A condition is "negated" when it compares against
@@ -120,7 +131,10 @@ function Get-ClaudishWindowsOnlyMarkers {
             ('\.(?:skipIf|excludesIf)\(\s*(?=[^,\n]*' + $negated + ')[^,\n]*(?i:win)'),
             # #1949: `cond ? it : it.skip`, including a local alias. The
             # complete assignment is matched below, not by the line net alone.
-            ('(?:const|let|var)\s+[A-Za-z_$][\w$]*\s*=\s*(?![^?\n]*' + $negated + ')[^?\n]*(?i:win)[^?\n]*\?\s*[A-Za-z_$][\w$]*\s*:\s*[A-Za-z_$][\w$]*\.skip\b')
+            # The file-wide resolver reads BOTH arm orders, so this net has to
+            # name a platform comparison anywhere in the condition - even a
+            # negated one - or the reversed spelling never reaches the file.
+            ('(?:const|let|var)\s+[A-Za-z_$][\w$]*\s*=\s*(?=[^?\n]*(?i:win32))[^?\n]*\?\s*[A-Za-z_$][\w$]*(?:\.skip)?\s*:\s*[A-Za-z_$][\w$]*\.skip\b')
         )
     }
 }
@@ -163,11 +177,30 @@ function Get-ClaudishDeclarationLine {
 function Find-ClaudishWindowsOnlyMarker {
     param([string]$Kind, [string]$Text)
     foreach ($pat in (Get-ClaudishWindowsOnlyMarkers)[$Kind]) {
-        if ($Text -match $pat) { return $pat }
+        # A bun ternary only CANDIDATES here: the file-wide resolver below is
+        # the single reader of its direction (it resolves the local flag and
+        # knows which arm carries .skip). Returning the line pattern would
+        # accept a negated positive-order ternary - POSIX-only - without ever
+        # asking the resolver, and would turn a liveness check green on a gate
+        # that does not name Windows at all.
+        $isTernary = $Kind -eq 'bun' -and $pat -match '\(\?:const\|let\|var\)'
+        if ($Text -match $pat) {
+            if ($isTernary) {
+                # The line net found a candidate; the resolver must agree.
+                $id = '[A-Za-z_$][\w$]*'
+                $decl = [regex]::Match($Text, '(?:const|let|var)\s+(?<name>' + $id + ')\s*=\s*(?<rhs>[^;\n]*)')
+                if ($decl.Success -and (Test-ClaudishBunTernary -Text $Text -Name $decl.Groups['name'].Value)) {
+                    return "bun ternary alias " + $decl.Groups['name'].Value
+                }
+                # Not a Windows-only ternary: keep scanning.
+                continue
+            }
+            return $pat
+        }
     }
     if ($Kind -eq 'bun') {
         $id = '[A-Za-z_$][\w$]*'
-        $rhs = '\?\s*' + $id + '\s*:\s*' + $id + '\.skip\b'
+        $rhs = '\?\s*' + $id + '(?:\.skip)?\s*:\s*' + $id + '(?:\.skip)?\b'
         $pattern = '(?:const|let|var)\s+(?<name>' + $id + ')\s*=\s*(?<rhs>[^;\n]*)'
         foreach ($m in [regex]::Matches($Text, $pattern)) {
             if ($m.Groups['rhs'].Value -notmatch $rhs) { continue }
@@ -195,8 +228,18 @@ function Test-ClaudishBunTernary {
             $wanted = $alias
             continue
         }
-        $ternary = [regex]::Match($line, '^(?<condition>[^?]*)\?\s*(?<yes>' + $id + ')\s*:\s*(?<no>' + $id + ')\.skip\s*;?\s*$')
+        # Either arm can carry .skip. The rule is ONE, whichever arm it is:
+        # Windows-only = skipped wherever this is NOT Windows. That gives
+        #   skip on NO  + condition NOT negated   (platform === "win32" ? it : it.skip)
+        #   skip on YES + condition IS negated    (platform !== "win32" ? it.skip : it)
+        # The two mirror cases are skipped ON Windows and must NOT be listed.
+        $arm = '(?<yes>' + $id + ')(?<yesSkip>\.skip)?\s*:\s*(?<no>' + $id + ')(?<noSkip>\.skip)?'
+        $ternary = [regex]::Match($line, '^(?<condition>[^?]*)\?\s*' + $arm + '\s*;?\s*$')
         if (-not $ternary.Success) { return $false }
+        $yesSkip = $ternary.Groups['yesSkip'].Success
+        $noSkip = $ternary.Groups['noSkip'].Success
+        # Exactly ONE arm carries .skip: both = always skipped, none = never.
+        if ($yesSkip -eq $noSkip) { return $false }
         $condition = $ternary.Groups['condition'].Value.Trim()
         # A platform flag defined in this file is followed, bounded. Its
         # right-hand side is the expression that names the platform.
@@ -205,10 +248,16 @@ function Test-ClaudishBunTernary {
             if ($null -eq $resolved) { return $false }
             $condition = $resolved -replace ';\s*$', ''
         }
-        if ($condition -notmatch '(?i:win32)' -or
-            $condition -match (Get-ClaudishNegationPattern)) { return $false }
+        if ($condition -notmatch '(?i:win32)') { return $false }
+        $negated = $condition -match (Get-ClaudishNegationPattern)
+        # skip on YES + NOT negated  => skipped ON Windows (not Windows-only).
+        # skip on NO  + negated      => skipped ON Windows (not Windows-only).
+        if ($yesSkip -and -not $negated) { return $false }
+        if ($noSkip -and $negated) { return $false }
         $yes = $ternary.Groups['yes'].Value
         $no = $ternary.Groups['no'].Value
+        # The two arms must name the SAME primitive (it / test / describe), or
+        # the same local alias; a mixed it/test pair is a different test count.
         if ($yes -cne $no) { return $false }
         if (@('it', 'test', 'describe') -ccontains $yes) { return $true }
         $fromBranch = $true
@@ -238,15 +287,22 @@ function Test-ClaudishWindowsOnlyGroup {
     # manifest's titles must be exactly the ones the alias is called with.
     $decl = [regex]::Match($Text, '(?:const|let|var)\s+' + [regex]::Escape($Entry.Group) +
         '\s*=\s*(?<line>[^\n]*)')
-    if (-not $decl.Success) { return $false }    $gated = $false
-    foreach ($pat in $markers.bun) {
-        # The marker begins with the METHOD (.skipIf / .runIf ...); the
-        # declaration captures only the right-hand side of "=", so the method
-        # is the start of that line, not something preceded by a callee name.
-        if ($decl.Groups['line'].Value -match ('^(?:describe|test|it|suite)' + $pat)) { $gated = $true }
-    }
-    if (-not $gated) {
+    if (-not $decl.Success) { return $false }
+    $gated = $false
+    $declLine = $decl.Groups['line'].Value
+    # A ternary gate is adjudicated by the file-wide resolver, never by the
+    # line net: the resolver resolves the local flag and reads which arm
+    # carries .skip. The line net's job is only to FIND candidate ternaries.
+    if ($declLine -match '\?\s*[A-Za-z_$][\w$]*(?:\.skip)?\s*:\s*[A-Za-z_$][\w$]*(?:\.skip)?') {
         $gated = Test-ClaudishBunTernary -Text $Text -Name $Entry.Group
+    } else {
+        foreach ($pat in $markers.bun) {
+            # The marker begins with the METHOD (.skipIf / .runIf ...); the
+            # declaration captures only the right-hand side of "=", so the
+            # method is the start of that line, not something preceded by a
+            # callee name.
+            if ($declLine -match ('^(?:describe|test|it|suite)' + $pat)) { $gated = $true }
+        }
     }
     if (-not $gated) { return $false }
     # NOT anchored at the line start: a describe title is written after the
