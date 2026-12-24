@@ -129,6 +129,21 @@ class HourlyPins(unittest.TestCase):
         self.assertIn("INGEST_INCOMPLETE", err)
         self.assertTrue(self.kept())
 
+    def test_the_pass_hands_the_session_map_to_the_export(self):
+        unnamed = json.loads(line("2026-12-06T23:30:00.000Z", 0))
+        unnamed.update(workspace=None, cwd_tail=None)
+        self.ledger("2026-12-06", json.dumps(unnamed) + "\n")
+        self.ledger("2026-12-07", line("2026-12-07T00:01:00.000Z", 1))
+        session_map = os.path.join(self.tmp, "session-map.json")
+        with open(session_map, "w", encoding="utf-8") as stream:
+            json.dump({"m-a:12345678": {"workspace": "CoursIA"}}, stream)
+        with contextlib.redirect_stdout(io.StringIO()):
+            code = hourly.main(["--db", self.db, "--dir", self.root, "--out", self.out,
+                                "--session-map", session_map], now=self.now)
+        self.assertEqual(code, 0)
+        with open(self.out, encoding="utf-8") as stream:
+            self.assertEqual(list(json.load(stream)["lanes"]), ["m-a:CoursIA"])
+
     def test_export_alone_says_it_did_not_measure(self):
         self.ledger("2026-12-06", line("2026-12-06T23:30:00.000Z", 0))
         store = hourly.usage_store.UsageStore(self.db)

@@ -25,8 +25,14 @@ day file of the hour before it was read to its end.  Otherwise it is null with a
 `complete_until_reason`; an hour with no line after it is unknown, not quiet.
 Only hub-traffic-hourly.py declares roots, right after its own ingestion pass.
 
+`--session-map` is optional: the hub session map lane-board.py writes
+(`machine:session8` -> workspace).  With it, a `(worktree)` or `(unknown)`
+request takes its session's lane, and a lowercase lane (the ledger lowercases
+`cwd_tail`) takes the map's spelling unless that would merge two lanes.  An
+absent or unreadable map is said (`session_map`, stderr) and changes no lane.
+
 Run:
-  python scripts/hub-traffic-export.py --db <store> --out <path>
+  python scripts/hub-traffic-export.py --db <store> --out <path> [--session-map <json>]
 
 `--out` is mandatory and no Drive path is built in.  The destination directory
 must already exist.  A unique temporary file is written, flushed and renamed
@@ -34,6 +40,7 @@ with os.replace; any failure exits non-zero, names the path, and preserves an
 existing export.  Registering the hub's scheduled task belongs to its seat.
 """
 import argparse
+import collections
 import datetime
 import importlib.util
 import json
@@ -77,6 +84,9 @@ KNOWN_BIASES = (
 )
 NO_FLEET_REASON = ("not measured: the store declares no fleet"
                    " (usage_store.py ingest --fleet lists its machines)")
+SESSION_BIAS = ("With a session map, a request the store labels (worktree) or (unknown) takes the workspace the map"
+                " gives its machine:session8, and a lowercase lane takes the map's spelling unless that spelling"
+                " is already another lane.")
 
 
 def _hour(moment):
@@ -187,7 +197,110 @@ def _coverage_with_blind(coverage):
     return marked
 
 
-def build_payload(db, now=None, live_roots=()):
+def _session_lanes(db, path, since, until):
+    """(report, label) for the optional hub session map (#1769).
+
+    The map is read by lane-verdict.py's own reader and a session is resolved by
+    lane-board.py's rules; both are loaded only when a map is asked for.  `label`
+    is None when the map cannot serve: the export is then the one without it.
+    Names are decided over since..until, the widest window, so a lane keeps one
+    name in all of them.
+    """
+    verdict = _load("lane_verdict", "lane-verdict.py")
+    path = Path(path).expanduser()
+    sessions = verdict.session_workspaces(path)
+    if not sessions:
+        status = "unusable" if os.path.exists(path) else "absent"
+        print("hub-traffic-export: session map %s is %s; lanes are named without it"
+              % (path, "absent" if status == "absent" else "unreadable or names no session"), file=sys.stderr)
+        return {"status": status}, None
+    board, dims = verdict.lane_board, usage_store._dims()
+
+    def mapped(machine, session):
+        stated = sessions.get("%s:%s" % (machine, session), {}).get("workspace")
+        if not session or not isinstance(stated, (str, type(None))):
+            return None
+        name = board.lane_name(machine, stated, session)
+        # Not a lane: what lane-board marks (`-`, `.tmp`, `wt-*`), `(root)`, and a
+        # lowercase worktree folder, which is the leaf echoed back, not a name.
+        if not name or name.startswith("(") or board.fold(machine, stated, session) != name:
+            return None
+        if name == name.lower() and dims.workspace(None, name) == dims.WORKTREE_CLASS:
+            return None
+        return name
+
+    spellings = collections.defaultdict(set)
+    for entry in sessions.values():
+        name = entry.get("workspace")
+        if isinstance(name, str) and name != name.lower():
+            spellings[name.lower()].add(name)
+    proper = {low: next(iter(names)) for low, names in spellings.items() if len(names) == 1}
+
+    conn = usage_query._open(str(db))
+    try:
+        fold = usage_store.meta_get(conn, "fold", {})
+        seen = [("(none)" if machine is None else machine, dims.workspace(ws_raw, cwd_tail, fold), session, n)
+                for machine, ws_raw, cwd_tail, session, n in conn.execute(
+                    'SELECT "machine", "workspace", "cwd_tail", "session8", COUNT(*) FROM requests'
+                    ' WHERE "ts_hour" >= ? AND "ts_hour" < ? GROUP BY 1, 2, 3, 4', (since, until))]
+    finally:
+        conn.close()
+    present = {(machine, workspace) for machine, workspace, _session, _n in seen}
+    unnamed = (dims.WORKTREE_CLASS, dims.NO_WORKSPACE)
+    clashes = {(machine, ws) for machine, ws in present if ws in proper and (machine, proper[ws]) in present}
+
+    def label(machine, workspace, session):
+        if workspace in unnamed:
+            name = mapped(machine, session)
+            workspace = proper.get(name, name) if name else workspace
+        elif (machine, workspace) not in clashes:
+            workspace = proper.get(workspace, workspace)
+        return "%s:%s" % (machine, workspace)
+
+    report = {"status": "read", "sessions": len(sessions),
+              "named_requests": sum(n for machine, ws, session, n in seen
+                                    if ws in unnamed and mapped(machine, session)),
+              "not_respelled": sorted("%s:%s" % key for key in clashes)}
+    return report, label
+
+
+def _window_by_label(db, since, until, label):
+    """One window re-read from `requests`, the only table that keeps the session.
+
+    (lane rows, provider/model rows, last stamps, error counts), the rows in the
+    shape and order usage-query gives them.
+    """
+    dims = usage_store._dims()
+    lanes, grouped, stamps, errors = {}, [], {}, collections.Counter()
+    conn = usage_query._open(str(db))
+    try:
+        fold = usage_store.meta_get(conn, "fold", {})
+        for (machine, ws_raw, cwd_tail, session, provider, model, parser, status,
+             n, n_in, n_out, stamp) in conn.execute(
+                'SELECT "machine", "workspace", "cwd_tail", "session8", "provider", "model_served", "parser",'
+                ' "status", COUNT(*), SUM("in"), SUM("out"), MAX("ts") FROM requests'
+                ' WHERE "ts_hour" >= ? AND "ts_hour" < ? GROUP BY 1, 2, 3, 4, 5, 6, 7, 8', (since, until)):
+            lane = label("(none)" if machine is None else machine,
+                         dims.workspace(ws_raw, cwd_tail, fold), session)
+            grouped.append({"dims": {"machine_ws": lane, "model": model,
+                                     "provider": dims.provider_family(provider, model, parser)},
+                            "n": n, "in": n_in, "out": n_out})
+            total = lanes.setdefault(lane, {"dims": {"machine_ws": lane}, "n": 0, "in": None, "out": None})
+            total["n"] += n
+            for key, value in (("in", n_in), ("out", n_out)):
+                if value is not None:
+                    total[key] = (total[key] or 0) + value
+            if stamp is not None and stamp > stamps.get(lane, ""):
+                stamps[lane] = stamp
+            if status in ERROR_STATUSES:
+                errors[lane] += n
+    finally:
+        conn.close()
+    rows = sorted(lanes.values(), key=lambda row: (-row["n"], row["dims"]["machine_ws"]))
+    return rows, grouped, stamps, errors
+
+
+def build_payload(db, now=None, live_roots=(), session_map=None):
     """Read one store and return the serialisable export, writing nothing."""
     if now is None:
         now = datetime.datetime.now(datetime.timezone.utc)
@@ -205,6 +318,12 @@ def build_payload(db, now=None, live_roots=()):
     payload["complete_until"] = complete_until
     if complete_until is None:
         payload["complete_until_reason"] = reason
+    name_lane = None
+    if session_map is not None:
+        widest = until_dt - datetime.timedelta(hours=max(hours for _short, _consumer, hours in WINDOWS))
+        payload["session_map"], name_lane = _session_lanes(db, session_map, _hour(widest), _hour(until_dt))
+        if name_lane:
+            payload["known_biases"].append(SESSION_BIAS)
     for short, consumer, hours in sorted(WINDOWS, key=lambda item: item[2], reverse=True):
         since_dt = until_dt - datetime.timedelta(hours=hours)
         since, until = _hour(since_dt), _hour(until_dt)
@@ -223,6 +342,9 @@ def build_payload(db, now=None, live_roots=()):
         for known in payload["lanes"].values():
             known[short] = _empty_window(since, until)
             known["windows"][consumer] = known[short]
+        named = _window_by_label(db, since, until, name_lane) if name_lane else None
+        if named:
+            lane_rows["rows"] = named[0]  # the query's own total stays: conservation checks against it
         window_lanes = {}
         for row in lane_rows["rows"]:
             lane = row["dims"]["machine_ws"]
@@ -239,12 +361,16 @@ def build_payload(db, now=None, live_roots=()):
 
         # These reads stay in L3.  The grouped aggregate supplies the last
         # ledger timestamp exactly; no capture corpus and no raw NDJSON walk.
-        grouped, _, _ = usage_query.run(["--db", str(db), "top", *bounds,
-                                         "--by", "machine_ws,provider,model", "--top", "1000000000", "--json"])
-        if grouped["coverage"]["lines"] != coverage["lines"]:
-            raise usage_store.StoreError("store changed between export reads for %s..%s" % (since, until))
+        if named:
+            grouped_rows = named[1]
+        else:
+            grouped, _, _ = usage_query.run(["--db", str(db), "top", *bounds,
+                                             "--by", "machine_ws,provider,model", "--top", "1000000000", "--json"])
+            if grouped["coverage"]["lines"] != coverage["lines"]:
+                raise usage_store.StoreError("store changed between export reads for %s..%s" % (since, until))
+            grouped_rows = grouped["rows"]
         providers, models, stamps = {}, {}, {}
-        for row in grouped["rows"]:
+        for row in grouped_rows:
             lane = row["dims"]["machine_ws"]
             providers.setdefault(lane, []).append({"dims": {"provider": row["dims"]["provider"]},
                                                    "n": row["n"], "in": row["in"], "out": row["out"]})
@@ -272,6 +398,8 @@ def build_payload(db, now=None, live_roots=()):
                 previous = stamps.get(label)
                 if stamp is not None and (previous is None or stamp > previous):
                     stamps[label] = stamp
+            if named:
+                stamps = named[2]  # the labels of the map, read from the same facts
             for lane in window_lanes:
                 stamp = stamps.get(lane)
                 if stamp is None:
@@ -279,6 +407,9 @@ def build_payload(db, now=None, live_roots=()):
                         "no request timestamp for lane %s in %s..%s: its label matches"
                         " no requests row" % (lane, since, until))
                 window_lanes[lane]["last_request_utc"] = stamp
+                if named:
+                    window_lanes[lane]["errors"] = named[3][lane]
+                    continue
                 machine, workspace = lane.split(":", 1)
                 machine = None if machine == "(none)" else machine
                 workspace = None if workspace == "(none)" else workspace
@@ -326,9 +457,11 @@ def main(argv=None, now=None):
     parser.add_argument("--db", default=usage_store.DEFAULT_DB, metavar="STORE",
                         help="usage store to read (default ~/.claudish/usage.sqlite)")
     parser.add_argument("--out", required=True, metavar="JSON", help="complete destination path; no default Drive path")
+    parser.add_argument("--session-map", metavar="JSON",
+                        help="the hub session map (~/.claudish/lane-board/session-map.json) naming (worktree)/(unknown)")
     args = parser.parse_args(argv)
     try:
-        payload = build_payload(args.db, now=now)
+        payload = build_payload(args.db, now=now, session_map=args.session_map)
         out = write_atomic(args.out, payload)
     except (usage_store.StoreError, ValueError, sqlite3.Error, OSError) as exc:
         print("hub-traffic-export: output %s: %s" % (args.out, exc), file=sys.stderr)

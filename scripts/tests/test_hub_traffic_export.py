@@ -253,6 +253,156 @@ class ExportPins(unittest.TestCase):
         self.assertFalse(any(name.endswith(".tmp") for name in os.listdir(os.path.dirname(self.out))))
 
 
+class SessionMapPins(unittest.TestCase):
+    """The optional hub session map (#1769): it names what the store cannot, and nothing else."""
+
+    setUp = ExportPins.setUp
+    tearDown = ExportPins.tearDown
+    ingest = ExportPins.ingest
+
+    def write_map(self, content):
+        path = os.path.join(self.tmp, "session-map.json")
+        Path(path).write_text(content if isinstance(content, str) else json.dumps(content), encoding="utf-8")
+        return path
+
+    def build_with(self, path, now=None):
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            payload = export.build_payload(self.db, now=now or self.now, session_map=path)
+        return payload, stderr.getvalue()
+
+    @staticmethod
+    def unnamed(ts, i, session, cwd_tail=None, **over):
+        return ledger_line(ts, i, workspace=None, cwd_tail=cwd_tail, session8=session, **over)
+
+    @staticmethod
+    def counts(payload, window="w2h"):
+        return {lane: item[window]["requests"] for lane, item in payload["lanes"].items() if window in item}
+
+    def test_the_map_names_unknown_and_worktree_requests(self):
+        self.ingest([
+            self.unnamed("2026-12-06T21:10:00.000Z", 0, "aaaaaaaa", status="upstream_error", http=500),
+            self.unnamed("2026-12-06T22:50:00.000Z", 1, "bbbbbbbb", "wt-7", provider="mistral",
+                         model_served="zai-glm-5-3", parser="anthropic-sse", **{"in": 30, "out": 40}),
+        ])
+        # `CoursIA-2` matches the worktree pattern, and is a lane: its case says so.
+        path = self.write_map({"m-a:aaaaaaaa": {"workspace": "CoursIA"}, "m-a:bbbbbbbb": {"workspace": "CoursIA-2"}})
+        payload, err = self.build_with(path)
+        self.assertEqual(err, "")
+        self.assertEqual(self.counts(payload), {"m-a:CoursIA": 1, "m-a:CoursIA-2": 1})
+        first, second = payload["lanes"]["m-a:CoursIA"]["w2h"], payload["lanes"]["m-a:CoursIA-2"]["w2h"]
+        self.assertEqual((first["errors"], first["last_request_utc"]), (1, "2026-12-06T21:10:00.000Z"))
+        self.assertEqual((second["errors"], second["last_request_utc"]), (0, "2026-12-06T22:50:00.000Z"))
+        self.assertEqual(second["by_provider"], {"Mistral": {"requests": 1, "input_tokens": 30, "output_tokens": 40}})
+        self.assertEqual(second["by_model"], {"zai-glm-5-3": {"requests": 1, "input_tokens": 30, "output_tokens": 40}})
+        self.assertEqual(payload["session_map"],
+                         {"status": "read", "sessions": 2, "named_requests": 2, "not_respelled": []})
+        self.assertEqual(payload["known_biases"], list(export.KNOWN_BIASES) + [export.SESSION_BIAS])
+
+    def test_what_the_map_cannot_name_stays_as_it_was(self):
+        self.ingest([
+            self.unnamed("2026-12-06T22:00:00.000Z", 0, "cccccccc", "wt-8"),
+            self.unnamed("2026-12-06T22:01:00.000Z", 1, "dddddddd", "wt-9"),
+            self.unnamed("2026-12-06T22:02:00.000Z", 2, "eeeeeeee"),
+            self.unnamed("2026-12-06T22:03:00.000Z", 3, "ffffffff"),
+            self.unnamed("2026-12-06T22:04:00.000Z", 4, "99999999"),
+            self.unnamed("2026-12-06T22:05:00.000Z", 5, None),
+            self.unnamed("2026-12-06T22:06:00.000Z", 6, "77777777"),
+            # A stated workspace keeps its name, whatever the map says of the session.
+            ledger_line("2026-12-06T22:07:00.000Z", 7, workspace="ws-a", session8="88888888"),
+        ])
+        path = self.write_map({
+            "m-a:cccccccc": {"workspace": "wt-999"},   # a worktree folder, marked by lane-board
+            "m-a:dddddddd": {"workspace": "cs42"},     # a worktree leaf echoed back in lower case
+            "m-a:eeeeeeee": {"workspace": ".tmp"},
+            "m-a:ffffffff": {"workspace": 7},
+            "m-a:99999999": {"workspace": "(root)"},
+            "m-a:77777777": {"workspace": "c23"},      # unreadable, marked by lane-board's own list
+            "m-a:88888888": {"workspace": "elsewhere"},
+        })
+        payload, _err = self.build_with(path)
+        self.assertEqual(self.counts(payload), {"m-a:(unknown)": 5, "m-a:(worktree)": 2, "m-a:ws-a": 1})
+        self.assertEqual(payload["session_map"]["named_requests"], 0)
+
+    def test_a_session_override_of_the_board_applies(self):
+        board = _load("lane_board_for_pin", "lane-board.py")
+        (machine, session), lane = next(iter(board.SESSION_FOLDS.items()))
+        self.ingest([self.unnamed("2026-12-06T22:00:00.000Z", 0, session, "wt-1", machine=machine)])
+        payload, _err = self.build_with(self.write_map({machine + ":" + session: {"workspace": "wt-1"}}))
+        self.assertEqual(self.counts(payload), {machine + ":" + lane: 1})
+
+    def test_a_lowercase_lane_takes_the_spelling_of_the_map(self):
+        self.ingest([
+            self.unnamed("2026-12-06T22:00:00.000Z", 0, "11111111", "coursia"),
+            self.unnamed("2026-12-06T22:01:00.000Z", 1, "aaaaaaaa"),
+            # The map holds two spellings of this one: neither is taken.
+            self.unnamed("2026-12-06T22:02:00.000Z", 2, "22222222", "twice"),
+        ])
+        path = self.write_map({"m-z:aaaaaaaa": {"workspace": "CoursIA"}, "m-a:aaaaaaaa": {"workspace": "coursia"},
+                               "m-z:bbbbbbbb": {"workspace": "Twice"}, "m-z:cccccccc": {"workspace": "TWICE"}})
+        payload, _err = self.build_with(path)
+        self.assertEqual(self.counts(payload), {"m-a:CoursIA": 2, "m-a:twice": 1})
+
+    def test_a_spelling_that_is_already_another_lane_merges_nothing(self):
+        # `coursia` from a cwd tail and a stated `CoursIA` are two lanes today.
+        # The stated one is older than the 2 h window: the name holds across windows.
+        self.ingest([
+            ledger_line("2026-12-06T16:10:00.000Z", 0, workspace="CoursIA", cwd_tail="coursia"),
+            self.unnamed("2026-12-06T22:00:00.000Z", 1, "11111111", "coursia"),
+            self.unnamed("2026-12-06T22:01:00.000Z", 2, "aaaaaaaa"),
+        ])
+        payload, _err = self.build_with(self.write_map({"m-a:aaaaaaaa": {"workspace": "CoursIA"}}))
+        self.assertEqual(self.counts(payload), {"m-a:coursia": 1, "m-a:CoursIA": 1})
+        self.assertEqual(self.counts(payload, "w24h"), {"m-a:coursia": 1, "m-a:CoursIA": 2})
+        self.assertEqual(payload["session_map"]["not_respelled"], ["m-a:coursia"])
+
+    def test_a_map_that_names_nothing_leaves_every_lane_byte_for_byte(self):
+        # With a map read, the windows are re-read from `requests`: the result
+        # must be the one usage-query gives from the aggregates.
+        rows = [
+            ledger_line("2026-12-06T21:00:00.000Z", 0),
+            ledger_line("2026-12-06T21:01:00.000Z", 1, provider="mistral", model_served="zai-glm-5-3",
+                        parser="anthropic-sse", status="broken"),
+            ledger_line("2026-12-06T21:02:00.000Z", 2, status="refused_local", **{"in": None, "out": None}),
+            ledger_line("2026-12-06T22:00:00.000Z", 3, machine="m-b", workspace="ws-b", provider=None,
+                        model_served=None, parser=None, **{"in": None, "out": None}),
+            ledger_line("2026-12-06T22:30:00.000Z", 4, machine=None, workspace="ws-n"),
+            self.unnamed("2026-12-06T18:00:00.000Z", 5, "33333333", "wt-12"),
+            self.unnamed("2026-12-06T02:00:00.000Z", 6, "44444444", status="client_cancel"),
+        ]
+        path = os.path.join(self.root, "usage-2026-12-06.ndjson")
+        with open(path, "w", encoding="utf-8", newline="\n") as stream:
+            stream.write("".join(json.dumps(row, separators=(",", ":")) + "\n" for row in rows))
+        self.store.ingest([self.root], fleet=["m-a", "m-b"], fold={"wt-12": "claudish"})
+        plain = export.build_payload(self.db, now=self.now)
+        payload, _err = self.build_with(self.write_map({"m-q:00000000": {"workspace": "Nowhere"}}))
+        self.assertIn("m-a:claudish(wt)", plain["lanes"])
+        self.assertEqual(json.dumps(payload["lanes"]), json.dumps(plain["lanes"]))
+        self.assertEqual(payload["coverage"], plain["coverage"])
+
+    def test_a_map_that_cannot_serve_is_said_and_changes_no_lane(self):
+        self.ingest([self.unnamed("2026-12-06T22:00:00.000Z", 0, "aaaaaaaa"),
+                     self.unnamed("2026-12-06T22:01:00.000Z", 1, "11111111", "coursia")])
+        plain = export.build_payload(self.db, now=self.now)
+        self.assertNotIn("session_map", plain)
+        absent = os.path.join(self.tmp, "nowhere.json")
+        for path, status in ((absent, "absent"), (self.write_map("{not json"), "unusable"),
+                             (self.write_map([]), "unusable"), (self.tmp, "unusable")):
+            payload, err = self.build_with(path)
+            self.assertEqual(payload.pop("session_map"), {"status": status})
+            self.assertIn(path, err)
+            self.assertEqual(payload, plain)
+
+    def test_cli_takes_the_map(self):
+        self.ingest([self.unnamed("2026-12-06T22:00:00.000Z", 0, "aaaaaaaa")])
+        path = self.write_map({"m-a:aaaaaaaa": {"workspace": "CoursIA"}})
+        with contextlib.redirect_stdout(io.StringIO()):
+            code = export.main(["--db", self.db, "--out", self.out, "--session-map", path], now=self.now)
+        self.assertEqual(code, 0)
+        with open(self.out, encoding="utf-8") as stream:
+            self.assertEqual(list(json.load(stream)["lanes"]), ["m-a:CoursIA"])
+
+
 class AtomicityPin(unittest.TestCase):
     def test_reader_never_sees_a_partial_destination(self):
         """Block inside os.replace; the reader must still see all old bytes.
