@@ -228,6 +228,19 @@ import {
   withServedModelHeader,
 } from "./handlers/shared/served-model-header.js";
 import { carryUpstreamErrorMarker } from "./handlers/shared/upstream-error-marker.js";
+import {
+  isRelayLocalAnswer,
+  labelRelayLocalError,
+  markRelayLocalAnswer,
+  relayLocalMode,
+  relayLocalWhy,
+} from "./handlers/shared/relay-local-answer.js";
+import {
+  carryUpstreamAuthRefusal,
+  isUpstreamAuthRefusal,
+  relayLocalAuthRefusalMessage,
+  upstreamAuthRefusalHop,
+} from "./handlers/shared/upstream-auth-refusal.js";
 import { isLivenessProbe } from "./handlers/shared/liveness-probe.js";
 import { isNoFailoverRequest, noFailoverRefusalResponse } from "./handlers/shared/no-failover.js";
 import { isClientGoneResponse, buildClientGoneResponse } from "./handlers/shared/client-gone.js";
@@ -352,17 +365,11 @@ function relayLocalRefusal(
   }
   // #279's loop-back path serves locally with NO forward attempt, so it is
   // neither a fall-through nor AUTONOMOUS — its own label, or an operator reads
-  // a forward that never happened (review 04/12).
-  const mode = loopedBack
-    ? "loop-back"
-    : relay.alive
-      ? "forward-fell-through"
-      : "autonomous";
-  const why = loopedBack
-    ? "the request looped back through this seat's own relay"
-    : relay.alive
-      ? "the forward to the hub fell through"
-      : "the relay is AUTONOMOUS and its upstream looks unreachable";
+  // a forward that never happened (review 04/12). #1963 moved the three modes
+  // and their sentences into ONE table (relay-local-answer.ts): the label the
+  // same response carries on the wire reads it too.
+  const mode = relayLocalMode(relay, loopedBack);
+  const why = relayLocalWhy(mode);
   // The router's own reason, WITHOUT its trailing hint (review 04/12): "Run:
   // claudish login codex" is the wrong advice on a seat that was never meant to
   // serve the model. The reason line stays — it names the chain it tried.
@@ -377,6 +384,44 @@ function relayLocalRefusal(
     `Relay seat answered "${model}" locally because ${why}, and this seat holds no credential for it. ` +
     `Retry shortly and the hub will serve it. Routing detail: ${reason}`;
   return { message, model, mode, retryAfterSec: RELAY_LOCAL_REFUSAL_RETRY_AFTER_SEC };
+}
+
+// #1963 (A) — the other half of the state #1405 was written for. Its predicate
+// is "this seat holds NO credential for the model"; on 23/12 the seat HELD one
+// for the chain's last hop (a stored key, #1525) and the issuer refuses it. The
+// request is answered locally exactly as in #1405, the hop is asked, and its
+// terminal 401 leaves as the seat's own status — a verdict on the CALLER's key,
+// for a model the seat was never meant to serve (58 in a row on ai-01).
+//
+// The discriminator is TYPED, never the status: `x-claudish-upstream-auth:
+// refused`, written by the upstream-envelope site on its own Response. A 401
+// without it is the seat's own answer about the caller's request (#412's
+// keyless refusal) and stays terminal. So does everything but a 401: a 403
+// also carries moderation and region refusals, which are facts about the
+// REQUEST — a retry-after there would promise a hub answer that cannot exist.
+//
+// Same answer as #1405 (503 + retry-after, same switch, same vocabulary rule):
+// a retry sends the client to a hub that holds a live credential. The hub's
+// own 401 — a NOMINAL forward's answer — never passes here: the branch below
+// sits after the relay branch, and a forward that answers returns above it.
+// That 401 is a fact about the HUB's credential, and the hub is its owner.
+function relayLocalAuthRefusal(
+  c: Context,
+  relay: RelayState | undefined,
+  model: string,
+  response: Response
+): { message: string; model: string; mode: string; hop: string; retryAfterSec: number } | null {
+  if (!relay?.upstream || !relayLocalRefusalEnabled()) return null;
+  if (!isRelayLocalAnswer(c) || !isUpstreamAuthRefusal(response)) return null;
+  const mode = relayLocalMode(relay, requestLoopedBack(c));
+  const hop = upstreamAuthRefusalHop(c);
+  return {
+    message: relayLocalAuthRefusalMessage(model, mode, hop),
+    model,
+    mode,
+    hop: hop ?? "an upstream hop",
+    retryAfterSec: RELAY_LOCAL_REFUSAL_RETRY_AFTER_SEC,
+  };
 }
 
 /**
@@ -4599,7 +4644,31 @@ export async function createProxyServer(
     );
   };
 
-  app.post("/v1/messages", async (c) => {
+  // #1963 (B) — every ERROR answer a relay seat rendered locally names why
+  // (`x-claudish-relay-local: autonomous|forward-fell-through|loop-back`). The
+  // route marks the request the moment it enters the local serving pipeline
+  // (after the relay branch); this wrapper labels whatever it returned. A plain
+  // seat — and every NOMINAL forward, which returns above the mark — is never
+  // marked: untouched. A healthy answer is never rebuilt (relay-local-answer.ts
+  // states why).
+  const labelRelayLocalErrorAnswer = async (
+    c: Context,
+    next: () => Promise<void>
+  ): Promise<Response> => {
+    await next();
+    // Assigned to the context, not merely returned: a route that answered with
+    // c.json()/c.body() has FINALIZED it, and Hono's compose keeps `c.res` in
+    // that case — a Response only returned by a middleware is ignored.
+    const res = c.res;
+    const labeled = labelRelayLocalError(
+      res,
+      isRelayLocalAnswer(c) ? relayLocalMode(options.relay, requestLoopedBack(c)) : null
+    );
+    if (labeled !== res) c.res = labeled;
+    return labeled;
+  };
+
+  app.post("/v1/messages", labelRelayLocalErrorAnswer, async (c) => {
     // #1697 — the request number once INGESTION assigned it (logRequest). stays
     // undefined for a request that never reaches ingestion (malformed body,
     // lane-budget refusal): the ledger must never fall back to the global
@@ -4697,6 +4766,10 @@ export async function createProxyServer(
         const forwarded = await forwardToUpstream(c, body, relay);
         if (forwarded) return forwarded;
       }
+      // #1963 (B) — from here on this seat ANSWERS LOCALLY: the relay is
+      // AUTONOMOUS, the forward fell through, or the request looped back. The
+      // error answers below carry the label; the (A) conversion reads the mark.
+      if (relay?.upstream) markRelayLocalAnswer(c);
 
       // Log tool names in request for debugging WebSearch/WebFetch
       const toolNames = (body.tools || []).map((t: any) => t.name);
@@ -4819,6 +4892,28 @@ export async function createProxyServer(
       // refusals, cascade-exhaustion errors) return untouched: omitted, never
       // guessed.
       const cascaded = await handleWithCascade(c, body, body.model, requestBucket);
+      // #1963 (A) — a hop's 401 about THIS seat's own credential, on a request
+      // the seat answered locally: the #1405 retryable 503, naming the model,
+      // the mode and the hop. The ledger is told the answer the client receives
+      // (the 503); the hop's attempt stays recorded as its own non-final line.
+      const authRefusal = relayLocalAuthRefusal(
+        c,
+        options.relay,
+        typeof body.model === "string" ? body.model : "",
+        cascaded
+      );
+      if (authRefusal) {
+        logStderr(
+          `[Route] relay local auth refusal -> 503 for "${authRefusal.model}" (${authRefusal.mode}): local hop ${authRefusal.hop} answered HTTP 401 to this seat's credential`
+        );
+        const refused = c.json(
+          wrapAnthropicError(503, authRefusal.message, "overloaded_error"),
+          503,
+          { "retry-after": String(authRefusal.retryAfterSec) }
+        );
+        answeredRequest(ledgerReqN, refused);
+        return refused;
+      }
       // #1697 — the request's answer is known BEFORE any rebuild: the ledger
       // joins by response identity.
       answeredRequest(ledgerReqN, cascaded);
@@ -4888,7 +4983,7 @@ export async function createProxyServer(
   // budget failover, accounting, and leak policy), and translate the response
   // back to OpenAI wire shape. Anthropic remains the native ingress; this is a
   // translated ingress into the same pipeline. See CLAUDE.md.
-  app.post("/v1/chat/completions", async (c) => {
+  app.post("/v1/chat/completions", labelRelayLocalErrorAnswer, async (c) => {
     // #1697 — same ingestion-scoped number as /v1/messages (see there).
     let ledgerReqN: number | undefined;
     try {
@@ -4963,6 +5058,9 @@ export async function createProxyServer(
         const forwarded = await forwardToUpstream(c, openaiBody, relay);
         if (forwarded) return forwarded;
       }
+      // #1963 (B) — same mark, same meaning as /v1/messages: from here on this
+      // seat answers locally.
+      if (relay?.upstream) markRelayLocalAnswer(c);
 
       if (typeof openaiBody?.model !== "string" || openaiBody.model.length === 0) {
         return c.json(
@@ -5092,6 +5190,27 @@ export async function createProxyServer(
       // empty model output stays visibly empty instead of being masked by the
       // notice-as-answer.
       const cascaded = await handleWithCascade(c, anthropicBody, anthropicBody.model, requestBucket);
+      // #1963 (A) — same conversion as /v1/messages, built HERE in the OpenAI
+      // wire shape: the error translation below rebuilds its headers from
+      // scratch, so a retry-after set on an Anthropic-shaped 503 would be lost.
+      const authRefusal = relayLocalAuthRefusal(
+        c,
+        options.relay,
+        typeof anthropicBody.model === "string" ? anthropicBody.model : "",
+        cascaded
+      );
+      if (authRefusal) {
+        logStderr(
+          `[Route] relay local auth refusal -> 503 for "${authRefusal.model}" (${authRefusal.mode}): local hop ${authRefusal.hop} answered HTTP 401 to this seat's credential`
+        );
+        const refused = c.json(
+          { error: { message: authRefusal.message, type: "overloaded_error", code: null } },
+          503,
+          { "retry-after": String(authRefusal.retryAfterSec) }
+        );
+        answeredRequest(ledgerReqN, refused);
+        return refused;
+      }
       // #1697 — the request's answer is known BEFORE any rebuild: the ledger
       // joins by response identity.
       answeredRequest(ledgerReqN, cascaded);
@@ -5140,7 +5259,12 @@ export async function createProxyServer(
         // marker on the translated error it reads a plain 5xx — the hub's own
         // death — and replays locally (sk-agent and nb_coder ride this ingress).
         // The same carry as the notice and the served-model header below.
-        return carryUpstreamErrorMarker(response, c.json(oaiErr, response.status as any));
+        // #1963 — the upstream-auth marker (#1963) rides the same rebuild, same
+        // site: a plain seat's 401 keeps its typed fact on this wire too.
+        return carryUpstreamAuthRefusal(
+          response,
+          carryUpstreamErrorMarker(response, c.json(oaiErr, response.status as any))
+        );
       }
 
       if (wantsStream) {
