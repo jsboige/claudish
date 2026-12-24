@@ -25,6 +25,12 @@ def ms(hours):
     return int((NOW + dt.timedelta(hours=hours)).timestamp() * 1000)
 
 
+def token(used, reset, seen, window='7d'):
+    """One credential of /health `anthropicUsage`, read `seen` hours from now."""
+    return {'slot': 1, 'windows': {window: {'utilization': used, 'resetAt': ms(reset) // 1000}},
+            'readAtMs': {'windows': {window: {'utilization': ms(seen), 'resetAt': ms(seen)}}}}
+
+
 def payloads():
     return {
         'zai': {'data': {'limits': [
@@ -39,6 +45,8 @@ def payloads():
                  'limits': [{'window': {'duration': 300, 'timeUnit': 'TIME_UNIT_MINUTE'},
                              'detail': {'limit': '100', 'used': '5', 'remaining': '95', 'resetTime': iso(4)}}],
                  'usages': {'limit_month_total': {'used_ratio': 0.6038, 'reset_time': iso(500)}}},
+        'anthropic': {'anthropicUsage': {'credentials': [
+            token(.64, 28, seen=-7), token(.74, 28, seen=-.1), token(.70, 28, seen=-2)]}},
         'openai': {'codexUsage': {'accounts': [
             {'slot': 1, 'weeklyUsedPercent': 48, 'weeklyResetAt': ms(100) // 1000, 'observedAtMs': ms(-.1)}]}},
         'deepseek': {'is_available': True, 'balance_infos': [
@@ -78,7 +86,31 @@ class PlanQuotas(unittest.TestCase):
         self.assertEqual([(g['plan'], g['window'], g['used'], g['reset']) for g in gauges], [
             ('zai', '5 h', 62, iso(2)), ('minimax', '5 h', 5, iso(3)), ('minimax', 'semaine', 45, iso(90)),
             ('kimi', '5 h', 5, iso(4)), ('kimi', 'semaine', 0, iso(120)), ('kimi', 'mois', 60.4, iso(500)),
-            ('openai', 'semaine', 48, iso(100))])
+            ('anthropic', 'semaine', 74, iso(28)), ('openai', 'semaine', 48, iso(100))])
+
+    def test_the_freshest_token_speaks_for_the_anthropic_account(self):
+        def read(*tokens):
+            return q.read_anthropic({'anthropicUsage': {'credentials': list(tokens)}})
+        # The order of the slots says nothing, nor does the highest percent: a week just reset reads lower.
+        self.assertEqual([(g['window'], g['used'], g['seen']) for g in read(
+            token(.02, 160, seen=-.1), token(.98, -.5, seen=-.6), token(.9, 30, seen=-3))], [('semaine', 2, iso(-.1))])
+        # Each window has its own freshest token.
+        self.assertEqual([(g['window'], g['used'], g['reset']) for g in read(
+            token(.7, 28, seen=-1), token(.31, 2, seen=-2, window='5h'), token(.74, 28, seen=-.1))],
+            [('semaine', 74, iso(28)), ('5 h', 31, iso(2))])
+        # Two resets to come inside one hour: two accounts, named instead of mixed.
+        two = {**payloads(), 'anthropic': {'anthropicUsage': {'credentials': [
+            token(.2, 90, seen=-.1), token(.74, 28, seen=-.5)]}}}
+        gauges, failed = q.normalise(two)
+        self.assertNotIn('anthropic', {g['plan'] for g in gauges})
+        self.assertIn('two accounts', failed['anthropic'])
+        # A token without its percent or its reset is no reading; a hub that relayed nothing yet is named.
+        half = token(.5, 28, seen=-.1)
+        half['windows']['7d']['resetAt'] = None
+        self.assertEqual(read(half, token(.4, 28, seen=-1))[0]['used'], 40)
+        for silent in ({}, {'anthropicUsage': {'credentials': []}}):
+            self.assertEqual(q.normalise({**payloads(), 'anthropic': silent})[1],
+                             {'anthropic': 'ValueError: no gauge in the answer'})
 
     def test_a_full_kimi_window_comes_without_its_remaining(self):
         answers = payloads()
@@ -100,7 +132,7 @@ class PlanQuotas(unittest.TestCase):
         self.assertEqual(q.normalise({**payloads(), 'zai': {'data': {'limits': []}}})[1],
                          {'zai': 'ValueError: no gauge in the answer'})
         gauges, failed = q.normalise(answers)
-        self.assertEqual([g['plan'] for g in gauges], ['openai', 'deepseek'])
+        self.assertEqual([g['plan'] for g in gauges], ['anthropic', 'openai', 'deepseek'])
         self.assertEqual(set(failed), {'kimi', 'zai', 'minimax'})
         self.assertIn('HTTP 401', failed['kimi'])
 
@@ -186,6 +218,9 @@ class PlanQuotas(unittest.TestCase):
         self.assertIn('tient', say(60, 1, 40))
         self.assertIn('rythme inconnu', say(60, None, None))
         self.assertIn('arrêt', say(60, 0, None))
+        # A gauge nobody has read since its reset is neither full nor heading for a wall.
+        self.assertIn('plus rien lu', say(100, 5, 0, reset_h=-1))
+        self.assertIn('plus rien lu', say(60, 10, 4, reset_h=-1))
 
     def test_a_reset_before_its_time_is_told_from_an_announced_one(self):
         self.assertEqual(len(q.early_resets(rows((2, 100, 120), (0, 0, 120)))), 1)
@@ -234,17 +269,17 @@ class PlanQuotas(unittest.TestCase):
         self.assertIn('solde 500.00 $\n', text)
         self.assertRegex(text, r'\| 3 h \| 1\.25 \$ \| — \| — \|\n\| 24 h \(relevés sur 2\.5 h\)')
         self.assertNotIn('| deepseek |', text)                          # money has its own table
-        self.assertEqual(len(self.history.read_text(encoding='utf-8').splitlines()), 4 + 8)
+        self.assertEqual(len(self.history.read_text(encoding='utf-8').splitlines()), 4 + 9)
 
     def test_a_torn_line_costs_itself_only(self):
         self.history.parent.mkdir()
         self.history.write_text('{"ts": "torn', encoding='utf-8')
         self.run_main(payloads())
-        self.assertEqual(len(q.load(self.history, NOW - dt.timedelta(days=1))), 8)
+        self.assertEqual(len(q.load(self.history, NOW - dt.timedelta(days=1))), 9)
 
     def test_no_record_leaves_no_trace_and_json_is_json(self):
         code, text = self.run_main(payloads(), '--no-record', '--json')
-        self.assertEqual((code, len(json.loads(text)['gauges'])), (0, 8))
+        self.assertEqual((code, len(json.loads(text)['gauges'])), (0, 9))
         self.assertFalse(self.history.exists())
 
     def test_the_exit_code_tells_a_silent_plan_from_a_missing_hub(self):
@@ -269,6 +304,13 @@ class PlanQuotas(unittest.TestCase):
         self.assertEqual(answers['zai'], {'a': 1})
         self.assertEqual(str(answers['kimi']), 'no key')
         self.assertIsInstance(answers['openai'], OSError)
+        self.assertIsInstance(answers['anthropic'], OSError)
+        health = io.BytesIO(json.dumps({'codexUsage': {}, 'anthropicUsage': {}}).encode())
+        with mock.patch.object(q.subprocess, 'run', return_value=done), \
+                mock.patch.object(q.urllib.request, 'urlopen', return_value=health):
+            answers = q.ask('hub', 'http://x')
+        self.assertEqual(answers['anthropic'], {'codexUsage': {}, 'anthropicUsage': {}})
+        self.assertEqual(answers['openai'], answers['anthropic'])
         for failure in (subprocess.CompletedProcess([], 1, '', '\nNo such container: hub\n'), FileNotFoundError()):
             kind = 'side_effect' if isinstance(failure, Exception) else 'return_value'
             with mock.patch.object(q.subprocess, 'run', **{kind: failure}), self.assertRaises(OSError):
