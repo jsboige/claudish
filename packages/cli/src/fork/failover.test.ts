@@ -261,7 +261,7 @@ describe("#1515 — the walk's own record is the licence the stream gate honours
   it("a walk record opens the gate while nothing is armed, and dedups per step", () => {
     const ctx = {};
     expect(isFailoverActive("sonnet")).toBe(false);
-    recordServedStepForNotices(ctx, "sonnet", STEP, 0, undefined, { walk: WALK_529 });
+    recordServedStepForNotices(ctx, "sonnet", STEP, 0, undefined, undefined, { walk: WALK_529 });
     const rec = servedStepForNotices(ctx, "sonnet");
     expect(rec).toBeDefined();
     expect(rec!.walk).toEqual({ triggerStatus: 529 });
@@ -270,9 +270,15 @@ describe("#1515 — the walk's own record is the licence the stream gate honours
     // One notice per session and step — the banner-storm objection.
     expect(consumeStreamNotice("sonnet", "walk-sess", undefined, rec)).toBeNull();
     // Depth-keyed like an armed cascade: a NEW step of the same session is told.
-    recordServedStepForNotices(ctx, "sonnet", { ...STEP, target: "s1@y" }, 1, undefined, {
-      walk: WALK_529,
-    });
+    recordServedStepForNotices(
+      ctx,
+      "sonnet",
+      { ...STEP, target: "s1@y" },
+      1,
+      undefined,
+      undefined,
+      { walk: WALK_529 }
+    );
     expect(
       consumeStreamNotice("sonnet", "walk-sess", undefined, servedStepForNotices(ctx, "sonnet"))
     ).toContain("2nd fallback");
@@ -291,7 +297,9 @@ describe("#1515 — the walk's own record is the licence the stream gate honours
     // The OpenAI ingress's consumers send no metadata.user_id: the header
     // channel must not depend on a session (the measured incident's shape).
     const walkCtx = {};
-    recordServedStepForNotices(walkCtx, "sonnet", STEP, 0, undefined, { walk: WALK_529 });
+    recordServedStepForNotices(walkCtx, "sonnet", STEP, 0, undefined, undefined, {
+      walk: WALK_529,
+    });
     expect(walkNoticeTextForAnonymous("sonnet", servedStepForNotices(walkCtx, "sonnet"))).toContain(
       "deepseek-flash"
     );
@@ -376,7 +384,7 @@ describe("#1515 — the walk's own record is the licence the stream gate honours
 
   it("every channel reads the same text — the non-streamed builder returns the walk text, never the armed form", () => {
     const ctx = {};
-    recordServedStepForNotices(ctx, "sonnet", STEP, 0, undefined, { walk: WALK_529 });
+    recordServedStepForNotices(ctx, "sonnet", STEP, 0, undefined, undefined, { walk: WALK_529 });
     const rec = servedStepForNotices(ctx, "sonnet")!;
     const walkText = buildWalkNoticeText("sonnet", STEP, 0, WALK_529);
     expect(walkNoticeTextForAnonymous("sonnet", rec)).toBe(walkText);
@@ -429,7 +437,7 @@ describe("#1515 — the walk's own record is the licence the stream gate honours
     // dedup space that session's only notice was the walk's "for this request
     // only", and the persistent substitution that followed was never announced.
     const ctx = {};
-    recordServedStepForNotices(ctx, "sonnet", STEP, 0, undefined, { walk: WALK_529 });
+    recordServedStepForNotices(ctx, "sonnet", STEP, 0, undefined, undefined, { walk: WALK_529 });
     const walkText = consumeStreamNotice(
       "sonnet",
       "ladder-sess",
@@ -458,9 +466,15 @@ describe("#1515 — the walk's own record is the licence the stream gate honours
     expect(
       consumeStreamNotice("sonnet", "ladder-sess", undefined, servedStepForNotices(ctx, "sonnet"))
     ).toContain("temporarily exhausted");
-    recordServedStepForNotices(ctx, "sonnet", { ...STEP, target: "s1@y" }, 1, undefined, {
-      walk: WALK_529,
-    });
+    recordServedStepForNotices(
+      ctx,
+      "sonnet",
+      { ...STEP, target: "s1@y" },
+      1,
+      undefined,
+      undefined,
+      { walk: WALK_529 }
+    );
     expect(
       consumeStreamNotice("sonnet", "ladder-sess", undefined, servedStepForNotices(ctx, "sonnet"))
     ).toContain("for this request only");
@@ -469,7 +483,7 @@ describe("#1515 — the walk's own record is the licence the stream gate honours
   // ── composition with #1840 (this line): the header channel of a NAMED session ──
   it("#1840 × #1515 — a NAMED session's header carries the walk notice on EVERY response, and writes no banner mark", () => {
     const ctx = {};
-    recordServedStepForNotices(ctx, "sonnet", STEP, 0, undefined, { walk: WALK_529 });
+    recordServedStepForNotices(ctx, "sonnet", STEP, 0, undefined, undefined, { walk: WALK_529 });
     const rec = servedStepForNotices(ctx, "sonnet")!;
     const walkText = buildWalkNoticeText("sonnet", STEP, 0, WALK_529);
     // No dedup on the header channel — the #1840 rule, applied to a walk.
@@ -523,7 +537,9 @@ describe("#1515 — the walk's own record is the licence the stream gate honours
     ).toBeNull();
     // A record of ANOTHER role is not this request's substitution.
     const walkCtx = {};
-    recordServedStepForNotices(walkCtx, "sonnet", STEP, 0, undefined, { walk: WALK_529 });
+    recordServedStepForNotices(walkCtx, "sonnet", STEP, 0, undefined, undefined, {
+      walk: WALK_529,
+    });
     expect(
       namedStreamNoticeTextForHeader(
         "opus",
