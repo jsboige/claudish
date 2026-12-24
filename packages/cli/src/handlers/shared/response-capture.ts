@@ -192,6 +192,15 @@ export function appendUpstreamError(entry: {
   provider: string;
   status: number;
   body: string;
+  /**
+   * #1876 — which subscription window refused, and the reset it announced
+   * (a native 429's `representative-claim`, read by anthropic-usage-watch).
+   * Additive on the NDJSON line: readers of the five original fields ignore
+   * it. `unknown` / null mean the refusal named no window; any other status
+   * leaves the line the five fields it always was.
+   */
+  rateLimitWindow?: string;
+  rateLimitResetAt?: number | null;
 }): void {
   const captureDir = process.env.CLAUDISH_CAPTURE_DIR;
   if (!captureDir) return;
@@ -203,6 +212,9 @@ export function appendUpstreamError(entry: {
       provider: entry.provider,
       status: entry.status,
       body: String(entry.body).slice(0, 2048),
+      // #1876 — additive: only present when the caller read a refusal's window.
+      ...(entry.rateLimitWindow !== undefined && { rateLimitWindow: entry.rateLimitWindow }),
+      ...(entry.rateLimitResetAt !== undefined && { rateLimitResetAt: entry.rateLimitResetAt }),
     });
     // Kept SYNCHRONOUS on purpose: appends must not interleave, the payload is
     // capped at 2 KB, and this path only runs on an upstream error - it is not

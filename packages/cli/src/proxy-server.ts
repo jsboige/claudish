@@ -283,6 +283,9 @@ import {
 } from "./providers/routing-rules.js";
 import { getDeclaredContextLimit } from "./providers/runtime-providers.js";
 import { shadowedEndpointRefusal } from "./providers/shadowed-endpoint.js";
+// #1876 — Anthropic's own subscription gauges, read by the native handler's
+// observer (anthropic-usage-watch.ts). Additive on /health; nothing gates on it.
+import { anthropicUsageHealth } from "./providers/transport/anthropic-usage-watch.js";
 import { discoverProviderProbeModel } from "./providers/transport/provider-model-discovery.js";
 import type { ProviderTransport } from "./providers/transport/types.js";
 import {
@@ -3797,6 +3800,15 @@ export async function createProxyServer(
         captureBindWrite: captureBindWriteVerdict(),
         // #1209 (2/2), #641 R3a: what the boot probe measured on THIS runtime
         clientGoneDetect: getClientGoneDetection(),
+        // #1876 — Anthropic's own gauges as the last native responses reported
+        // them: one entry per credential (keyed by a digest), the 5 h and 7 d
+        // windows' utilization (a FRACTION: 0.37 = 37 %) and reset (epoch
+        // seconds), the last status, the claim, and when each field was read.
+        // A field a response did not carry keeps its previous value and its
+        // own read time — never 0. Always present: an empty list means THIS
+        // process has served no native response yet; on a NOMINAL relay seat
+        // the reading an operator wants is the HUB's. Additive; nothing gates.
+        anthropicUsage: anthropicUsageHealth(),
       },
       stalled ? 503 : 200
     );
