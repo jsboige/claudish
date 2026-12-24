@@ -798,10 +798,17 @@ if ($res.Ok) {
 }
 $windowLastKey = ''
 $windowLastTs = ''
+# #1816 AC3: the window's INDEX - its line identities and its extent, in ONE
+# pass. The ladder adjudicates the SAME window at every rung (only the rung's
+# slice changes), so the index is built once per tick and handed to every
+# adjudication below. It is dropped as soon as the pool is replaced by a
+# door-2 read (the pool is then the slice, not the window).
+$windowIndex = $null
 $tailNewestTs = ''
 $tailNewestText = ''
 if ($res.Ok -and $coherence.Verdict -ne 'stale') {
-    $winExtent = Get-DockerLinesExtent -Lines $pool
+    $winExtent = New-DockerLineSetIndex -Lines $pool
+    $windowIndex = $winExtent
     $windowLastTs = [string]$winExtent.LastTs
     $windowLastKey = [string]$winExtent.LastKey
     try {
@@ -976,12 +983,15 @@ if ($res.Ok -and ($coherence.Verdict -eq 'coherent' -or $coherence['DepthProbeNe
                 # the whole window - as the fitted rung does.
                 $span = Test-DockerRungSpans -TailOldest $tailOldest -SinceUtc $sinceUtc
                 if ($span.Spans) {
-                    $fitVerdict = Test-DockerFittedRungSpan -WindowLines $pool -SliceOk $sliceOk -SliceLines $slicePool -TailOldest $tailOldest -SinceUtc $sinceUtc -UntilUtc $untilUtc
+                    $fitVerdict = Test-DockerFittedRungSpan -WindowLines $pool -SliceOk $sliceOk -SliceLines $slicePool -TailOldest $tailOldest -SinceUtc $sinceUtc -UntilUtc $untilUtc -WindowIndex $windowIndex
                     if ($fitVerdict.Verdict -eq 'closed') {
                         # Door 2's read IS the window: the pool it replaces
                         # feeds the sink's allowlist like any window read.
                         $door1Lines = @($pool).Count
                         $pool = @($slicePool)
+                        # The pool is the slice now: the window's index does
+                        # not describe it any more.
+                        $windowIndex = $null
                         $spanDepth = $depth
                         $door2Depth = $depth
                         $door2StartUtc = [string]$fitVerdict.OldestTs
@@ -1041,7 +1051,7 @@ if ($res.Ok -and ($coherence.Verdict -eq 'coherent' -or $coherence['DepthProbeNe
             $reachRungs = @($reachRungs) + @(@{ Depth = $depth; OldestTs = $rungOldest })
             $prevRung = @{ Depth = $depth; SliceCount = $sliceCount; OldestTs = $rungOldest }
             $door2Lines = @($door2Lines) + @(, @($slicePool))
-            $span = Test-DockerWindowTailSpan -WindowLines $pool -SliceOk $sliceOk -SliceLines $slicePool -TailOldest $tailOldest -SinceUtc $sinceUtc
+            $span = Test-DockerWindowTailSpan -WindowLines $pool -SliceOk $sliceOk -SliceLines $slicePool -TailOldest $tailOldest -SinceUtc $sinceUtc -WindowIndex $windowIndex
             if ($span.Verdict -eq 'doors-disagree') {
                 $coherence = @{ Verdict = 'doors-disagree'; Reason = [string]$span.Reason }
                 $door1StopUtc = [string]$span.Door1StopUtc
@@ -1225,11 +1235,14 @@ if ($res.Ok -and ($coherence.Verdict -eq 'coherent' -or $coherence['DepthProbeNe
         }
         if ($null -ne $fitted) {
             $fitProbe = @{ Ok = $true; FirstTs = [string]$fitted.OldestTs; Depth = [int]$fitted.Depth; Code = 0 }
-            $fitVerdict = Test-DockerFittedRungSpan -WindowLines $pool -SliceOk ([bool]$fitted.SliceOk) -SliceLines $fitted.Pool -TailOldest $fitProbe -SinceUtc $sinceUtc -UntilUtc $untilUtc
+            $fitVerdict = Test-DockerFittedRungSpan -WindowLines $pool -SliceOk ([bool]$fitted.SliceOk) -SliceLines $fitted.Pool -TailOldest $fitProbe -SinceUtc $sinceUtc -UntilUtc $untilUtc -WindowIndex $windowIndex
             if ($fitVerdict.Verdict -eq 'closed') {
                 # Door 2's read IS the window: the pool it replaces feeds the
                 # sink's allowlist like any window read.
                 $pool = @($fitted.Pool)
+                # The pool is the fitted read now: the window's index does
+                # not describe it any more.
+                $windowIndex = $null
                 $spanDepth = [int]$fitted.Depth
                 $door2Depth = [int]$fitted.Depth
                 $door2StartUtc = [string]$fitVerdict.OldestTs
@@ -1295,7 +1308,7 @@ if ($res.Ok -and ($coherence.Verdict -eq 'coherent' -or $coherence['DepthProbeNe
                     $coherence['RetainedStartUtc'] = $wholeStart
                     if ($null -ne $lastAnswer) {
                         $rungProbe = @{ Ok = $true; FirstTs = [string]$lastAnswer.OldestTs }
-                        $span = Test-DockerWindowTailSpan -WindowLines $pool -SliceOk ([bool]$lastAnswer.SliceOk) -SliceLines $lastAnswer.Pool -TailOldest $rungProbe -SinceUtc $sinceUtc -RetainedStartUtc $wholeStart
+                        $span = Test-DockerWindowTailSpan -WindowLines $pool -SliceOk ([bool]$lastAnswer.SliceOk) -SliceLines $lastAnswer.Pool -TailOldest $rungProbe -SinceUtc $sinceUtc -RetainedStartUtc $wholeStart -WindowIndex $windowIndex
                         if ($span.Verdict -eq 'doors-disagree') {
                             $coherence = @{ Verdict = 'doors-disagree'; Reason = [string]$span.Reason }
                             $door1StopUtc = [string]$span.Door1StopUtc
