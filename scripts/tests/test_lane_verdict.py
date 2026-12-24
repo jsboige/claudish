@@ -36,9 +36,11 @@ def row(machine="myia-po-2027", workspace="claudish", session8="aaaaaaaa",
 
 
 def pr(number=5, body="", created="2026-12-15T09:00:00Z", merged=None,
-       repo="https://api.github.com/repos/jsboige/CoursIA"):
+       repo="https://api.github.com/repos/jsboige/CoursIA", merge_message=None, head_message=None,
+       author_type="User"):
     return {"repository_url": repo, "number": number, "created_at": created, "body": body,
-            "pull_request": {"merged_at": merged}}
+            "pull_request": {"merged_at": merged}, "merge_commit_message": merge_message,
+            "head_commit_message": head_message, "user": {"type": author_type}}
 
 
 def write_ledger(folder, rows, day="2026-12-15"):
@@ -63,13 +65,149 @@ class AttributionTests(unittest.TestCase):
     def test_no_rule_means_unattributed(self):
         self.assertEqual(MOD.parse_pr_attribution("just a body, no attribution"), set())
 
-    def test_grain_line_without_angle_brackets_is_not_guessed(self):
-        body = "Grain: #1234 lane myia-po-2027:CoursIA-2\n"
-        self.assertEqual(MOD.parse_pr_attribution(body), set())
+    def test_the_canonical_grain_line_has_no_angle_brackets(self):
+        # variation-protocol.md writes `lane <machine:workspace>` as a placeholder.
+        body = "Grain: MED/notebook-dotnet -- lane myia-po-2024:CoursIA-2 -- prev: MED/x #34180\n"
+        self.assertEqual(MOD.parse_pr_attribution(body), {"myia-po-2024:CoursIA-2"})
+        body = "Grain: LIGHT/infra -- lane `myia-ai-01:CoursIA`.\n"
+        self.assertEqual(MOD.parse_pr_attribution(body), {"myia-ai-01:CoursIA"})
+
+    def test_a_grain_line_without_a_machine_workspace_shape_is_not_guessed(self):
+        self.assertEqual(MOD.parse_pr_attribution("Grain: #1234 lane claudish\n"), set())
 
     def test_only_the_first_grain_line_speaks(self):
         body = "Grain: #1 no lane here\nGrain: #2 lane <myia-po-2027:other>\n"
         self.assertEqual(MOD.parse_pr_attribution(body), set())
+
+
+class SourceTests(unittest.TestCase):
+    """The lane comes from the merge commit, else the head commit, else the body."""
+
+    MERGED = "2026-12-15T08:00:00Z"
+
+    def attributed(self, **kw):
+        item = MOD.normalize_pr(pr(**kw))
+        return item["lanes"], item["source"]
+
+    def test_merge_commit_trailer(self):
+        self.assertEqual(
+            self.attributed(merged=self.MERGED, merge_message="feat: x (#5)\n\nLane: myia-po-2027:claudish\n",
+                            head_message="y\n\nLane: myia-po-2023:claudish",
+                            body="Lane: myia-po-2025:claudish"),
+            (["myia-po-2027:claudish"], "merge"))
+
+    def test_head_commit_trailer_when_the_merge_commit_names_none(self):
+        self.assertEqual(
+            self.attributed(merged=self.MERGED, merge_message="Merge pull request #5 from a/b",
+                            head_message="fix: y\r\n\r\nLane: myia-po-2023:claudish\r\nCo-Authored-By: z",
+                            body="Lane: myia-po-2025:claudish"),
+            (["myia-po-2023:claudish"], "head"))
+
+    def test_body_when_no_commit_names_a_lane(self):
+        self.assertEqual(
+            self.attributed(merged=self.MERGED, merge_message="squash without trailer",
+                            head_message="fix: y", body="Lane: myia-po-2025:claudish"),
+            (["myia-po-2025:claudish"], "body"))
+
+    def test_an_unmerged_pr_has_no_merge_commit_to_read(self):
+        self.assertEqual(
+            self.attributed(merge_message="test merge\n\nLane: myia-po-2027:claudish",
+                            head_message="fix: y\n\nLane: myia-po-2023:claudish"),
+            (["myia-po-2023:claudish"], "head"))
+
+    def test_nothing_names_a_lane(self):
+        self.assertEqual(self.attributed(merged=self.MERGED, merge_message="a", head_message="b"), ([], None))
+
+    def test_the_source_is_counted_per_lane_and_printed(self):
+        items = [MOD.normalize_pr(i) for i in (
+            pr(number=1, head_message="a\n\nLane: myia-po-2027:claudish"),
+            pr(number=2, body="Lane: myia-po-2027:claudish"),
+            pr(number=3, merged=self.MERGED, merge_message="a\n\nLane: myia-po-2027:claudish"))]
+        result = MOD.compute([], items, {}, MOD.timestamp(SINCE), MOD.timestamp(NOW), 12, 1000000)
+        entry = result["entries"]["myia-po-2027:claudish"]
+        self.assertEqual(entry["pr_sources"], {"head": 1, "body": 1, "merge": 1})
+        for compact in (False, True):
+            text = MOD.render(result, {"lines": 1, "malformed": 0, "missing": []}, compact=compact)
+            self.assertIn("source PR", text)
+            self.assertIn("merge 1 head 1 body 1", text)
+
+
+class OffLaneTests(unittest.TestCase):
+    """A PR that is nobody's lane work, by its own declaration, suspends no verdict."""
+
+    def verdict(self, *prs):
+        items = [MOD.normalize_pr(i) for i in prs]
+        rows = [row(out=2000000, _time=at())]
+        result = MOD.compute(rows, items, {}, MOD.timestamp(SINCE), MOD.timestamp(NOW), 12, 1000000)
+        return result, result["entries"]["myia-po-2027:claudish"]["verdict"]
+
+    def test_bot_and_off_fleet_prs_are_set_aside_and_named(self):
+        repo = "https://api.github.com/repos/jsboige/claudish"
+        result, verdict = self.verdict(
+            pr(number=1, author_type="Bot", repo=repo),
+            pr(number=2, body="**Hors flotte — session cloud.**\n\ntexte", repo=repo))
+        self.assertEqual(verdict, "consomme sans produire")
+        self.assertEqual(result["unattributed_prs"]["off_lane"], {"bot": 1, "hors flotte": 1})
+        text = MOD.render(result, {"lines": 1, "malformed": 0, "missing": []}, compact=True)
+        self.assertIn("PR hors lane : bot 1, hors flotte 1", text)
+
+    def test_a_mention_further_down_is_not_a_declaration(self):
+        repo = "https://api.github.com/repos/jsboige/claudish"
+        result, verdict = self.verdict(pr(number=1, body="Titre\n\nHors flotte aussi concernee.", repo=repo))
+        self.assertEqual(verdict, "non concluant")
+        self.assertEqual(result["unattributed_prs"]["off_lane"], {})
+
+    def test_a_bot_pr_that_names_a_lane_still_counts_for_it(self):
+        item = MOD.normalize_pr(pr(author_type="Bot", body="Lane: myia-po-2027:claudish"))
+        self.assertEqual((item["lanes"], item["off_lane"]), (["myia-po-2027:claudish"], None))
+
+
+class SearchTests(unittest.TestCase):
+    """gh_search reads GraphQL pages without a call per PR; a partial read is no read."""
+
+    def run_with(self, stdout, returncode=0):
+        calls = []
+
+        def fake_run(command, **kw):
+            calls.append(command)
+            return subprocess.CompletedProcess(command, returncode, stdout, "")
+
+        real = MOD.subprocess.run
+        MOD.subprocess.run = fake_run
+        try:
+            return MOD.gh_search("repo:o/r is:pr"), calls
+        finally:
+            MOD.subprocess.run = real
+
+    def page(self, nodes, count=None):
+        return {"data": {"search": {"issueCount": len(nodes) if count is None else count,
+                                    "nodes": nodes}}}
+
+    def node(self, number, **kw):
+        base = {"number": number, "body": "", "createdAt": "2026-12-15T09:00:00Z", "mergedAt": None,
+                "repository": {"nameWithOwner": "jsboige/CoursIA"}, "mergeCommit": None,
+                "commits": {"nodes": [{"commit": {"message": "h\n\nLane: myia-po-2027:claudish"}}]}}
+        base.update(kw)
+        return base
+
+    def test_pages_map_to_search_shaped_items_in_one_call(self):
+        pages = [self.page([self.node(1), {}]),
+                 self.page([self.node(2, mergedAt="2026-12-15T10:00:00Z",
+                                      mergeCommit={"message": "m\n\nLane: myia-ai-01:claudish"})])]
+        items, calls = self.run_with(json.dumps(pages))
+        self.assertEqual(len(calls), 1)
+        first, second = [MOD.normalize_pr(i) for i in items]
+        self.assertEqual((first["repo"], first["lanes"], first["source"]),
+                         ("jsboige/CoursIA", ["myia-po-2027:claudish"], "head"))
+        self.assertEqual((second["lanes"], second["source"]), (["myia-ai-01:claudish"], "merge"))
+
+    def test_more_results_than_the_search_cap_is_not_a_read(self):
+        items, _ = self.run_with(json.dumps([self.page([self.node(1)], count=1001)]))
+        self.assertIsNone(items)
+
+    def test_a_refused_or_garbled_call_is_not_a_read(self):
+        self.assertIsNone(self.run_with("", returncode=1)[0])
+        self.assertIsNone(self.run_with('[{"errors": [{"message": "x"}]}]')[0])
 
 
 class SessionMapTests(unittest.TestCase):
