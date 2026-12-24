@@ -985,6 +985,24 @@ middleware (Hono: a middleware must assign `c.res`, not return a response, when 
 finalised). A forward that the hub answered — including the hub's own 401 — carries no label: the hub
 is the route, and it is not local.
 
+**The mode is the one DECIDED AT ROUTING, not the relay state at the answer (review 24/12).** The
+route reads `relay.alive` once, before its relay branch, and stores the resulting mode with the mark
+(`markRelayLocalAnswer(c, mode)`); the label, the #1405 sentence and the #1963 (A) conversion all
+read that stored mode. Reading the liveness later — when the answer is built — names a route the
+request did not take: a request routed while AUTONOMOUS whose local serve outlasts the hub's recovery
+was labelled `forward-fell-through`, i.e. a forward that never happened, which is the misreading
+#1963 exists to close. The mirror case is the forward that fails and *is* the failure that flips the
+seat: the route was a fall-through, and the seat's liveness is already false when the answer is built.
+
+Two consequences, both pinned: the local 400 `missing required field: model` of `/v1/messages`
+returns BEFORE the relay branch (it must — a NOMINAL forward of `{}` made the hub pay a 500, #1422),
+so it carries no routing mark and is labelled **in the guard**, with the relay state read there — the
+guard IS the routing moment for that answer (on `/v1/chat/completions` the same guard sits after the
+branch and the mark, so the middleware labels it); and the #1405 missing-credential refusal is raised
+by a routing read (`requestBucketOf`) that this fix leaves untouched — the mark is set before that
+read, so the refusal's sentence is built from the stored mode and from nothing else: no stored mode,
+no refusal.
+
 Not covered, stated: the native lane's own 401s (#296 is a 403, the OAuth-refresh 401 is built
 elsewhere) are not marked, so they are not converted; the marker is per-process, so it does not
 survive a hub hop — which is exactly what the NOMINAL-forward rule needs.

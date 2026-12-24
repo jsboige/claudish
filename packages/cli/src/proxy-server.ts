@@ -229,11 +229,12 @@ import {
 } from "./handlers/shared/served-model-header.js";
 import { carryUpstreamErrorMarker } from "./handlers/shared/upstream-error-marker.js";
 import {
-  isRelayLocalAnswer,
   labelRelayLocalError,
   markRelayLocalAnswer,
+  relayLocalAnswerMode,
   relayLocalMode,
   relayLocalWhy,
+  type RelayLocalMode,
 } from "./handlers/shared/relay-local-answer.js";
 import {
   carryUpstreamAuthRefusal,
@@ -346,7 +347,7 @@ function relayLocalRefusalEnabled(): boolean {
 function relayLocalRefusal(
   relay: RelayState | undefined,
   err: RoutingError,
-  loopedBack: boolean
+  routingMode: RelayLocalMode | null
 ): { message: string; model: string; mode: string; retryAfterSec: number } | null {
   if (!relay?.upstream || !relayLocalRefusalEnabled()) return null;
   // #1634 — the explicit no-credential class is TYPED (RoutingError.kind), not
@@ -368,8 +369,14 @@ function relayLocalRefusal(
   // a forward that never happened (review 04/12). #1963 moved the three modes
   // and their sentences into ONE table (relay-local-answer.ts): the label the
   // same response carries on the wire reads it too.
-  const mode = relayLocalMode(relay, loopedBack);
-  const why = relayLocalWhy(mode);
+  //
+  // The mode is the one DECIDED AT ROUTING, stored with the mark — the ONLY
+  // source here, never a re-read of `relay.alive` (review 24/12): this
+  // sentence and the response header are built from one value, so they cannot
+  // name two different routes. Both call sites sit after the mark; a null
+  // means the request is not a relay-local answer, and there is no refusal.
+  if (!routingMode) return null;
+  const why = relayLocalWhy(routingMode);
   // The router's own reason, WITHOUT its trailing hint (review 04/12): "Run:
   // claudish login codex" is the wrong advice on a seat that was never meant to
   // serve the model. The reason line stays — it names the chain it tried.
@@ -383,7 +390,7 @@ function relayLocalRefusal(
   const message =
     `Relay seat answered "${model}" locally because ${why}, and this seat holds no credential for it. ` +
     `Retry shortly and the hub will serve it. Routing detail: ${reason}`;
-  return { message, model, mode, retryAfterSec: RELAY_LOCAL_REFUSAL_RETRY_AFTER_SEC };
+  return { message, model, mode: routingMode, retryAfterSec: RELAY_LOCAL_REFUSAL_RETRY_AFTER_SEC };
 }
 
 // #1963 (A) — the other half of the state #1405 was written for. Its predicate
@@ -411,9 +418,11 @@ function relayLocalAuthRefusal(
   model: string,
   response: Response
 ): { message: string; model: string; mode: string; hop: string; retryAfterSec: number } | null {
-  if (!relay?.upstream || !relayLocalRefusalEnabled()) return null;
-  if (!isRelayLocalAnswer(c) || !isUpstreamAuthRefusal(response)) return null;
-  const mode = relayLocalMode(relay, requestLoopedBack(c));
+  const mode = relayLocalAnswerMode(c);
+  // `!mode` is implied by `!relay?.upstream` (a configured relay always marks
+  // before either call site); kept as the guard — an equivalent mutant (review 24/12).
+  if (!relay?.upstream || !relayLocalRefusalEnabled() || !mode) return null;
+  if (!isUpstreamAuthRefusal(response)) return null;
   const hop = upstreamAuthRefusalHop(c);
   return {
     message: relayLocalAuthRefusalMessage(model, mode, hop),
@@ -4660,10 +4669,10 @@ export async function createProxyServer(
     // c.json()/c.body() has FINALIZED it, and Hono's compose keeps `c.res` in
     // that case — a Response only returned by a middleware is ignored.
     const res = c.res;
-    const labeled = labelRelayLocalError(
-      res,
-      isRelayLocalAnswer(c) ? relayLocalMode(options.relay, requestLoopedBack(c)) : null
-    );
+    // The mode is the one DECIDED AT ROUTING (stored by markRelayLocalAnswer),
+    // never a re-read of `relay.alive` here: a local serve can outlast the hub's
+    // outage, and a late read would relabel it (review 24/12).
+    const labeled = labelRelayLocalError(res, relayLocalAnswerMode(c));
     if (labeled !== res) c.res = labeled;
     return labeled;
   };
@@ -4712,10 +4721,22 @@ export async function createProxyServer(
       // point, so there is nothing to close: the client gets the ordinary
       // error envelope, not a half-open stream.
       if (typeof body.model !== "string" || body.model.length === 0) {
-        return c.json(
+        // #1963 (review 24/12) — this 400 returns BEFORE the relay branch, so it
+        // carries no routing mark and the (B) middleware would label nothing.
+        // It is a LOCAL answer all the same (no forward was attempted): the
+        // label is applied here rather than by moving the guard, which MUST stay
+        // before any forward (#1422 — a NOMINAL forward of `{}` made the hub
+        // pay a 500). The relay state is read here, at routing.
+        const refusal = c.json(
           wrapAnthropicError(400, "missing required field: model", "invalid_request_error"),
           400
         );
+        return options.relay?.upstream
+          ? labelRelayLocalError(
+              refusal,
+              relayLocalMode(options.relay, requestLoopedBack(c))
+            )
+          : refusal;
       }
 
       // #306 — opt-in admission freeze, BEFORE the relay branch: the freeze
@@ -4757,7 +4778,16 @@ export async function createProxyServer(
       // heartbeat latched selfLoop, or an A→B→A cycle heartbeat identity cannot
       // see). Serving locally is the only reaction — never a refusal.
       const relay = options.relay;
-      if (relay?.upstream && requestLoopedBack(c)) {
+      // #1963 (review 24/12) — the mode is decided HERE, once, before the relay
+      // branch: `alive` is the liveness this request was ROUTED with. Reading it
+      // later (when the answer is built) would name a route the request did not
+      // take — a serve that outlasts the outage would be labelled
+      // `forward-fell-through` although no forward was ever attempted.
+      const loopedBack = relay?.upstream ? requestLoopedBack(c) : false;
+      const routingMode: RelayLocalMode | null = relay?.upstream
+        ? relayLocalMode(relay, loopedBack)
+        : null;
+      if (relay?.upstream && loopedBack) {
         log(
           `[Relay] request returned via ${HOPS_HEADER} — own id in hop list (boot window or relay cycle) — serving LOCALLY`,
           true
@@ -4769,7 +4799,7 @@ export async function createProxyServer(
       // #1963 (B) — from here on this seat ANSWERS LOCALLY: the relay is
       // AUTONOMOUS, the forward fell through, or the request looped back. The
       // error answers below carry the label; the (A) conversion reads the mark.
-      if (relay?.upstream) markRelayLocalAnswer(c);
+      if (routingMode) markRelayLocalAnswer(c, routingMode);
 
       // Log tool names in request for debugging WebSearch/WebFetch
       const toolNames = (body.tools || []).map((t: any) => t.name);
@@ -4954,7 +4984,7 @@ export async function createProxyServer(
         // #1405 — a relay seat answering locally has no credential for a
         // hub-only model by design; a terminal 400 is the wrong status there.
         // Answer 503 + retry-after so the client retries against the hub.
-        const refusal = relayLocalRefusal(options.relay, e, requestLoopedBack(c));
+        const refusal = relayLocalRefusal(options.relay, e, relayLocalAnswerMode(c));
         if (refusal) {
           logStderr(
             `[Route] relay local refusal -> 503 for "${refusal.model}" (${refusal.mode}): ${e.message}`
@@ -5049,7 +5079,13 @@ export async function createProxyServer(
       // #279: same hop-list gate as /v1/messages — a loop can enter on either
       // ingress.
       const relay = options.relay;
-      if (relay?.upstream && requestLoopedBack(c)) {
+      // #1963 (review 24/12) — same routing-time read as /v1/messages: the mode
+      // is the liveness this request was routed with, stored before any serve.
+      const loopedBack = relay?.upstream ? requestLoopedBack(c) : false;
+      const routingMode: RelayLocalMode | null = relay?.upstream
+        ? relayLocalMode(relay, loopedBack)
+        : null;
+      if (relay?.upstream && loopedBack) {
         log(
           `[Relay] request returned via ${HOPS_HEADER} — own id in hop list (boot window or relay cycle) — serving LOCALLY`,
           true
@@ -5060,7 +5096,7 @@ export async function createProxyServer(
       }
       // #1963 (B) — same mark, same meaning as /v1/messages: from here on this
       // seat answers locally.
-      if (relay?.upstream) markRelayLocalAnswer(c);
+      if (routingMode) markRelayLocalAnswer(c, routingMode);
 
       if (typeof openaiBody?.model !== "string" || openaiBody.model.length === 0) {
         return c.json(
@@ -5303,7 +5339,7 @@ export async function createProxyServer(
         // answered locally holds no credential for a hub-only model by design,
         // so it refuses 503 + retry-after (the client retries) instead of the
         // terminal 400 a plain seat still earns.
-        const refusal = relayLocalRefusal(options.relay, e, requestLoopedBack(c));
+        const refusal = relayLocalRefusal(options.relay, e, relayLocalAnswerMode(c));
         if (refusal) {
           logStderr(
             `[Route] relay local refusal -> 503 for "${refusal.model}" (${refusal.mode}): ${e.message}`
