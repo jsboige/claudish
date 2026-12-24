@@ -361,7 +361,7 @@ def test_the_cli():
         out = subprocess.run(
             [sys.executable, "-I", _TARGET, "--ledger-dir", directory,
              "--session", SESSION, "--since", SINCE, "--until", UNTIL],
-            capture_output=True, text=True, timeout=120)
+            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120)
         check("the CLI exits 0", out.returncode == 0, out.stderr[-400:])
         check("the report names the subset", "trimmable subset" in out.stdout)
         check("the floor verdict is printed", "FLOOR:" in out.stdout)
@@ -372,7 +372,7 @@ def test_the_cli():
         as_json = subprocess.run(
             [sys.executable, "-I", _TARGET, "--ledger-dir", directory,
              "--session", SESSION, "--since", SINCE, "--until", UNTIL, "--json"],
-            capture_output=True, text=True, timeout=120)
+            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120)
         payload = json.loads(as_json.stdout)
         check("the JSON agrees on the subset", payload["subset"] == 3)
         check("the JSON agrees on the share",
@@ -383,20 +383,20 @@ def test_the_cli():
         bad = subprocess.run(
             [sys.executable, "-I", _TARGET, "--ledger-dir", directory,
              "--session", "not-hex", "--since", SINCE, "--until", UNTIL],
-            capture_output=True, text=True, timeout=120)
+            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120)
         check("a wrong session is refused", bad.returncode == 2,
               "got %d" % bad.returncode)
         lowered = subprocess.run(
             [sys.executable, "-I", _TARGET, "--ledger-dir", directory,
              "--session", SESSION, "--since", SINCE, "--until", UNTIL,
              "--min-req", "3"],
-            capture_output=True, text=True, timeout=120)
+            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120)
         check("a floor of 3 is met", "OK" in lowered.stdout, lowered.stdout[-300:])
         widened = subprocess.run(
             [sys.executable, "-I", _TARGET, "--ledger-dir", directory,
              "--session", SESSION, "--since", SINCE, "--until", UNTIL,
              "--models", "glm*,MiniMax*", "--json"],
-            capture_output=True, text=True, timeout=120)
+            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120)
         payload = json.loads(widened.stdout)
         check("the patterns are overridable", payload["subset"] == 4,
               "subset=%s" % payload["subset"])
@@ -404,7 +404,7 @@ def test_the_cli():
             [sys.executable, "-I", _TARGET, "--ledger-dir",
              os.path.join(directory, "nope"), "--session", SESSION,
              "--since", SINCE, "--until", UNTIL],
-            capture_output=True, text=True, timeout=120)
+            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120)
         check("a missing ledger dir exits 2", missing.returncode == 2,
               "got %d" % missing.returncode)
 
