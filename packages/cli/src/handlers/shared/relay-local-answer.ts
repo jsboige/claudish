@@ -16,8 +16,9 @@
  *     same table, so two labels of one answer cannot drift apart.
  *   - `RELAY_LOCAL_HEADER` — the label: `x-claudish-relay-local: <mode>` rides
  *     every ERROR answer (status >= 400) a relay seat rendered locally.
- *   - `markRelayLocalAnswer` / `isRelayLocalAnswer` — per request: did it enter
- *     the local serving pipeline (i.e. no forward answered it)?
+ *   - `markRelayLocalAnswer(c, mode)` / `relayLocalAnswerMode(c) /
+ *     `isRelayLocalAnswer` — per request: did it enter the local serving
+ *     pipeline (i.e. no forward answered it), and WHY, as decided at routing.
  *
  * A healthy answer (status < 400) is deliberately NOT labelled. The label is a
  * rebuilt Response, and on this route a healthy answer is a live SSE stream —
@@ -37,11 +38,16 @@ export type RelayLocalMode = "loop-back" | "forward-fell-through" | "autonomous"
 export const RELAY_LOCAL_HEADER = "x-claudish-relay-local";
 
 /**
- * The mode of a local answer, from the relay state at the moment the answer is
- * built. #279's loop-back serves locally with NO forward attempt — its own
- * name, or an operator reads a forward that never happened (review 04/12).
- * `loopedBack` wins over `alive`: the relay being alive is exactly what a
- * loop-back request's own hop list overrode.
+ * The mode of a local answer. `alive` is the relay's liveness AT ROUTING TIME
+ * (read once by the route, before its relay branch), NOT the liveness when the
+ * answer happens to be built — the reviewer of 24/12 (PR #1977) measured the
+ * drift: a request routed while AUTONOMOUS whose local serve outlasts the hub's
+ * recovery would be labelled `forward-fell-through`, i.e. a forward that never
+ * happened, which is the very misreading #1963 exists to close.
+ * #279's loop-back serves locally with NO forward attempt — its own name, or an
+ * operator reads a forward that never happened (review 04/12). `loopedBack`
+ * wins over `alive`: the relay being alive is exactly what a loop-back
+ * request's own hop list overrode.
  */
 export function relayLocalMode(
   relay: { alive: boolean } | undefined,
@@ -65,7 +71,7 @@ export function relayLocalWhy(mode: RelayLocalMode): string {
 
 // Per-request state on the Context — the `step-skip.ts` seam (WeakMap on the
 // Context): cleared by construction when the request's Context is collected.
-const localAnswers = new WeakSet<object>();
+const localAnswers = new WeakMap<object, RelayLocalMode>();
 
 /**
  * The request enters the local serving pipeline: no forward answered it (the
@@ -73,24 +79,38 @@ const localAnswers = new WeakSet<object>();
  * Called once per ingress, right after the relay branch — BEFORE every return
  * the local pipeline can produce, so an answer that never reaches the cascade
  * (the web-tool interception, a budget admission) is labelled like one that
- * does. Best-effort: a lost mark degrades to an unlabelled answer, never a
- * crash.
+ * does. `mode` is the mode AT ROUTING TIME: the route read `relay.alive` once,
+ * before deciding whether to forward, and hands the decision here — nothing
+ * downstream reads the relay state again, so a hub recovery mid-serve cannot
+ * relabel the request (review 24/12). Best-effort: a lost mark degrades to an
+ * unlabelled answer, never a crash. Re-marking the same context is a no-op:
+ * the FIRST decision stands (a re-mark mid-cascade would be the same late read).
  */
-export function markRelayLocalAnswer(c: object): void {
+export function markRelayLocalAnswer(c: object, mode: RelayLocalMode): void {
   try {
-    localAnswers.add(c);
+    if (!localAnswers.has(c)) localAnswers.set(c, mode);
   } catch {
     /* best-effort */
   }
 }
 
+/**
+ * The mode the request was routed locally with, or null when no forward was
+ * ever skipped (a plain seat, or a NOMINAL forward that answered): no label.
+ * The answer's label and the (A) conversion BOTH read this one value, so they
+ * cannot name different routes for one answer.
+ */
+export function relayLocalAnswerMode(c: object): RelayLocalMode | null {
+  try {
+    return localAnswers.get(c) ?? null;
+  } catch {
+    return null;
+  }
+}
+
 /** Did this request enter the local serving pipeline of a relay seat? */
 export function isRelayLocalAnswer(c: object): boolean {
-  try {
-    return localAnswers.has(c);
-  } catch {
-    return false;
-  }
+  return relayLocalAnswerMode(c) !== null;
 }
 
 /**

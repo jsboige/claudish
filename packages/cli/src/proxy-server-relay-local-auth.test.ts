@@ -35,7 +35,7 @@ import { mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { isQuotaExhaustion } from "./fork/failover.js";
-import { HOPS_HEADER } from "./fork/server/relay.js";
+import { HOPS_HEADER, type RelayState } from "./fork/server/relay.js";
 import { __resetUsageLedger, __usageLedgerIdle } from "./fork/usage-ledger.js";
 import { setRelayModeSnapshot } from "./handlers/shared/relay-mode-snapshot.js";
 import { __resetCaptureDirMemo } from "./handlers/shared/response-capture.js";
@@ -92,12 +92,22 @@ const SANDBOX_ENV_KEYS = [
 const savedEnv: Record<string, string | undefined> = {};
 
 let activeProxy: ProxyServer | null = null;
+/** The relay the server was handed — kept by reference so a test can flip its liveness mid-request. */
+let activeRelay: RelayState | null = null;
 const nativeFetch = globalThis.fetch;
 let restoreFetch: (() => void) | null = null;
 /** What the OpenRouter hop answers the seat's credential (default: the measured refusal). */
 let hopAnswer: () => Response;
 /** What the hub answers a NOMINAL forward; null = the upstream is unreachable (#622's dead port). A handler may return the stub's own native fetch (a refused connect), hence the Promise arm. */
 let hubAnswer: (() => Response | Promise<Response>) | null;
+/**
+ * A function that mutates the relay's liveness DURING a forward attempt — the
+ * reviewer's case: the failure that flips the seat happens inside this attempt,
+ * i.e. before the local serve builds its answer. Null = no mutation.
+ */
+let onForward: (() => void) | null = null;
+/** A gate a hop can wait on, so the relay state can change MID-SERVE. */
+let hopGate: Promise<void> | null = null;
 /** Authorization values the seat presented to the hop — names the credential that was refused. */
 let hopAuth: string[] = [];
 /** Forwards that reached the hub's messages route (the prober's /health is not one). */
@@ -144,19 +154,25 @@ function writeConfig(config: Record<string, unknown>): void {
 }
 
 /** A relay seat. `alive: false` is the AUTONOMOUS shape of the incident: the forward branch is skipped. */
-async function spinRelay(alive: boolean, modelMap?: Record<string, string>): Promise<number> {
+async function spinRelay(
+  alive: boolean,
+  modelMap?: Record<string, string>,
+  consecutiveFail = alive ? 0 : 2
+): Promise<number> {
+  const relay: RelayState = {
+    upstream: RELAY_UPSTREAM,
+    compress: false,
+    alive,
+    consecutiveFail,
+    consecutiveOk: alive ? 1 : 0,
+    lastFlipAt: Date.now(),
+    headerWaiters: new Set(),
+    selfLoop: false,
+  };
+  activeRelay = relay;
   activeProxy = await createProxyServer(0, DEAD_KEY, undefined, false, undefined, modelMap, {
     quiet: true,
-    relay: {
-      upstream: RELAY_UPSTREAM,
-      compress: false,
-      alive,
-      consecutiveFail: alive ? 0 : 2,
-      consecutiveOk: alive ? 1 : 0,
-      lastFlipAt: Date.now(),
-      headerWaiters: new Set(),
-      selfLoop: false,
-    },
+    relay,
   });
   return activeProxy!.port;
 }
@@ -283,6 +299,8 @@ beforeEach(() => {
   setRelayModeSnapshot(null);
   hopAnswer = issuer401;
   hubAnswer = null;
+  onForward = null;
+  hopGate = null;
   hopAuth = [];
   forwards = [];
   otherEgress = [];
@@ -312,11 +330,13 @@ beforeEach(() => {
     }
     if (url.startsWith(`${RELAY_UPSTREAM}/v1/`)) {
       forwards.push(url);
+      onForward?.();
       if (hubAnswer) return hubAnswer();
       return nativeFetch(req); // ECONNREFUSED: the forward falls through to the local pipeline
     }
     if (url === OR_CHAT) {
       hopAuth.push(req.headers.get("authorization") ?? "");
+      if (hopGate) return hopGate.then(hopAnswer);
       return hopAnswer();
     }
     otherEgress.push(url);
@@ -329,6 +349,7 @@ afterEach(async () => {
     await activeProxy.shutdown();
     activeProxy = null;
   }
+  activeRelay = null;
   if (restoreFetch) {
     restoreFetch();
     restoreFetch = null;
@@ -665,6 +686,26 @@ describe("#1963 (B): an error answer a relay seat rendered locally names why", (
     expect(headers.get("x-claudish-relay-local")).toBe("autonomous");
   });
 
+  test("#1405's own sentence reads the ROUTING-TIME mode, not the relay state at the throw (review 24/12)", async () => {
+    // The reviewer's FIRST case, on the missing-credential refusal (A): the
+    // forward was ATTEMPTED on a live relay, and this very attempt's failure
+    // is the one that flips the seat (consecutiveFail=2 → the next failure
+    // marks it AUTONOMOUS). The seat's liveness when the answer is built is
+    // therefore false, but the route was a fall-through: a late read would
+    // name `autonomous` and send an operator after an outage that did not
+    // happen. The sentence must read the routing-time mode.
+    writeConfig(relayOnlyRouting);
+    const port = await spinRelay(true, undefined, 2);
+    const { status, raw, headers } = await ask(port, { model: BARE });
+
+    expect(status).toBe(503);
+    expect(forwards.length).toBeGreaterThan(0); // a forward WAS attempted
+    expect(activeRelay?.alive).toBe(false); // …and its failure flipped the seat
+    expect(raw?.error?.message).toContain("the forward to the hub fell through");
+    expect(raw?.error?.message).not.toContain("AUTONOMOUS");
+    expect(headers.get("x-claudish-relay-local")).toBe("forward-fell-through");
+  });
+
   test("a healthy local 200 carries NO label and is the handler's own answer", async () => {
     // The rule is `< 400`: a label on a serving answer would cost a rebuild of
     // a live stream on exactly the path that runs when the hub is down.
@@ -678,5 +719,97 @@ describe("#1963 (B): an error answer a relay seat rendered locally names why", (
     expect(raw?.stop_reason).toBe("end_turn");
     expect(headers.get("x-claudish-relay-local")).toBeNull();
     expect(headers.get("x-claudish-upstream-auth")).toBeNull();
+  });
+
+  test("the local 400 'missing model' — answered BEFORE the relay branch — is labelled too (review 24/12)", async () => {
+    // The guard must stay before any forward (#1422): the request is malformed,
+    // so it is refused locally even on a LIVE relay. That early return carries no
+    // routing mark; without the in-guard label it would be the one local error
+    // the seat produced without naming its route.
+    const port = await spinRelay(false);
+    const res = await nativeFetch(`http://127.0.0.1:${port}/v1/messages`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", connection: "close" },
+      body: JSON.stringify({ max_tokens: 16, messages: [{ role: "user", content: "hi" }] }),
+    });
+    expect(res.status).toBe(400);
+    expect(await res.text()).toContain("missing required field: model");
+    expect(res.headers.get("x-claudish-relay-local")).toBe("autonomous");
+    // No upstream was paid, and nothing was forwarded.
+    expect(hopAuth).toHaveLength(0);
+    expect(forwards).toHaveLength(0);
+  });
+
+  test("the OpenAI ingress answers the same 400 with the same label — its guard sits AFTER the mark", async () => {
+    // No second in-guard label to maintain: /v1/chat/completions reads its body
+    // guard after the relay branch and the mark, so the (B) middleware finds the
+    // routing mode. Pinned so the two ingresses cannot drift apart.
+    const port = await spinRelay(false);
+    const res = await nativeFetch(`http://127.0.0.1:${port}/v1/chat/completions`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", connection: "close" },
+      body: JSON.stringify({ max_tokens: 16, messages: [{ role: "user", content: "hi" }] }),
+    });
+    expect(res.status).toBe(400);
+    expect(((await res.json()) as { error: { message: string } }).error.message).toBe(
+      "missing required field: model"
+    );
+    expect(res.headers.get("x-claudish-relay-local")).toBe("autonomous");
+    expect(hopAuth).toHaveLength(0);
+    expect(forwards).toHaveLength(0);
+  });
+});
+
+// ---- the label reads the mode AT ROUTING, not when the answer is built --------
+
+describe("#1963 (review 24/12): the label names the route the request actually took", () => {
+  test("the seat flips AUTONOMOUS *inside* the forward attempt → the label stays forward-fell-through", async () => {
+    // A forward WAS attempted on a live relay, and this very attempt's failure
+    // is the one that flips the seat: `alive` is false by the time the local
+    // answer is built. The route is still "a forward was tried and fell through".
+    onForward = () => {
+      if (activeRelay) activeRelay.alive = false;
+    };
+    const port = await spinRelay(true);
+    const { result, lines } = await withJournal(() => ask(port));
+
+    expect(forwards).toHaveLength(2); // the attempt + its absorbed retry (#80)
+    expect(activeRelay?.alive).toBe(false);
+    expect(result.status).toBe(503);
+    expect(result.headers.get("x-claudish-relay-local")).toBe("forward-fell-through");
+    // The prose and the header read the SAME decision — the point of the fix.
+    expect(result.raw?.error?.message).toContain("the forward to the hub fell through");
+    expect(result.raw?.error?.message).not.toContain("AUTONOMOUS");
+    expect(authRefusalLine(lines)).toContain(`"${MODEL}" (forward-fell-through)`);
+  });
+
+  test("routed AUTONOMOUS, the hub recovers MID-SERVE → the label stays autonomous, no forward was tried", async () => {
+    // The reviewer's second case, the one that sends an operator hunting for a
+    // forward that does not exist: the local serve outlasts the outage.
+    let release!: () => void;
+    hopGate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const port = await spinRelay(false);
+    const pending = withJournal(() => ask(port));
+
+    // The hop has been asked (the local serve is in flight), and still no forward.
+    const deadline = Date.now() + 5000;
+    while (hopAuth.length === 0 && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 5));
+    }
+    expect(hopAuth).toHaveLength(1);
+    if (activeRelay) activeRelay.alive = true; // the hub is back — mid-serve
+    release();
+    const { result, lines } = await pending;
+
+    expect(forwards).toHaveLength(0); // no forward was EVER attempted
+    expect(result.status).toBe(503);
+    expect(result.headers.get("x-claudish-relay-local")).toBe("autonomous");
+    expect(result.raw?.error?.message).toContain(
+      "the relay is AUTONOMOUS and its upstream looks unreachable"
+    );
+    expect(result.raw?.error?.message).not.toContain("fell through");
+    expect(authRefusalLine(lines)).toContain(`"${MODEL}" (autonomous)`);
   });
 });

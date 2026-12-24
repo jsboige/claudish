@@ -8,6 +8,7 @@ import {
   isRelayLocalAnswer,
   labelRelayLocalError,
   markRelayLocalAnswer,
+  relayLocalAnswerMode,
   relayLocalMode,
   relayLocalWhy,
 } from "./relay-local-answer.js";
@@ -49,17 +50,36 @@ describe("#1963 relay-local-answer — the mode is one table", () => {
   });
 });
 
-describe("#1963 relay-local-answer — the per-request mark", () => {
-  test("an unmarked context is not a local answer; a marked one is", () => {
+describe("#1963 relay-local-answer — the per-request mark carries the routing-time mode", () => {
+  test("an unmarked context is not a local answer; a marked one names its mode", () => {
     const c = {};
     expect(isRelayLocalAnswer(c)).toBe(false);
-    markRelayLocalAnswer(c);
+    expect(relayLocalAnswerMode(c)).toBeNull();
+    markRelayLocalAnswer(c, "autonomous");
     expect(isRelayLocalAnswer(c)).toBe(true);
-    // Idempotent: a second mark (a second ingress pass) changes nothing.
-    markRelayLocalAnswer(c);
-    expect(isRelayLocalAnswer(c)).toBe(true);
+    expect(relayLocalAnswerMode(c)).toBe("autonomous");
+    // Idempotent on the FIRST decision: a re-mark cannot relabel a request that
+    // was already routed (a late read of the relay state would be exactly that).
+    markRelayLocalAnswer(c, "forward-fell-through");
+    expect(relayLocalAnswerMode(c)).toBe("autonomous");
     // Per context: another request's context is untouched.
     expect(isRelayLocalAnswer({})).toBe(false);
+    expect(relayLocalAnswerMode({})).toBeNull();
+  });
+
+  test("each mode is carried as given — the table is the route's, not the marker's", () => {
+    for (const mode of ["autonomous", "forward-fell-through", "loop-back"] as const) {
+      const c = {};
+      markRelayLocalAnswer(c, mode);
+      expect(relayLocalAnswerMode(c)).toBe(mode);
+    }
+  });
+
+  test("a best-effort mark never throws on a context that cannot be a WeakMap key", () => {
+    // The primitive-arm of the catch: the mark degrades to "unlabelled".
+    expect(() => markRelayLocalAnswer(null as unknown as object, "autonomous")).not.toThrow();
+    expect(relayLocalAnswerMode(null as unknown as object)).toBeNull();
+    expect(isRelayLocalAnswer(null as unknown as object)).toBe(false);
   });
 });
 
