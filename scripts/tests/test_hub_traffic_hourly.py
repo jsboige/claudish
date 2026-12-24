@@ -144,6 +144,70 @@ class HourlyPins(unittest.TestCase):
         with open(self.out, encoding="utf-8") as stream:
             self.assertEqual(list(json.load(stream)["lanes"]), ["m-a:CoursIA"])
 
+    def counts(self):
+        store = hourly.usage_store.UsageStore(self.db)
+        try:
+            ok, lines = store.check()
+            self.assertTrue(ok, lines)
+            return {
+                "facts": store.conn.execute("SELECT COUNT(*) FROM requests").fetchone()[0],
+                "in_hours": store.conn.execute("SELECT SUM(n) FROM agg_hour").fetchone()[0],
+                "in_sessions": store.conn.execute("SELECT SUM(n) FROM sessions").fetchone()[0],
+                "parse_errors": store.conn.execute("SELECT COUNT(*) FROM parse_errors").fetchone()[0],
+                "oldest": store.conn.execute("SELECT MIN(hour) FROM coverage").fetchone()[0],
+            }
+        finally:
+            store.close()
+
+    def aged_ledger(self):
+        self.ledger("2026-12-01", line("2026-12-01T10:00:00.000Z", 0), "not a ledger line\n")
+        self.ledger("2026-12-06", line("2026-12-06T23:30:00.000Z", 1))
+        self.ledger("2026-12-07", line("2026-12-07T00:01:00.000Z", 2))
+
+    def test_without_retention_the_store_keeps_every_fact(self):
+        self.aged_ledger()
+        self.assertEqual(self.run_pass(), (0, ""))
+        self.assertEqual(self.counts(), {"facts": 3, "in_hours": 3, "in_sessions": 3,
+                                         "parse_errors": 1, "oldest": "2026-12-01T10"})
+
+    def test_retention_drops_old_facts_and_the_aggregates_follow(self):
+        self.aged_ledger()
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            code = hourly.main(["--db", self.db, "--dir", self.root, "--out", self.out,
+                                "--retain-days", "2"], now=self.now)
+        self.assertEqual(code, 0)
+        self.assertIn("retention dropped 1 fact(s) older than 2 day(s)", out.getvalue())
+        self.assertEqual(self.counts(), {"facts": 2, "in_hours": 2, "in_sessions": 2,
+                                         "parse_errors": 0, "oldest": "2026-12-06T23"})
+        with open(self.out, encoding="utf-8") as stream:
+            self.assertEqual(json.load(stream)["lanes"]["m-a:ws-a"]["w2h"]["requests"], 1)
+
+    def test_retention_cuts_at_a_utc_day_start(self):
+        self.ledger("2026-12-05", line("2026-12-05T00:00:00.000Z", 0))
+        self.ledger("2026-12-06", line("2026-12-06T23:30:00.000Z", 1))
+        self.ledger("2026-12-07", line("2026-12-07T00:01:00.000Z", 2))
+        with contextlib.redirect_stdout(io.StringIO()):
+            code = hourly.main(["--db", self.db, "--dir", self.root, "--out", self.out,
+                                "--retain-days", "2"], now=self.now)
+        self.assertEqual(code, 0)
+        self.assertEqual(self.counts()["facts"], 3, "the whole first day is kept")
+
+    def test_an_error_with_no_hour_is_not_aged_out(self):
+        self.ledger("2026-12-02", "not a ledger line\n")       # no readable line: no hour at all
+        self.ledger("2026-12-06", line("2026-12-06T23:30:00.000Z", 1))
+        self.ledger("2026-12-07", line("2026-12-07T00:01:00.000Z", 2))
+        with contextlib.redirect_stdout(io.StringIO()):
+            code = hourly.main(["--db", self.db, "--dir", self.root, "--out", self.out,
+                                "--retain-days", "2"], now=self.now)
+        self.assertEqual(code, 0)
+        self.assertEqual(self.counts()["parse_errors"], 1)
+
+    def test_a_negative_retention_is_refused(self):
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            hourly.main(["--db", self.db, "--dir", self.root, "--out", self.out,
+                         "--retain-days", "-1"], now=self.now)
+        self.assertTrue(self.kept())
+
     def test_export_alone_says_it_did_not_measure(self):
         self.ledger("2026-12-06", line("2026-12-06T23:30:00.000Z", 0))
         store = hourly.usage_store.UsageStore(self.db)
