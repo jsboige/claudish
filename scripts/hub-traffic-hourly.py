@@ -20,6 +20,7 @@ pass.
 Run:
   python scripts/hub-traffic-hourly.py --db <store> --dir <ledger root> --out <path>
       [--session-map <json>]   (hub-traffic-export.py's optional session map)
+      [--retain-days <n>]      (drop older facts from the store; default: keep all)
 """
 import argparse
 import datetime
@@ -49,15 +50,21 @@ def _stop(code, name, why):
     return code
 
 
-def run(db, dirs, out, fleet=None, fold=None, now=None, session_map=None):
+def run(db, dirs, out, fleet=None, fold=None, now=None, session_map=None, retain_days=0):
     # Read the clock before ingesting: a pass that crosses an hour boundary
     # exports the hour it set out to export.
     if now is None:
         now = datetime.datetime.now(datetime.timezone.utc)
+    pruned = 0
     try:
         store = usage_store.UsageStore(db)
         try:
             stats = store.ingest(dirs, fleet=fleet, fold=fold)
+            if retain_days:
+                # Cut at a UTC day start: facts age out once a day, so most
+                # passes drop nothing and recompute nothing.
+                oldest = now.astimezone(datetime.timezone.utc) - datetime.timedelta(days=retain_days)
+                pruned = store.prune(oldest.strftime("%Y-%m-%dT00"))
             ok, lines = store.check()
         finally:
             store.close()
@@ -77,6 +84,8 @@ def run(db, dirs, out, fleet=None, fold=None, now=None, session_map=None):
         return _stop(FAILED, "FAILED", "output %s: %s" % (out, exc))
     print("hub-traffic-hourly: wrote %s (%d lanes, complete until %s, %d new line(s))"
           % (written, len(payload["lanes"]), payload["complete_until"], stats["facts_new"]))
+    if pruned:
+        print("hub-traffic-hourly: retention dropped %d fact(s) older than %d day(s)" % (pruned, retain_days))
     return 0
 
 
@@ -91,14 +100,18 @@ def main(argv=None, now=None):
     parser.add_argument("--fold", action="append", default=[], metavar="LEAF=WORKSPACE",
                         help="declare the workspace a worktree leaf belongs to (repeatable)")
     parser.add_argument("--session-map", metavar="JSON", help="the hub session map, passed to the export")
+    parser.add_argument("--retain-days", type=int, default=0, metavar="N",
+                        help="drop from the store the facts older than N UTC days (default 0: keep all)")
     args = parser.parse_args(argv)
+    if args.retain_days < 0:
+        parser.error("--retain-days expects 0 or more")
     try:
         fold = usage_store._parse_fold(args.fold)
     except ValueError as exc:
         parser.error(str(exc))
     fleet = [m.strip() for m in args.fleet.split(",") if m.strip()]
     return run(args.db, args.dir, args.out, fleet=fleet or None, fold=fold or None, now=now,
-               session_map=args.session_map)
+               session_map=args.session_map, retain_days=args.retain_days)
 
 
 if __name__ == "__main__":

@@ -783,16 +783,45 @@ class UsageStore:
         conn = self.conn
         conn.execute("BEGIN IMMEDIATE")
         try:
-            for table in ("agg_hour", "sessions", "coverage"):
-                conn.execute("DELETE FROM " + table)
-            _update_aggregates(conn, -1, meta_get(conn, "fold", {}))
-            _update_coverage_lines(conn, -1)
-            _sync_coverage_errors(conn)
+            self._derive()
             conn.execute("COMMIT")
         except BaseException:
             if conn.in_transaction:
                 conn.execute("ROLLBACK")
             raise
+
+    def _derive(self):
+        """Empty and refill the aggregates from the facts, inside the caller's transaction."""
+        conn = self.conn
+        for table in ("agg_hour", "sessions", "coverage"):
+            conn.execute("DELETE FROM " + table)
+        _update_aggregates(conn, -1, meta_get(conn, "fold", {}))
+        _update_coverage_lines(conn, -1)
+        _sync_coverage_errors(conn)
+
+    def prune(self, before_hour):
+        """Drop the facts and parse errors older than `before_hour` ('YYYY-MM-DDTHH').
+
+        The aggregates are recomputed in the same transaction, so `check` holds
+        after it.  A line with no hour is kept.  Returns the facts dropped.  The
+        freed pages are reused: the file stops growing, it does not shrink.  The
+        ledger files are not touched; a file read again from zero gives its old
+        facts back until the next prune.
+        """
+        conn = self.conn
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            dropped = conn.execute('DELETE FROM requests WHERE "ts_hour" < ?', (before_hour,)).rowcount
+            errors = conn.execute("DELETE FROM parse_errors WHERE hour < ? AND hour <> ?",
+                                  (before_hour, NO_HOUR)).rowcount
+            if dropped or errors:
+                self._derive()
+            conn.execute("COMMIT")
+        except BaseException:
+            if conn.in_transaction:
+                conn.execute("ROLLBACK")
+            raise
+        return dropped
 
     def check(self):
         """(ok, lines): each aggregate against the facts it derives from."""
