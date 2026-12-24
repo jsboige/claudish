@@ -71,6 +71,11 @@ Those two are read on the answers the hub relays, so the line says when (`vu à 
 says `remise à zéro passée : plus rien lu depuis` until the next answer. `/health` keeps one Anthropic reading per
 access token, and a login changes token several times a day: the freshest one is shown. Two different resets to
 come, read within the same hour, mean two accounts; the line is then `NON LU` rather than a mix of both.
+`/health` dates the percent and its reset separately, and a reset can be refreshed alone (#1876): the freshest
+reading is the one whose **percent** was read last, and a percent read before a reset that has since passed is
+told `remise à zéro passée : plus rien lu depuis` even when the date beside it is next week's — the reset it
+crossed is read back from the history (#1967). A percent read at or after that reset is the new count, whatever
+older reading another token still holds.
 
 One line per plan and window: percent used, points per hour, the announced reset, and the reading: `MUR vers
 18:40Z, 12 h avant la remise à zéro`, `tient jusqu'à la remise à zéro`, or `PLEIN`. Each run appends to
@@ -83,9 +88,14 @@ things need that history:
   ClaudishPlanQuotas -EveryMinutes 30 -AtMinute 3`, `-WhatIf` first. **A week or a month is judged on the last
   24 hours, a five-hour window on the last three** (`--hours` forces one width). Never divide the percentage by
   the time since the reset: the average keeps an old burst alive (23/12, Anthropic: 2.1 points per hour since the
-  reset, 0.8 over the last six hours). The line says how many hours were really read: `0.9 (sur 24 h)`;
+  reset, 0.8 over the last six hours). The line says how many hours were really read: `0.9 (sur 24 h)`. Two
+  Anthropic logins whose weekly resets sit minutes apart are two counters: the pace never crosses from one to the
+  other (#1967);
 - **a counter that went down before its announced reset**, listed for seven days: a gift from the provider, or
-  a reset card. On 23/12 a plan's week was emptied five days early (#1938) and nothing said so.
+  a reset card. On 23/12 a plan's week was emptied five days early (#1938) and nothing said so. Anthropic alone is
+  read through several logins under one name: there a fall whose reset date moved is another account's week, not
+  a gift (#1967). Every other plan has one reader, and there a moved reset is the early reset itself — Codex's
+  week and MiniMax's five hours start again, on a new date.
 
 Exit 1 names the plan that did not answer, or whose answer changed shape, down to the one OpenAI account
 (`openai #2`) while its neighbour is read; exit 2 means no hub here. An OpenAI percent without its reset is

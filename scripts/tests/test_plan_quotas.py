@@ -139,13 +139,20 @@ class PlanQuotas(unittest.TestCase):
         for fresh in (token(.02, 168, seen=-.02, reset_seen=-.05), token(.02, 200, seen=-.02, reset_seen=-.01)):
             row = q.read_anthropic({'anthropicUsage': {'credentials': [fresh]}})[0]
             self.assertNotIn('plus rien lu', q.render([row], {}, history + [{**row, 't': q.instant(row['seen'])}], NOW))
-        # The newest token must not hide a reset another token of the same window already went through.
-        mixed = [token(.9, -.05, seen=-.5), token(.02, 168, seen=-.02)]
-        row = q.read_anthropic({'anthropicUsage': {'credentials': mixed}})[0]
-        self.assertEqual(row['stale_since'], iso(-.05))
-        self.assertIn('plus rien lu', q.verdict(row, None, None, NOW))
-        # No history? The other token's proof still reaches the table.
-        self.assertIn('plus rien lu', q.render([row], {}, [{**row, 't': q.instant(row['seen'])}], NOW))
+
+    def test_a_fresh_reading_stays_fresh_whatever_the_other_tokens_hold(self):
+        # Review of #1968, replayed on the hub's six credentials at the weekly reset. A login that answered
+        # after the reset carries the new week's count; a credential that has not spoken since keeps last
+        # week's percent beside a reset that has passed. The latter says nothing about the former.
+        fresh = token(.02, 168, seen=-5 / 60)
+        silent = [token(used, -1, seen=-hours) for used, hours in ((.41, 3), (.66, 1), (.9, 9), (.23, 11), (.57, 6))]
+        row = q.read_anthropic({'anthropicUsage': {'credentials': [fresh, *silent]}})[0]
+        self.assertEqual((row['used'], row['reset'], row['seen']), (2, iso(168), iso(-5 / 60)))
+        self.assertNotIn('stale_since', row)
+        last_week = rows((20, 66, -1), (5, 90, -1), plan='anthropic')
+        text = q.render([row], {}, last_week + [{**row, 't': q.instant(row['seen'])}], NOW)
+        self.assertNotIn('plus rien lu', text)
+        self.assertIn('rythme inconnu (trop peu de relevés)', text)
 
     def test_an_account_switch_is_neither_a_gift_nor_a_pace(self):
         # #1967 cases G and H: two accounts whose weekly resets sit inside the same ten minutes are one
@@ -154,16 +161,30 @@ class PlanQuotas(unittest.TestCase):
         self.assertEqual(q.early_resets(switch), [])
         # A real early reset keeps its reset date: still told.
         self.assertEqual(len(q.early_resets(rows((2, 90, 100), (0, 5, 100), plan='anthropic'))), 1)
+        # The check is Anthropic's alone. Every other plan has one reader, and there a reset that moved IS
+        # the early reset: Codex's week and MiniMax's five hours start again, on a new date.
+        codex = rows((1, 66, 91.4), (0, 1, 123.1), plan='openai')
+        self.assertEqual([(a['used'], b['used']) for a, b in q.early_resets(codex)], [(66, 1)])
+        minimax = rows((1.5, 60, 1), (.5, 2, 4), plan='minimax', window='5 h')
+        self.assertEqual([(a['used'], b['used']) for a, b in q.early_resets(minimax)], [(60, 2)])
+        text = q.render([{'plan': 'openai', 'window': 'semaine', 'used': 1, 'reset': iso(123.1)}], {}, codex, NOW)
+        self.assertIn('- openai, semaine : de 66 % à 1 %', text)
         bridged = rows((1.5, 20, 100), (.6, 60, 100.05), (0, 70, 100.1), plan='anthropic')
         self.assertEqual(q.outlook(bridged, NOW, 24), (None, None, None))
         # The ten-minute tolerance still serves its only purpose: not calling one Kimi window two accounts.
         self.assertTrue(q.same_reset(iso(100), iso(100.0003)))
         self.assertTrue(q.same_reset(ms(100) // 1000, iso(100.15)))
         self.assertFalse(q.same_window(None, iso(100)))
-        missing = rows((1, 90), (0, 5))
+        # No reset date on either side is no window change: the fall is told as before, and nothing throws.
+        missing = rows((1, 90), (0, 5), plan='anthropic')
         for row in missing:
             row['reset'] = None
-        self.assertEqual(q.early_resets(missing), [])
+        self.assertEqual(len(q.early_resets(missing)), 1)
+        self.assertTrue(q.same_window(None, None))
+        bare = rows((2, 30), (0, 60))
+        for row in bare:
+            row['reset'] = None
+        self.assertAlmostEqual(q.outlook(bare, NOW, 3)[0], 15)
         self.assertAlmostEqual(q.outlook(rows((1, 50, 100), (0, 60, 100), plan='anthropic'), NOW, 3)[0], 10)
 
     def test_a_full_kimi_window_comes_without_its_remaining(self):
