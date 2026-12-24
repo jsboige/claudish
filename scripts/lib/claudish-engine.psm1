@@ -5060,6 +5060,51 @@ function Get-DockerLinesExtent {
     return $out
 }
 
+function New-DockerLineSetIndex {
+    <#
+    .SYNOPSIS
+        ONE pass over a group of stamped lines: the multiset of their
+        identities AND their extent (#1816 AC3). PURE.
+    .DESCRIPTION
+        The ladder adjudicates the SAME window at every rung: only the right
+        group (the rung's slice) changes. So the window's identities and its
+        extent are computed ONCE per tick, here, and handed to every
+        adjudication - instead of being parsed again at each rung, which made
+        a rung's cost a function of the WINDOW's size rather than of the
+        rung's depth (measured on the hub, 23-24/12, 96 ticks: `rung-judge@100`
+        cost as much as `rung-judge@100000000`; on po-2024, 24/12, a
+        20 000-line window: 6.6 s of adjudication at a non-spanning rung under
+        pwsh 7 and 19.6 s under Windows PowerShell 5.1).
+        The identity of a line is its stamp key AND its text, exactly as
+        Compare-DockerLineSets computes it; the extent is exactly what
+        Get-DockerLinesExtent returns - the same fields, the same rules (the
+        oldest and the NEWEST key, never the first and the last array slot).
+        Nothing leaves this function but counts and instants: the identities
+        it keeps are keys, never a line's text.
+    #>
+    param(
+        $Lines
+    )
+    $counts = New-Object System.Collections.Hashtable ([System.StringComparer]::Ordinal)
+    $stampOf = New-Object System.Collections.Hashtable ([System.StringComparer]::Ordinal)
+    $out = @{ Count = 0; RawLines = 0; Unstamped = 0; FirstTs = ''; LastTs = ''; FirstKey = ''; LastKey = ''; Counts = $counts; StampOf = $stampOf }
+    foreach ($l in @($Lines)) {
+        if ([string]::IsNullOrWhiteSpace([string]$l)) { continue }
+        $out.RawLines = [int]$out.RawLines + 1
+        $p = ConvertFrom-DockerLogLine -Line ([string]$l)
+        if ($null -eq $p) { $out.Unstamped = [int]$out.Unstamped + 1; continue }
+        $k = ConvertTo-Rfc3339NanoKey -Value ([string]$p.Ts)
+        if ($null -eq $k) { $out.Unstamped = [int]$out.Unstamped + 1; continue }
+        $out.Count = [int]$out.Count + 1
+        if ($out.FirstKey -eq '' -or [string]::CompareOrdinal($k, $out.FirstKey) -lt 0) { $out.FirstTs = [string]$p.Ts; $out.FirstKey = $k }
+        if ($out.LastKey -eq '' -or [string]::CompareOrdinal($k, $out.LastKey) -gt 0) { $out.LastTs = [string]$p.Ts; $out.LastKey = $k }
+        $id = $k + '|' + [string]$p.Rest
+        $counts[$id] = [int]$counts[$id] + 1
+        if (-not $stampOf.ContainsKey($id)) { $stampOf[$id] = [string]$p.Ts }
+    }
+    return $out
+}
+
 function Compare-DockerLineSets {
     <#
     .SYNOPSIS
@@ -5074,24 +5119,37 @@ function Compare-DockerLineSets {
         '|' + text, compared ORDINALLY; occurrence counts are kept, so a line
         printed twice is two lines. Nothing leaves this function but counts
         and instants.
+        LeftIndex is the left group ALREADY PARSED (New-DockerLineSetIndex):
+        the ladder hands the same index to every rung, and only the right
+        group changes from one rung to the next. Without it the left group is
+        parsed here, exactly as before.
     #>
     param(
         $Left,
-        $Right
+        $Right,
+        $LeftIndex = $null
     )
     $out = @{ Same = 0; LeftOnly = 0; LeftOnlyFirstTs = ''; LeftOnlyLastTs = ''; RightOnly = 0; RightOnlyFirstTs = '' }
     $counts = New-Object System.Collections.Hashtable ([System.StringComparer]::Ordinal)
     $stampOf = New-Object System.Collections.Hashtable ([System.StringComparer]::Ordinal)
     $rightFirstKey = ''
-    foreach ($l in @($Left)) {
-        if ([string]::IsNullOrWhiteSpace([string]$l)) { continue }
-        $p = ConvertFrom-DockerLogLine -Line ([string]$l)
-        $k = $null
-        try { $k = ConvertTo-Rfc3339NanoKey -Value ([string]$p.Ts) } catch { $k = $null }
-        if ($null -eq $p -or $null -eq $k) { continue }
-        $id = $k + '|' + [string]$p.Rest
-        $counts[$id] = [int]$counts[$id] + 1
-        if (-not $stampOf.ContainsKey($id)) { $stampOf[$id] = [string]$p.Ts }
+    if ($null -ne $LeftIndex -and $null -ne $LeftIndex.Counts) {
+        # THE INDEX IS THE LEFT GROUP, ALREADY PARSED (#1816 AC3). Its counts
+        # are CLONED: the right walk below decrements them, and the index
+        # belongs to the caller - the ladder hands the same one to every rung.
+        $counts = $LeftIndex.Counts.Clone()
+        $stampOf = $LeftIndex.StampOf
+    } else {
+        foreach ($l in @($Left)) {
+            if ([string]::IsNullOrWhiteSpace([string]$l)) { continue }
+            $p = ConvertFrom-DockerLogLine -Line ([string]$l)
+            $k = $null
+            try { $k = ConvertTo-Rfc3339NanoKey -Value ([string]$p.Ts) } catch { $k = $null }
+            if ($null -eq $p -or $null -eq $k) { continue }
+            $id = $k + '|' + [string]$p.Rest
+            $counts[$id] = [int]$counts[$id] + 1
+            if (-not $stampOf.ContainsKey($id)) { $stampOf[$id] = [string]$p.Ts }
+        }
     }
     foreach ($l in @($Right)) {
         if ([string]::IsNullOrWhiteSpace([string]$l)) { continue }
@@ -5111,20 +5169,28 @@ function Compare-DockerLineSets {
         # stderr after it), so "first at" named a slot, not an instant.
         if ($rightFirstKey -eq '' -or [string]::CompareOrdinal($k, $rightFirstKey) -lt 0) { $rightFirstKey = $k; $out.RightOnlyFirstTs = [string]$p.Ts }
     }
-    # The keys begin each identity, so sorting the identities is sorting by
-    # time: the first and the last line only the LEFT group holds fall out of
-    # one sort.
-    $lacked = @()
+    # The keys begin each identity, so the ORDER of the identities is the
+    # order of time: the first and the last line only the LEFT group holds
+    # are the two EXTREMES of that order. They are found by ONE scan - the
+    # previous shape built an array of every lacking identity and sorted it,
+    # and on a large window that array grew quadratically (measured po-2024,
+    # 24/12: 20 000 lines -> 12.0 s of that alone under Windows PowerShell
+    # 5.1, 4.3 s under pwsh 7).
+    # The comparison is ORDINAL on the whole identity. Two identities that
+    # share their stamp KEY are two renderings of the SAME instant, so the tie
+    # between them changes the instant never, only the rendering of it.
+    $firstId = ''
+    $lastId = ''
     foreach ($id in @($counts.Keys)) {
         if ([int]$counts[$id] -gt 0) {
             $out.LeftOnly = [int]$out.LeftOnly + [int]$counts[$id]
-            $lacked += , @($id, [string]$stampOf[$id])
+            if ($firstId -eq '' -or [string]::CompareOrdinal($id, $firstId) -lt 0) { $firstId = $id }
+            if ($lastId -eq '' -or [string]::CompareOrdinal($id, $lastId) -gt 0) { $lastId = $id }
         }
     }
-    if ($lacked.Count -gt 0) {
-        $sorted = @($lacked | Sort-Object -Property @{ Expression = { [string]$_[0] } })
-        $out.LeftOnlyFirstTs = [string]$sorted[0][1]
-        $out.LeftOnlyLastTs = [string]$sorted[$sorted.Count - 1][1]
+    if ($out.LeftOnly -gt 0) {
+        $out.LeftOnlyFirstTs = [string]$stampOf[$firstId]
+        $out.LeftOnlyLastTs = [string]$stampOf[$lastId]
     }
     return $out
 }
@@ -5598,6 +5664,10 @@ function Test-DockerWindowTailSpan {
             with Spans = $false: the part of the window before the set's
             oldest line was not read by door 2;
           - both hold the same lines and the set spans -> 'closed'.
+        WindowIndex is the window ALREADY PARSED (New-DockerLineSetIndex),
+        handed over by the caller: the ladder adjudicates the same window at
+        every rung, so it is indexed once per tick (#1816 AC3). Without it the
+        window is parsed here, exactly as before.
         What leaves this function: counts and instants, never a line's text.
     #>
     param(
@@ -5606,16 +5676,24 @@ function Test-DockerWindowTailSpan {
         $SliceLines,
         $TailOldest = $null,
         [Parameter(Mandatory = $true)][string]$SinceUtc,
-        [string]$RetainedStartUtc = ''
+        [string]$RetainedStartUtc = '',
+        $WindowIndex = $null
     )
     $out = @{ Verdict = 'untested'; Reason = ''; Spans = $false; Same = 0; Lacked = 0; New = 0; Door1StopUtc = ''; Door2StartUtc = '' }
     if (-not $SliceOk) { $out.Reason = 'the tail slice read did not complete (not exited or non-zero)'; return $out }
-    $diff = Compare-DockerLineSets -Left $WindowLines -Right $SliceLines
+    # WindowIndex is the window ALREADY PARSED (New-DockerLineSetIndex): the
+    # ladder adjudicates the same window at every rung, so it is indexed once
+    # per tick and the extent comes with it (#1816 AC3).
+    $diff = Compare-DockerLineSets -Left $WindowLines -Right $SliceLines -LeftIndex $WindowIndex
     $out.Same = [int]$diff.Same
     $out.Lacked = [int]$diff.LeftOnly
     $out.New = [int]$diff.RightOnly
-    $extent = Get-DockerLinesExtent -Lines $WindowLines
-    $out.Door1StopUtc = [string]$extent.LastTs
+    if ($null -ne $WindowIndex -and $null -ne $WindowIndex.LastTs) {
+        $out.Door1StopUtc = [string]$WindowIndex.LastTs
+    } else {
+        $extent = Get-DockerLinesExtent -Lines $WindowLines
+        $out.Door1StopUtc = [string]$extent.LastTs
+    }
     $oldest = ''
     $kOldest = $null
     if ($null -ne $TailOldest) {
@@ -5700,6 +5778,9 @@ function Test-DockerFittedRungSpan {
         an empty door-1 window whose slice read holds the window's lines
         (the stale half): the two reads are adjudicated the same way,
         whether a band search or the ladder itself chose the depth.
+        WindowIndex is the window ALREADY PARSED (New-DockerLineSetIndex),
+        handed over by the caller (#1816 AC3). Without it the window is
+        parsed here, exactly as before.
         What leaves this function: counts and instants, never a line's text.
     #>
     param(
@@ -5708,7 +5789,8 @@ function Test-DockerFittedRungSpan {
         $SliceLines,
         $TailOldest = $null,
         [Parameter(Mandatory = $true)][string]$SinceUtc,
-        [Parameter(Mandatory = $true)][string]$UntilUtc
+        [Parameter(Mandatory = $true)][string]$UntilUtc,
+        $WindowIndex = $null
     )
     $out = @{ Verdict = 'untested'; Reason = ''; Spans = $false; OldestTs = ''; Silent = $false; Same = 0; Lacked = 0; New = 0; Outside = 0 }
     if (-not $SliceOk) { $out.Reason = 'the fitted slice read did not complete (not exited or non-zero) - not measured'; return $out }
@@ -5736,7 +5818,7 @@ function Test-DockerFittedRungSpan {
         $out.Reason = ('the fitted read holds {0} line(s) outside the window [{1}, {2}) - a shape this probe does not adjudicate, not measured' -f $out.Outside, $SinceUtc, $UntilUtc)
         return $out
     }
-    $diff = Compare-DockerLineSets -Left $WindowLines -Right $SliceLines
+    $diff = Compare-DockerLineSets -Left $WindowLines -Right $SliceLines -LeftIndex $WindowIndex
     $out.Same = [int]$diff.Same
     $out.Lacked = [int]$diff.LeftOnly
     $out.New = [int]$diff.RightOnly
@@ -6720,6 +6802,7 @@ Export-ModuleMember -Function @(
     'Test-DockerLogsEmptySlice'
     'Get-DockerTailOldestLine'
     'Get-DockerLinesExtent'
+    'New-DockerLineSetIndex'
     'Test-DockerTailRungDegenerate'
     'Get-DockerTailReachStart'
     'Test-DockerReachFitWanted'
