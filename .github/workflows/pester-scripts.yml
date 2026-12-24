@@ -20,6 +20,19 @@
 # (457 of 1730 min over 3 h, jobs waiting 50-65 min), and 147 of its 280 runs of
 # the 14 days before had no other file to test.
 #
+# #1918: three files are added back AFTER that same exclusion, for the Windows-
+# only tests this workflow now runs - the manifest and the runner (they decide
+# WHAT the step executes), and the pytest group itself, which the exclusion
+# above would otherwise leave unrun on the very PR that edits it. A packages-
+# only PR still pays nothing here: test.yml carries the manifest guard there
+# (-CheckOnly; a Windows-only group is never claimed to have run on ubuntu).
+# Adding 'packages/**' would put 10 Pester legs on every cli-only PR, the cost
+# this trigger exists to avoid. The bun group therefore runs on the next Pester
+# run that follows a packages-only change, and a failed Windows-only group can
+# still be replayed on demand (workflow_dispatch). Both group files change
+# rarely - one commit each in the 90 days to 23/12 - so the narrow additions
+# below are what keeps them tested without buying back the Python bill.
+#
 # The shell axis names the INTERPRETER; steps pick their lane via
 # `if: matrix.shell == ...` with a LITERAL `shell:` — the matrix context is
 # not available in `shell:` itself (GitHub context-availability table), which
@@ -41,6 +54,10 @@ on:
       - 'scripts/**'
       - '!scripts/**/*.py'
       - 'scripts/lane-matrix.py'
+      # #1918, after the Python exclusion (the last matching pattern wins):
+      - 'scripts/tests/windows-only-tests.ps1'
+      - 'scripts/tests/ci-windows-only.ps1'
+      - 'scripts/tests/test_iis49_hold_probe.py'
       - 'package.json'
       - '.github/workflows/pester-scripts.yml'
   push:
@@ -49,6 +66,10 @@ on:
       - 'scripts/**'
       - '!scripts/**/*.py'
       - 'scripts/lane-matrix.py'
+      # #1918, after the Python exclusion (the last matching pattern wins):
+      - 'scripts/tests/windows-only-tests.ps1'
+      - 'scripts/tests/ci-windows-only.ps1'
+      - 'scripts/tests/test_iis49_hold_probe.py'
       - 'package.json'
       - '.github/workflows/pester-scripts.yml'
   workflow_dispatch:
@@ -141,3 +162,55 @@ jobs:
           $n = (Get-ChildItem -Recurse ./scripts/tests -Filter *.Tests.ps1 | Select-String -Pattern '-Tag HostBound' -SimpleMatch).Count
           Write-Host "HOSTBOUND-EXCLUDED: $n test(s) tagged HostBound skipped on CI (pass on seats; diagnosis: #1096)"
           & ./scripts/tests/ci-pester.ps1 -Lane win51 -Suite $env:SUITE -ExcludeTagFilter HostBound
+
+      # #1918: the Windows-only tests. Every other suite of this repo runs on
+      # ubuntu-latest, where a group gated on the Windows platform is
+      # collected and SKIPPED - executed nowhere until a seat started the
+      # suite by hand. Three groups lived like that on main 956657bc9:
+      # scripts/tests/test_iis49_hold_probe.py :: WindowsOnlyTests (9 tests),
+      # packages/cli/src/channel/child-env.test.ts :: win32Only (2 tests), and
+      # packages/cli/src/team-failure-details.test.ts :: itWin32 (whole file,
+      # 12 tests; its gated test is declared through a win32 ternary).
+      #
+      # scripts/tests/ci-windows-only.ps1 runs the manifest of
+      # scripts/tests/windows-only-tests.ps1 and READS each verdict: green
+      # only when the group passed tests and skipped none ("collected and
+      # skipped" is the state this step exists to end). The manifest is a
+      # guard, not a list of commands: a test file carrying a Windows-only
+      # marker and absent from it goes red. The same guard runs on every
+      # pull request in test.yml, because THIS workflow is paths-scoped: a PR
+      # under packages/ alone never starts it.
+      #
+      # ONE leg of the matrix, deliberately: this job is 10 legs, and the step
+      # has no interpreter axis (pytest and bun are the same under pwsh and
+      # powershell). It sits in the shortest leg, `drain-lag` (6 min 08 s pwsh
+      # against 23 min 56 s for rest-1, main run 51308840402), so it does not
+      # move the workflow's wall - the longest leg is what a run waits for.
+      # It runs AFTER the Pester suite: a red here must not cost the leg its
+      # Pester verdict (the line #1689 held).
+      #
+      # Pins are test.yml's, for the same reason it pins them: a CI result must
+      # be commensurable with the seats and with the other suites (bun 1.4.0,
+      # Python 3.12). The home sandbox of the bun suite is created by the
+      # preload itself on win32 (test-preload.ts) - nothing to set here.
+      - uses: actions/setup-python@v5
+        if: matrix.shell == 'pwsh' && matrix.suite == 'drain-lag'
+        with:
+          python-version: "3.12"
+      - uses: oven-sh/setup-bun@v2
+        if: matrix.shell == 'pwsh' && matrix.suite == 'drain-lag'
+        with:
+          bun-version: 1.4.0  # same pin as test.yml - commensurable counts
+      - name: Windows-only tests (#1918)
+        if: matrix.shell == 'pwsh' && matrix.suite == 'drain-lag'
+        shell: pwsh
+        run: |
+          $t = [Diagnostics.Stopwatch]::StartNew()
+          python -m pip install --quiet pytest
+          bun install --frozen-lockfile
+          Write-Host ("WINDOWS-ONLY-SETUP: {0:n0} s (pytest, bun install --frozen-lockfile)" -f $t.Elapsed.TotalSeconds)
+          $t.Restart()
+          ./scripts/tests/ci-windows-only.ps1
+          $code = $LASTEXITCODE
+          Write-Host ("WINDOWS-ONLY-WALL: {0:n0} s (guard + all three groups)" -f $t.Elapsed.TotalSeconds)
+          exit $code

@@ -113,7 +113,11 @@ function Get-ClaudishPesterSuites {
             'test-powershell-noprofile.Tests.ps1',
             'traffic-anthropic.Tests.ps1',
             'traffic-live-session-loop.Tests.ps1',
-            'watchdog-sidecar-native.Tests.ps1'
+            'watchdog-sidecar-native.Tests.ps1',
+            # #1918: the readers of the Windows-only test manifest. In-memory
+            # fixtures and $TestDrive only, no bun/pytest/network, so it costs
+            # seconds and runs on both interpreters like any other rest file.
+            'windows-only-manifest.Tests.ps1'
         )
     }
 }
