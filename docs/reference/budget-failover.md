@@ -1477,5 +1477,6 @@ it has no 1302 patience to pin) and
 `packages/cli/src/handlers/fallback-handler-primary-retry.test.ts` (pins 1–5,
 X1 = the cross of both grains, X2 = one probe per period, X3/X4 = an in-flight
 request does not undo the return, X5 = the probe's win wins — #1989;
-C1–C6 = the #1984 resume, S1/N1/N2 = the sequential move, the refused write
-and the busy advance over the first-candidate exception).
+C1–C8 = the #1984 resume — C7 = the preferred candidate answers the verdict
+too, C8 = the announced next hop —, S1/N1/N2 = the sequential move, the
+refused write and the busy advance over the first-candidate exception).
