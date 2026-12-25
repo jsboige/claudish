@@ -206,6 +206,14 @@ const CLIENT_RESPONSE_FORMAT_TYPES: ReadonlySet<string> = new Set([
 ]);
 
 /**
+ * #1993 — the line a serving lane writes when it was asked for a
+ * `response_format` and does not send it. One wording for every lane.
+ */
+export function responseFormatNotSentLine(provider: string, wire: string): string {
+  return `[ResponseFormat] response_format not sent to ${provider} (wire ${wire}; only a custom endpoint on the OpenAI wire takes it) — the answer is unconstrained (#1993)`;
+}
+
+/**
  * #1993 — read the client's `response_format` off the ORIGINAL OpenAI body.
  * Returns the object to write, or `undefined` when there is nothing to carry
  * (absent, `null`, or not one of the three OpenAI shapes — the last is logged).

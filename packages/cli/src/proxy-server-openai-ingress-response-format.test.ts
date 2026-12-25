@@ -26,6 +26,9 @@ import type { ProxyServer } from "./types.js";
 const ENGINE_BASE = "http://127.0.0.1:14993"; // fake engine (prefix-intercepted, never bound)
 const HUB_BASE = "http://127.0.0.1:14994"; // fake hub (prefix-intercepted, never bound)
 const BUILTIN_CHAT_COMPLETIONS_URL = "https://api.openai.com/v1/chat/completions";
+const NATIVE_MESSAGES_URL = "https://api.anthropic.com/v1/messages";
+/** An Anthropic-shaped credential, so the native lane lets the request leave (#296). */
+const NATIVE_AUTH = { authorization: "Bearer sk-ant-api03-test-key" };
 
 const CONFIG_DIR = join(homedir(), ".claudish");
 const REAL_CONFIG_PATH = sandboxedHomePath(join(CONFIG_DIR, "config.json"));
@@ -126,6 +129,22 @@ function anthropicAnswer(): Response {
   );
 }
 
+/** Anthropic's answer to a request that did not ask for a stream. */
+const anthropicJsonAnswer = () =>
+  new Response(
+    JSON.stringify({
+      id: "msg_e",
+      type: "message",
+      role: "assistant",
+      model: "fake",
+      content: [{ type: "text", text: "SERVED" }],
+      stop_reason: "end_turn",
+      stop_sequence: null,
+      usage: { input_tokens: 1, output_tokens: 6 },
+    }),
+    { status: 200, headers: { "content-type": "application/json" } }
+  );
+
 /** The relay may gzip what it forwards; read either form. */
 function bodyText(body: unknown): string {
   if (typeof body === "string") return body;
@@ -149,7 +168,9 @@ beforeEach(() => {
     const intercepted =
       url.startsWith(ENGINE_BASE) ||
       url.startsWith(HUB_BASE) ||
-      url.startsWith("https://api.openai.com/");
+      url.startsWith("https://api.openai.com/") ||
+      // the native lane: intercepted here, never the network
+      url.startsWith("https://api.anthropic.com/");
     if (!intercepted) return realFetch(input, init);
     const raw = bodyText(init?.body ?? "");
     let body: Record<string, any> = {};
@@ -214,10 +235,10 @@ async function spin(
 const spinEngine = () => spin({ "rf-vllm": simple("oa", "openai") });
 const MODEL = "rf-vllm@swift-1.5-27b";
 
-async function post(body: Record<string, unknown>): Promise<Response> {
-  const res = await realFetch(`http://127.0.0.1:${proxyPort}/v1/chat/completions`, {
+const send = (body: Record<string, unknown>, headers: Record<string, string> = {}) =>
+  realFetch(`http://127.0.0.1:${proxyPort}/v1/chat/completions`, {
     method: "POST",
-    headers: { "content-type": "application/json", connection: "close" },
+    headers: { "content-type": "application/json", connection: "close", ...headers },
     body: JSON.stringify({
       model: MODEL,
       stream: true,
@@ -225,6 +246,12 @@ async function post(body: Record<string, unknown>): Promise<Response> {
       ...body,
     }),
   });
+
+async function post(
+  body: Record<string, unknown>,
+  headers: Record<string, string> = {}
+): Promise<Response> {
+  const res = await send(body, headers);
   const text = await res.text();
   expect(res.status).toBe(200);
   expect(text).toContain("SERVED");
@@ -232,9 +259,12 @@ async function post(body: Record<string, unknown>): Promise<Response> {
 }
 
 /** One request, one upstream call: its body. */
-async function wireFor(body: Record<string, unknown>): Promise<Hit> {
+async function wireFor(
+  body: Record<string, unknown>,
+  headers: Record<string, string> = {}
+): Promise<Hit> {
   hits = [];
-  await post(body);
+  await post(body, headers);
   expect(hits.length).toBe(1);
   return hits[0];
 }
@@ -273,6 +303,24 @@ describe("#1993 — response_format reaches a custom endpoint on the OpenAI wire
     }
   }, 30_000);
 
+  test("a litellm endpoint is on the lane too", async () => {
+    await spin({
+      "rf-ll": {
+        kind: "complex",
+        displayName: "ll",
+        transport: "litellm",
+        baseUrl: `${ENGINE_BASE}/ll`,
+        apiKey: "test-key",
+      },
+    });
+    hits = [];
+    await post({ model: "rf-ll@some-model", response_format: SCHEMA_FORMAT });
+    const chat = hits.filter((h) => h.url.includes("/chat/completions"));
+    expect(chat.length).toBe(1);
+    expect(chat[0].body.response_format).toEqual(SCHEMA_FORMAT);
+    expect(formatLines()).toEqual([]);
+  }, 30_000);
+
   test("a strict-schema endpoint (omitReasoningContent) receives it: a standard OpenAI field", async () => {
     await spin({
       "rf-strict": {
@@ -301,7 +349,8 @@ describe("#1993 — response_format reaches a custom endpoint on the OpenAI wire
   test("any other shape is dropped with one log line, and the wire bytes are those without the field", async () => {
     await spinEngine();
     const baseline = (await wireFor({})).raw;
-    for (const bad of ["json_object", { type: "xml" }, { json_schema: {} }, ["json_object"], 1]) {
+    const refused = ["json_object", { type: "xml" }, { json_schema: {} }, ["json_object"], 1];
+    for (const bad of [...refused, false, 0, ""]) {
       consoleLines = [];
       const { body, raw } = await wireFor({ response_format: bad });
       expect(body.response_format).toBeUndefined();
@@ -362,6 +411,85 @@ describe("#1993 — every other serving lane: not sent, and said", () => {
     expect(raw).not.toContain("response_format");
     expect(formatLines().length).toBe(1);
     expect(formatLines()[0]).toContain("wire anthropic-sse");
+  }, 30_000);
+
+  test("the native Anthropic lane says it too, streamed and not (a claude-* id)", async () => {
+    await spin({});
+    answers["api.anthropic.com"] = () =>
+      hits[hits.length - 1].body.stream === true ? anthropicAnswer() : anthropicJsonAnswer();
+    for (const stream of [true, false]) {
+      consoleLines = [];
+      const { url, raw } = await wireFor(
+        { model: "claude-sonnet-5", stream, response_format: SCHEMA_FORMAT },
+        NATIVE_AUTH
+      );
+      expect(url).toBe(NATIVE_MESSAGES_URL);
+      expect(raw).not.toContain("response_format");
+      expect(raw).not.toContain("json_schema");
+      expect(formatLines().length).toBe(1);
+      expect(formatLines()[0]).toContain("response_format not sent to native Anthropic");
+    }
+    consoleLines = [];
+    await wireFor({ model: "claude-sonnet-5" }, NATIVE_AUTH);
+    expect(formatLines()).toEqual([]);
+  }, 30_000);
+
+  test("a refused native attempt says it, and the custom step that takes over carries the field", async () => {
+    answers["api.anthropic.com"] = () =>
+      new Response(
+        JSON.stringify({ type: "error", error: { type: "billing_error", message: "no credit" } }),
+        { status: 402, headers: { "content-type": "application/json" } }
+      );
+    await spin(
+      { "rf-step": simple("s0", "openai") },
+      { modelMap: { sonnet: "claude-sonnet-5" } }
+    );
+    resetFailoverForTests({
+      CLAUDISH_FAILOVER_SONNET: "rf-step@fake-s0",
+      CLAUDISH_FAILOVER_AUTO: "1",
+      CLAUDISH_FAILOVER_ARM_AFTER: "1",
+    });
+    setRoleNominalResolver((r) => (r === "sonnet" ? "claude-sonnet-5" : undefined));
+
+    await post({ model: "claude-sonnet-5", response_format: SCHEMA_FORMAT }, NATIVE_AUTH);
+
+    const native = hits.filter((h) => h.url === NATIVE_MESSAGES_URL);
+    const step = hits.filter((h) => h.url.includes("/s0/"));
+    expect(native.length).toBe(1);
+    expect(step.length).toBe(1);
+    expect(native[0].raw).not.toContain("response_format");
+    expect(step[0].body.response_format).toEqual(SCHEMA_FORMAT);
+    expect(formatLines().length).toBe(1);
+    expect(formatLines()[0]).toContain("native Anthropic");
+  }, 30_000);
+
+  test("a custom openai transport declaring a third wire receives nothing: Gemini, Codex Responses", async () => {
+    const declaring = (path: string, streamFormat: string) => ({
+      kind: "complex",
+      displayName: path,
+      transport: "openai",
+      baseUrl: `${ENGINE_BASE}/${path}/v1`,
+      apiKey: "test-key",
+      streamFormat,
+    });
+    await spin({
+      "rf-gem": declaring("gem", "gemini-sse"),
+      "rf-resp": declaring("resp", "openai-responses-sse"),
+    });
+    for (const [model, wire] of [
+      ["rf-gem@some-model", "gemini-sse"],
+      ["rf-resp@some-model", "openai-responses-sse"],
+    ]) {
+      hits = [];
+      consoleLines = [];
+      // The fake engine answers Chat Completions, which these parsers do not
+      // read: only the outbound leg is under test.
+      await (await send({ model, response_format: SCHEMA_FORMAT })).text();
+      expect(hits.length).toBeGreaterThan(0);
+      for (const hit of hits) expect(hit.raw).not.toContain("response_format");
+      expect(formatLines().length).toBeGreaterThan(0);
+      for (const line of formatLines()) expect(line).toContain(`wire ${wire}`);
+    }
   }, 30_000);
 
   test("cascade walk: the engine attempt carries it, the Anthropic-wire step does not", async () => {

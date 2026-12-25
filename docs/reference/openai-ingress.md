@@ -247,7 +247,7 @@ it back. The converted body is unchanged.
 | Lane that serves the attempt | `response_format` |
 |---|---|
 | Custom endpoint on the OpenAI wire (`openai` simple or complex, `litellm`) | written verbatim |
-| Any other wire (Anthropic, Codex Responses, Gemini, Ollama) | not sent, one `[ResponseFormat]` console line |
+| Any other wire (Anthropic, native lane included; Codex Responses, Gemini, Ollama) | not sent, one `[ResponseFormat]` console line |
 | Built-in provider on the OpenAI wire (`oai@`, `or@`, `glm@`, `gc@`, `ds@`, …) | not sent, one `[ResponseFormat]` console line |
 
 - **The answer is never refused.** Where the field is not sent, the request is served and the
@@ -262,6 +262,8 @@ it back. The converted body is unchanged.
   here — the engine judges it.
 - **Cascade and fallback**: judged per attempt, on the handler that serves. A walk from the local
   engine onto an Anthropic-wire step does not carry the field.
+- **Native lane**: a `claude-*` id served natively goes through `NativeHandler`, not the pipeline;
+  it writes the same console line before the upstream call.
 - **Relay**: a sidecar forwards the raw OpenAI body to the hub's same route, so it needs nothing.
 
 **Thinking and the schema** (measured 25/12 on the local engine behind `swift-1.5-27b`, thinking
@@ -272,7 +274,7 @@ through this proxy; the same 4 calls through the proxy without the change: 0 of 
 value is therefore sent as is, whatever the thinking setting.
 
 Pins: `proxy-server-openai-ingress-response-format.test.ts` (route level: verbatim write, shape,
-each excluded lane, cascade walk, relay forward).
+each excluded lane, native lane included, cascade walk, relay forward).
 
 ## Response translators
 

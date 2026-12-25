@@ -41,6 +41,7 @@ import { resolveInlineSystemMessages } from "./shared/format/inline-system.js";
 import {
   CLIENT_CHAT_TEMPLATE_REASONING_EFFORT_CONTEXT_KEY,
   CLIENT_RESPONSE_FORMAT_CONTEXT_KEY,
+  responseFormatNotSentLine,
 } from "./shared/format/openai-request-to-anthropic.js";
 import { createStreamingResponseHandler } from "./shared/stream-parsers/openai-sse.js";
 import { createResponsesStreamHandler } from "./shared/stream-parsers/openai-responses-sse.js";
@@ -1275,10 +1276,7 @@ export class ComposedHandler implements ModelHandler {
       if (this.options.reasoningEffortKnob !== undefined && wire === "openai-sse") {
         (requestPayload as { response_format?: unknown }).response_format = clientResponseFormat;
       } else {
-        log(
-          `[ResponseFormat] response_format not sent to ${this.provider.displayName} (wire ${wire}; only a custom endpoint on the OpenAI wire takes it) — the answer is unconstrained (#1993)`,
-          true
-        );
+        log(responseFormatNotSentLine(this.provider.displayName, wire), true);
       }
     }
     const toolNameMap = adapter.getToolNameMap();
