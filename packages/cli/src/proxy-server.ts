@@ -870,8 +870,12 @@ export async function createProxyServer(
   // Resolved BEFORE the handlers are built: NativeHandler needs the accepted
   // proxy keys to swap a cluster-key client credential for the stored
   // Anthropic one (#282/#296/#305 — same wiring as the fork, #641 étape 3).
+  // `||`, not `??` (#310 review): compose injects CLAUDISH_PROXY_KEY as
+  // `${VAR:-}`, so an unset key arrives as "" — `??` would keep "" as the
+  // resolved key (and "" matches nothing) instead of falling back to the
+  // config snapshot's key. Same shape as main (`|| loadedConfig.proxyKey`).
   const proxyKeys = resolveProxyKeys(
-    process.env.CLAUDISH_PROXY_KEY ?? configSnapshot?.proxyKey,
+    process.env.CLAUDISH_PROXY_KEY || configSnapshot?.proxyKey,
     process.env.CLAUDISH_PROXY_KEY_PREVIOUS
   );
   // #439 — while a rotation window is open, count per-bucket hits of the
