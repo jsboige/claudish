@@ -993,6 +993,14 @@ dead relay really skipped the forward (`loop-back` / `autonomous`), and a NOMINA
 no label — nothing was forwarded, and `forward-fell-through` would name a route the request never
 took.
 
+Two more pins, added with #1977's follow-ups (review 25/12): on `/v1/chat/completions` a **hub error
+answer carries no label** — the forward that ANSWERED returns above the mark, so a refactor that
+marked the request BEFORE the forward would label the hub's own error as a local answer — and **the
+usage ledger writes the OpenAI ingress's answer**: the OpenAI translation rebuilds the response from
+scratch (#1213), so the ledger must learn which response answered BEFORE the rebuild (it joins by
+response identity, and a rebuilt response is an object the ledger never saw); without that call the
+request writes no line at all.
+
 **The mode is the one DECIDED AT ROUTING, not the relay state at the answer (review 24/12).** The
 route reads `relay.alive` once, before its relay branch, and stores the resulting mode with the mark
 (`markRelayLocalAnswer(c, mode)`); the label, the #1405 sentence and the #1963 (A) conversion all
@@ -1014,11 +1022,17 @@ missing-credential refusal is raised by a routing read (`requestBucketOf`) that 
 untouched — the mark is set before that read, so the refusal's sentence is built from the stored
 mode and from nothing else: no stored mode, no refusal.
 
-Not covered, stated: the native lane's own 401s (#296 is a 403, the OAuth-refresh 401 is built
-elsewhere) are not marked, so they are not converted; the marker is per-process, so it does not
-survive a hub hop — which is exactly what the NOMINAL-forward rule needs. And when two credentialed
-hops both answer 401, the fallback handler returns its own 502 `all_providers_failed` (built without
-the upstream-auth marker), so (A) does not apply there: no conversion, no `retry-after`.
+Not covered, stated: the native lane's own 401s (#296 is a 403) are not marked, so they are not
+converted; the marker is per-process, so it does not survive a hub hop — which is exactly what the
+NOMINAL-forward rule needs. The OAuth-refresh 401 (the auth-retry path of `composed-handler.ts`) is
+not marked either — and NOT because no hop answered: the provider answered twice and refused the
+refreshed credential too. The reason is the SITE: the marker is written at one place (the main
+non-ok answer) and that path builds its own response object, so that 401 is neither typed nor
+converted — named here rather than hidden. And when a multi-hop chain fails entirely — two
+credentialed hops both answering 401, or any chain whose candidates all refuse — what the caller
+receives is the fallback handler's OWN answer (502 `all_providers_failed`, or a 400 it builds
+itself), built without the upstream-auth marker, so (A) does not apply there: no conversion, no
+`retry-after`.
 
 ### The stored-key startup probe (C) — opt-in, an observation, never an actuator
 
