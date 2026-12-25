@@ -34,8 +34,15 @@
 # scripts/tests/claudish-docker-events.Tests.ps1 walks this file's AST and
 # refuses any Restart-*/Stop-*/`docker stop|restart|kill`/-Verb RunAs.
 #
-# Install (run as admin), a 15-minute tick against a ring buffer of ~35 minutes:
-#   schtasks /create /tn "ClaudishDockerEvents" /tr "powershell -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File D:\Dev\claudish\scripts\docker-events-collect.ps1" /sc minute /mo 15 /ru SYSTEM /rl HIGHEST /f
+# Install as the logged-on operator, no elevation (docker answers that account;
+# the task runs while the operator is logged on, as Docker Desktop does). A
+# 15-minute tick against a ring buffer of ~35 minutes:
+#   schtasks /create /tn "ClaudishDockerEvents" /tr "powershell.exe -NoProfile -ExecutionPolicy Bypass -File D:\Dev\claudish\scripts\docker-events-collect.ps1" /sc minute /mo 15 /rl LIMITED /f
+#   powershell.exe -NoProfile -ExecutionPolicy Bypass -File D:\Dev\claudish\scripts\Set-HiddenTaskLauncher.ps1 -TaskName ClaudishDockerEvents -LauncherDir C:\Users\<op>\.claudish -DryRun
+# then the second line again without -DryRun: it hides the console window the
+# task would otherwise flash at every tick. An existing SYSTEM registration is
+# removed first, from an elevated shell:
+#   schtasks /delete /tn "ClaudishDockerEvents" /f
 # On a machine whose operator is not `jsboi`, append the home:
 #   ... -File <path>\docker-events-collect.ps1 -ClaudishHome C:\Users\<op>\.claudish
 #
@@ -74,10 +81,9 @@
 # -- holds, exactly as #1399 always did.
 
 param(
-    # Root of the .claudish directory this writes into. Cannot be derived at
-    # runtime: the scheduled task runs as SYSTEM, whose $env:USERPROFILE is the
-    # system profile, where no .claudish exists. Default keeps existing installs
-    # byte-identical.
+    # Root of the .claudish directory this writes into. Not derived at runtime:
+    # a task registered as SYSTEM sees the system profile, where no .claudish
+    # exists. The default keeps existing installs byte-identical.
     [string]$ClaudishHome = "C:\Users\jsboi\.claudish",
 
     # How long one window stays open. The process is KILLED at this bound, and

@@ -122,7 +122,9 @@
 
 .NOTES
     Interpreter: Windows PowerShell 5.1 (the interpreter scheduled tasks
-    actually use). Per-user scheduled task, no UAC.
+    actually use). Per-user scheduled task, no UAC. Where a seat does need
+    it elevated, the copy goes to a folder only administrators can write,
+    as in the install block of claudish-watchdog.ps1.
 
     DEPLOY A STABLE COPY, never the repo path: on 2026-10-24 a branch switch
     removed this file from the working tree and every scheduled run died at

@@ -12,11 +12,27 @@
 # launch) had to be reconstructed from the Windows event log after the fact;
 # those two facts now self-classify the incident as it happens.
 #
-# Install (run as admin):
-#   schtasks /create /tn "ClaudishWatchdog" /tr "powershell -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File D:\Dev\claudish\scripts\claudish-watchdog.ps1" /sc minute /mo 15 /ru SYSTEM /rl HIGHEST /f
+# Install. This task needs elevated rights (it can start the Docker service), so
+# it runs a COPY of scripts\ held in a folder only administrators can write,
+# never the checkout. From an elevated PowerShell (the *S-1-5-... values are
+# SYSTEM, Administrators and Users, independent of the Windows language):
+#
+#   $repo = 'D:\Dev\claudish'
+#   $root = 'C:\ProgramData\claudish'
+#   New-Item -ItemType Directory -Force "$root\scripts" | Out-Null
+#   icacls $root /setowner '*S-1-5-32-544' /T /C /Q
+#   icacls $root /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' '*S-1-5-32-545:(OI)(CI)RX'
+#   icacls "$root\*" /reset /T /C /Q
+#   Copy-Item "$repo\scripts\*" "$root\scripts" -Recurse -Force
+#   git -C $repo rev-parse HEAD | Set-Content "$root\SOURCE-COMMIT.txt"
+#   schtasks /create /tn "ClaudishWatchdog" /tr "powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File C:\ProgramData\claudish\scripts\claudish-watchdog.ps1" /sc minute /mo 15 /ru SYSTEM /rl HIGHEST /f
+#
+# The task runs the copy: after an update of scripts\, run the Copy-Item and
+# SOURCE-COMMIT lines again (elevated). The PROVENANCE log line reads
+# "unversioned" for a copy; SOURCE-COMMIT.txt names the revision it holds.
 #
 # On a machine whose operator is not `jsboi`, append the home to that -File
-# argument:  -File D:\Dev\claudish\scripts\claudish-watchdog.ps1 -ClaudishHome C:\Users\<op>\.claudish
+# argument:  -File C:\ProgramData\claudish\scripts\claudish-watchdog.ps1 -ClaudishHome C:\Users\<op>\.claudish
 # A seat whose deployment env is not D:\claudish-shadow\.env passes
 # -EnvFile <path> the same way (#1637).
 #
