@@ -34,8 +34,8 @@ services:
 
     # How long Docker waits after SIGTERM before SIGKILL — the OUTER bound.
     #
-    # The inner bound lives in the app: `CLAUDISH_SHUTDOWN_GRACE_MS` (default
-    # 30s) plus a 250ms settlement window, added because the pre-#630 path
+    # The inner bound lives in the app's own shutdown path plus a 250ms
+    # settlement window, added because the pre-#630 path
     # awaited ALL open connections with no deadline of its own (measured: 482ms
     # with no client, 21 401ms with a single half-written request). That 21s is
     # paid with the listener already closed, so an internal bound is worth the
@@ -122,7 +122,7 @@ services:
       # (it carries the provider API keys), so the catalog refresh had nowhere to
       # persist: every refresh logged `cache write skipped (EROFS)`. A named
       # volume gives it a writable home, survives recreates, and exposes nothing
-      # on the host. Paired with CLAUDISH_MODEL_CACHE_PATH.
+      # on the host.
       - type: volume
         source: claudish-model-cache
         target: /var/cache/claudish
@@ -497,8 +497,12 @@ services:
       # suite (packages/cli/src/test-support/compose-env-coverage.test.ts): every
       # name below is read by the proxy process (or by a module the proxy
       # imports), so the compose must carry it — the env file only interpolates.
-      # Each name is empty by default (${VAR:-}) and the suite's empty-string
-      # safety check proves "" behaves as "unset" at every read site.
+      # Each name is empty by default (${VAR:-}), so its read site must treat ""
+      # as unset: the suite's empty-string safety check refuses any
+      # compose-injected name read with `?? <non-empty>`. A name whose read site
+      # tests `!== undefined` ("" counts as SET) is exempted instead, never
+      # declared here — CLAUDISH_KEYCHAIN_FILE is that case (read by presence,
+      # auth/claude-code-facts.ts:342, #1986 review).
       # Served-model acceptance (handlers/composed-handler.ts, #1128).
       - CLAUDISH_ACCEPT_SERVED_MODEL=${CLAUDISH_ACCEPT_SERVED_MODEL:-}
       # Accounts pool (auth/accounts/* — read by handlers/composed-handler.ts).
@@ -520,7 +524,6 @@ services:
       # Credential sources (auth/credentials/*, providers/keychain.ts, providers/onepassword.ts).
       - CLAUDISH_DISABLE_KEYCHAIN=${CLAUDISH_DISABLE_KEYCHAIN:-}
       - CLAUDISH_DISABLE_OP=${CLAUDISH_DISABLE_OP:-}
-      - CLAUDISH_KEYCHAIN_FILE=${CLAUDISH_KEYCHAIN_FILE:-}
       - CLAUDISH_NO_OP_HANDSHAKE_LOCK=${CLAUDISH_NO_OP_HANDSHAKE_LOCK:-}
       - CLAUDISH_OP_LOCK_TRACE=${CLAUDISH_OP_LOCK_TRACE:-}
       # Local model discovery (providers/lmstudio-devices.ts).
@@ -531,6 +534,19 @@ services:
       # Startup trace (startup-trace.ts, imported by index.ts and the proxy's
       # credential path).
       - CLAUDISH_STARTUP_TRACE=${CLAUDISH_STARTUP_TRACE:-}
+      # Recovery ladder and its UI surface (recovery/settings.ts, read by
+      # handlers/composed-handler.ts). Empty = default ON (parseEnvBool("") is
+      # undefined, pinned in recovery/settings.test.ts).
+      - CLAUDISH_RECOVERY=${CLAUDISH_RECOVERY:-}
+      - CLAUDISH_RECOVERY_UI=${CLAUDISH_RECOVERY_UI:-}
+      # Upstream error capture (handlers/shared/upstream-error-capture.ts).
+      # Empty = off; a path enables it.
+      - CLAUDISH_UPSTREAM_ERROR_LOG=${CLAUDISH_UPSTREAM_ERROR_LOG:-}
+      # Predefined-endpoint opt-out (providers/predefined-endpoints.ts) and the
+      # Antigravity plain-fetch switch (providers/transport/antigravity-fetch.ts).
+      # Both compare to "1", so an empty value is off.
+      - CLAUDISH_NO_PREDEFINED_ENDPOINTS=${CLAUDISH_NO_PREDEFINED_ENDPOINTS:-}
+      - CLAUDISH_ANTIGRAVITY_PLAIN_FETCH=${CLAUDISH_ANTIGRAVITY_PLAIN_FETCH:-}
     command: ["--port", "3000", "--host", "0.0.0.0"]
     healthcheck:
       # #1263 — LIVENESS, not "serving". `/health` answers 503

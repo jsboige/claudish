@@ -209,6 +209,21 @@ describe("resolveRecoveryEnabled / resolveRecoveryUi — flag > env > scoped > t
     }
   });
 
+  test("#1986 review — an empty CLAUDISH_RECOVERY / CLAUDISH_RECOVERY_UI (compose injects both) is NO opinion", () => {
+    // docker-compose.yml now declares CLAUDISH_RECOVERY and CLAUDISH_RECOVERY_UI
+    // as ${VAR:-}, so the container always sees "" — parseEnvBool("") is
+    // undefined (never false), and the default (ON) survives.
+    process.env.CLAUDISH_RECOVERY = "";
+    process.env.CLAUDISH_RECOVERY_UI = "";
+    expect(resolveRecoveryEnabled()).toBe(true);
+    expect(resolveRecoveryUi()).toBe(true);
+    // Contrast that makes the empty case meaningful: "0" DOES turn them off.
+    process.env.CLAUDISH_RECOVERY = "0";
+    process.env.CLAUDISH_RECOVERY_UI = "0";
+    expect(resolveRecoveryEnabled()).toBe(false);
+    expect(resolveRecoveryUi()).toBe(false);
+  });
+
   test("whitespace and case are tolerated on the values that DO parse", () => {
     process.env.CLAUDISH_RECOVERY = " FALSE ";
     expect(resolveRecoveryEnabled()).toBe(false);
