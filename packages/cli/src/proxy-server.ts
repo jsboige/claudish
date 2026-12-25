@@ -207,8 +207,10 @@ import { executeWebSearch, executeWebFetch, isLowQualityWebContent, extractUrlFr
 import { messageStartUsage } from "./handlers/shared/stream-parsers/message-start-usage.js";
 import {
   CLIENT_CHAT_TEMPLATE_REASONING_EFFORT_CONTEXT_KEY,
+  CLIENT_RESPONSE_FORMAT_CONTEXT_KEY,
   convertOpenAIRequestToAnthropic,
   readClientChatTemplateReasoningEffort,
+  readClientResponseFormat,
 } from "./handlers/shared/format/openai-request-to-anthropic.js";
 import { anthropicMessageToChatCompletion, createOpenAIChatStreamFromAnthropic } from "./handlers/shared/anthropic-to-openai.js";
 import {
@@ -5125,6 +5127,15 @@ export async function createProxyServer(
         (c as { set: (key: string, value: unknown) => void }).set(
           CLIENT_CHAT_TEMPLATE_REASONING_EFFORT_CONTEXT_KEY,
           clientDepth
+        );
+      }
+      // #1993 — same carriage for `response_format`, which the converted
+      // (Anthropic) body cannot express: step 5a-quater writes it back.
+      const clientResponseFormat = readClientResponseFormat(openaiBody);
+      if (clientResponseFormat !== undefined) {
+        (c as { set: (key: string, value: unknown) => void }).set(
+          CLIENT_RESPONSE_FORMAT_CONTEXT_KEY,
+          clientResponseFormat
         );
       }
       const wantsStream = openaiBody.stream === true;
