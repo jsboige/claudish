@@ -1213,6 +1213,16 @@ success block:
   is full or hangs. Only the probe's own outcome moves the preference — the
   first candidate serving puts it back on the first; a full first candidate
   (#1973) leaves it as it was for the restarted period.
+- **#1989 — the preference is a compare-and-set.** A success writes the
+  preference only while the request still holds the preference it found on
+  arrival. A request already in flight when the probe was won — one that
+  started on the preferred candidate and succeeds there, or that failed there
+  and was served by a third candidate — carries older news: its success lands
+  after the return and used to undo it for one more period. ONE exception: the
+  first candidate serving always puts the preference back on the first, even
+  when another request moved it while the probe was in flight — the latest
+  news about the candidate the route wants.
+
 
 One countable line names the return, per probe:
 
@@ -1224,4 +1234,5 @@ Pins: `packages/cli/src/handlers/fallback-handler-busy-advance.test.ts`
 (P1–P6, R1/P5, F1–F3 = the outer bound left in place; this base has no R2 —
 it has no 1302 patience to pin) and
 `packages/cli/src/handlers/fallback-handler-primary-retry.test.ts` (pins 1–5,
-X1 = the cross of both grains, X2 = one probe per period).
+X1 = the cross of both grains, X2 = one probe per period, X3/X4 = an in-flight
+request does not undo the return, X5 = the probe's win wins — #1989).
