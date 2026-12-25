@@ -31,6 +31,7 @@ import { setServedModel } from "./shared/served-model-header.js";
 import { buildClientGoneResponse } from "./shared/client-gone.js";
 import { isLivenessProbe } from "./shared/liveness-probe.js";
 import { UPSTREAM_ERROR_HEADER, UPSTREAM_ERROR_MARKER } from "./shared/upstream-error-marker.js";
+import { markUpstreamAuthRefusal } from "./shared/upstream-auth-refusal.js";
 import { compressUpstreamRequestBody } from "./shared/upstream-compression.js";
 import { transformOpenAIToClaude } from "../transform.js";
 import { filterIdentity } from "./shared/openai-compat.js";
@@ -2539,6 +2540,15 @@ export class ComposedHandler implements ModelHandler {
         // value in — a relay honours the exact marker on a 5xx only.
         if (response.status >= 500) {
           enveloped.headers.set(UPSTREAM_ERROR_HEADER, UPSTREAM_ERROR_MARKER);
+        }
+        // #1963 — a 401 is the hop's verdict on the credential THIS proxy
+        // presented, never the client's. Typed on our own Response, so the
+        // route can tell it from the seat's own 401s (the #412 keyless refusal
+        // is about the CALLER's request) and a relay seat that answered locally
+        // can say so. The auth-retry 401 above is a different fact — no hop
+        // answered — and stays unmarked.
+        if (response.status === 401) {
+          markUpstreamAuthRefusal(c, enveloped, this.provider.name);
         }
         // #679 — the plain 1302 429 ("Rate limit reached for requests"):
         // annotate, never alter — a non-last cascade step skips forward, the

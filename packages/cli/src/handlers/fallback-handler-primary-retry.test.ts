@@ -28,6 +28,20 @@
  *   X2  a request arriving while the probe is in flight starts at the
  *       preferred candidate — it is not a second probe.
  *
+ * #1989 — the preference is a compare-and-set. A request writes it only
+ * while it still holds the preference it found on arrival, unless the FIRST
+ * candidate served it (always the latest news about the candidate the route
+ * wants). A request already in flight when the probe is won carries older
+ * news; its success must not undo the return for one more period:
+ *
+ *   X3  a request that started on the preferred candidate just before the
+ *       probe and succeeds on it after the probe was won;
+ *   X4  a request that started there too, failed there after the probe was
+ *       won and was served by a third candidate;
+ *   X5  the probe's win still wins: the first candidate serving puts the
+ *       preference back on the first even when, while the probe was in
+ *       flight, another request had moved it to a third candidate.
+ *
  * The clock is injected (`FallbackHandler` `{ now }` option) — no real sleep.
  */
 
@@ -98,6 +112,46 @@ function candidate(answer: () => Response | Promise<Response>): Candidate {
     },
   };
   return c;
+}
+
+/** Resolves after `ms` — bounds every wait for a held call to reach its candidate. */
+function afterMs(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+/**
+ * A candidate whose NEXT call can be held (#1989): `arm()` and the held call
+ * signals `entered`; it answers `answer()` once `open()` is called. Assembles
+ * a race between two requests without a sleep.
+ */
+function holdable(answer: () => Response | Promise<Response>): Candidate & {
+  arm: () => Promise<void>;
+  open: () => void;
+} {
+  let armed = false;
+  let entered: (() => void) | undefined;
+  let release: (() => void) | undefined;
+  const c = candidate(async () => {
+    if (armed) {
+      armed = false;
+      entered?.();
+      await new Promise<void>((resolve) => {
+        release = resolve;
+      });
+    }
+    return answer();
+  });
+  return Object.assign(c, {
+    arm: () => {
+      armed = true;
+      return new Promise<void>((resolve) => {
+        entered = resolve;
+      });
+    },
+    open: () => {
+      release?.();
+    },
+  });
 }
 
 /**
@@ -500,6 +554,154 @@ describe("#1982 — a plain route's preference for its second candidate expires"
     expect(await rC.text()).toContain("from-first");
     expect(first.calls).toBe(3);
     expect(second.calls).toBe(2);
+  }, 10_000);
+
+  test("X3: a request that started on the preferred candidate before the probe and succeeds after the probe was won does not undo the return", async () => {
+    let now = 1_000_000;
+    let localUp = false;
+    const first = candidate(() => (localUp ? okResponse("from-first") : overloaded()));
+    const second = holdable(() => okResponse("from-second"));
+    const app = bench(first, second, () => now);
+
+    // T0: the first candidate fails once, the second serves and is preferred
+    // for one period (to T0+P).
+    const r1 = await app.request("/x", { method: "POST" });
+    expect(await r1.text()).toContain("from-second");
+    expect(first.calls).toBe(1);
+    expect(second.calls).toBe(1);
+
+    // T0+P-1: one millisecond before the period ends, request S starts on the
+    // preferred second candidate — and is held there.
+    const sEntered = second.arm();
+    now += ROUTE_PRIMARY_RETRY_DEFAULT_MS - 1;
+    const reqS = app.request("/x", { method: "POST" });
+    try {
+      await Promise.race([sEntered, afterMs(2_000)]);
+      expect(first.calls).toBe(1); // S did not start at the first candidate
+      expect(second.calls).toBe(2); // it reached the second
+
+      // T0+P: the period has ended. Request P takes the probe and the first
+      // candidate serves it: the preference is back on the first.
+      localUp = true;
+      now += 1;
+      const rP = await app.request("/x", { method: "POST" });
+      expect(await rP.text()).toContain("from-first");
+      expect(first.calls).toBe(2);
+    } finally {
+      second.open();
+    }
+
+    // S is released and succeeds on the second candidate — the one it started at.
+    const rS = await reqS;
+    expect(await rS.text()).toContain("from-second");
+    expect(second.calls).toBe(2);
+
+    // THE PIN: S started before the probe and never left the second candidate,
+    // so its success says nothing about the first. It must not put the
+    // preference back on the detour: the next request is served by the first.
+    const rNext = await app.request("/x", { method: "POST" });
+    expect(await rNext.text()).toContain("from-first");
+    expect(first.calls).toBe(3);
+    expect(second.calls).toBe(2);
+  }, 10_000);
+
+  test("X4: nor does a request that started on the preferred candidate, failed there after the probe was won and was served by a third one", async () => {
+    let now = 1_000_000;
+    let localUp = false;
+    let glmUp = true;
+    const first = candidate(() => (localUp ? okResponse("from-first") : overloaded()));
+    const second = holdable(() => (glmUp ? okResponse("from-second") : overloaded()));
+    const third = candidate(() => okResponse("from-third"));
+    const app = bench(first, second, () => now, third);
+
+    // T0: the first candidate fails once, the second serves and is preferred
+    // for one period (to T0+P).
+    const r1 = await app.request("/x", { method: "POST" });
+    expect(await r1.text()).toContain("from-second");
+    expect(third.calls).toBe(0);
+
+    // T0+P-1: request R starts on the preferred second candidate — and is
+    // held there.
+    const rEntered = second.arm();
+    now += ROUTE_PRIMARY_RETRY_DEFAULT_MS - 1;
+    const reqR = app.request("/x", { method: "POST" });
+    try {
+      await Promise.race([rEntered, afterMs(2_000)]);
+      expect(first.calls).toBe(1); // R did not start at the first candidate
+      expect(second.calls).toBe(2); // it reached the second
+
+      // T0+P: request P takes the probe and the first candidate serves it:
+      // the preference is back on the first.
+      localUp = true;
+      now += 1;
+      const rP = await app.request("/x", { method: "POST" });
+      expect(await rP.text()).toContain("from-first");
+      expect(first.calls).toBe(2);
+    } finally {
+      // The second candidate fails R — after the probe was won.
+      glmUp = false;
+      second.open();
+    }
+
+    // R advances and the THIRD candidate serves it.
+    const rR = await reqR;
+    expect(await rR.text()).toContain("from-third");
+    expect(third.calls).toBe(1);
+
+    // THE PIN: R never tried the first candidate (it started at the second),
+    // so its outcome says nothing about the first. The preference stays on
+    // the first: the next request is served by it, not by the third.
+    const rNext = await app.request("/x", { method: "POST" });
+    expect(await rNext.text()).toContain("from-first");
+    expect(first.calls).toBe(3);
+    expect(third.calls).toBe(1);
+  }, 10_000);
+
+  test("X5: the probe's win wins over a concurrent advance — the first serving puts the preference back on the first", async () => {
+    let now = 1_000_000;
+    let localUp = false;
+    let glmUp = true;
+    const first = holdable(() => (localUp ? okResponse("from-first") : overloaded()));
+    const second = candidate(() => (glmUp ? okResponse("from-second") : overloaded()));
+    const third = candidate(() => okResponse("from-third"));
+    const app = bench(first, second, () => now, third);
+
+    // T0: the first candidate fails once, the second serves and is preferred
+    // for one period (to T0+P).
+    const r1 = await app.request("/x", { method: "POST" });
+    expect(await r1.text()).toContain("from-second");
+
+    // T0+P: the probe is taken — the first candidate holds it.
+    const pEntered = first.arm();
+    now += ROUTE_PRIMARY_RETRY_DEFAULT_MS;
+    const reqP = app.request("/x", { method: "POST" });
+    try {
+      await Promise.race([pEntered, afterMs(2_000)]);
+      expect(first.calls).toBe(2); // the probe reached the first candidate
+
+      // While the probe is in flight, a second request arrives: the pref-
+      // erence is still the second, which fails it; the third serves it and
+      // moves the preference to the third.
+      glmUp = false;
+      const rQ = await app.request("/x", { method: "POST" });
+      expect(await rQ.text()).toContain("from-third");
+      expect(third.calls).toBe(1);
+    } finally {
+      localUp = true;
+      first.open();
+    }
+
+    // The first candidate answers the probe: its win puts the preference back
+    // on the first — the latest news about the candidate the route wants.
+    const rP = await reqP;
+    expect(await rP.text()).toContain("from-first");
+
+    // THE PIN: the next request starts at the first, not at the third the
+    // concurrent request moved the preference to.
+    const rNext = await app.request("/x", { method: "POST" });
+    expect(await rNext.text()).toContain("from-first");
+    expect(first.calls).toBe(3);
+    expect(third.calls).toBe(1);
   }, 10_000);
 
   test('readRoutePrimaryRetryMs: unset, empty (compose injects ""), garbage → 600000; digits → that value', () => {

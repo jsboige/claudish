@@ -55,6 +55,9 @@ export class FallbackHandler implements ModelHandler {
   // changes to set headers before checking response.ok, this would need revisiting.
   async handle(c: Context, payload: any): Promise<Response> {
     const errors: Array<{ provider: string; status: number; message: string }> = [];
+    // #1989 — the preference this request found on arrival. The success block
+    // below writes the preference only while that is still the stored one.
+    const prefAtStart = this.lastSuccessIndex;
     const startIndex = this.resolveStartIndex();
     // #1973 — the plain route (local engine → GLM → DeepSeek) bounds a
     // NON-LAST candidate's concurrency wait exactly like a #431 cascade step:
@@ -156,7 +159,15 @@ export class FallbackHandler implements ModelHandler {
           // candidate — the sticky preference stays where it was, so the route
           // does not leave the local engine for good on an overflow minute.
           if (response.ok) {
-            if (!busyAdvanced) {
+            // #1989 — the preference is a compare-and-set. A request that was
+            // already in flight when another one moved the preference (a probe
+            // putting it back on the first) carries older news: without this
+            // condition its success lands after that move and undoes it for
+            // one more period. So a success writes the preference only while
+            // the request still holds the preference it found on arrival.
+            // ONE exception — the FIRST candidate served: that is the latest
+            // news about the candidate the route wants, whoever asks next.
+            if (!busyAdvanced && (idx === 0 || prefAtStart === this.lastSuccessIndex)) {
               // #1982 — the period is anchored when the preference is TAKEN (or
               // moves to another candidate), never renewed by every later success
               // on the already-preferred candidate: under steady traffic that
@@ -231,7 +242,9 @@ export class FallbackHandler implements ModelHandler {
    * instead of paying, with every other request, a first candidate that is
    * full or hangs. Only the probe's own outcome moves the preference: the
    * first candidate serving puts it back on the first; a busy first candidate
-   * (#1973) leaves it as it was for the restarted period.
+   * (#1973) leaves it as it was for the restarted period. A request already
+   * in flight when the probe is won does not move it back (#1989 — see the
+   * success block).
    */
   private resolveStartIndex(): number {
     const preferred = this.lastSuccessIndex;

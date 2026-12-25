@@ -927,6 +927,98 @@ A plain seat keeps both 400s with their advice, and `count_tokens` keeps the 400
   fall-through of a `cx@` request answers 503 in the client transcript, with one
   `[Route] relay local refusal -> 503 for "cx@…" (forward-fell-through)` line in the sidecar log.
 
+### The hop that refuses the seat's OWN credential joins the class (#1963)
+
+The #1405/#1634 gate fires only while the seat has **no** credential for the route. A credential
+that is present but **dead** keeps the route open and fails one request later, one wire further out.
+Measured on ai-01, 23/12 21:30Z: during a 64.8 s AUTONOMOUS episode (`forward-connect`), a bare
+`gpt-6-luna` resolved through the `gpt-*` chain to its only credentialed hop (OpenRouter — the
+`~/.claudish/config.json` stored key, loaded by `loadStoredApiKeys()` since #1525, refused by its
+issuer), and the usage ledger recorded **58 rows `http:401 status:"upstream_error" relay:"autonomous"
+provider:"openrouter"`**. The caller received the issuer's own `401 {"error":{"message":"User not
+found.","code":401}}` — a sentence that reads as *the caller's* key being unknown, on a turn that
+had been retried for over a minute. #1405's refusal never fired: `routeBare` saw a credentialed
+provider and kept it.
+
+Since #1963, on a seat where `options.relay?.upstream` is set, an upstream **401 marked as a refusal
+of the credential this proxy presented** is answered by **the same #1405 wire** — 503
+`overloaded_error` + `retry-after: 30`, `isQuotaExhaustion` false — naming the model, why the seat
+answered locally, and the hop that refused. Three properties are what make it safe:
+
+- **The discriminator is TYPED, never a status and never prose.** A bare status cannot separate the
+  three 401s a proxy can hold: an upstream hop's refusal (this class), the seat's OWN 401 to a keyless
+  client (#412 — terminal, must reach that client unchanged), and the **hub's** 401 passed through on
+  a NOMINAL forward (a fact about the hub's credential; the hub owns it, and a `retry-after` would
+  send the client back to the same hub). Only the first is marked, at the single site that builds the
+  upstream error envelope in `ComposedHandler`:
+  **`x-claudish-upstream-auth: refused`** (exact value, the #1213 convention), plus the hop name held
+  in-process per request (a WeakMap on the Context — a custom endpoint's provider name is a raw
+  config key and may not fit a header value). The conversion gate reads **both** the typed marker and
+  the local-answer mark below, so a plain seat keeps its 401 verbatim — it merely *gains* the header,
+  which is how a caller can now tell "my key was refused" from "the proxy's key was refused".
+  Rebuilt responses carry the marker across explicitly (`carryUpstreamAuthRefusal`), because a
+  rebuild loses response identity while keeping headers (#1142's `withBudgetRelease` rebuilds).
+- **The wording carries no issuer sentence and no quota vocabulary.** `relayLocalAuthRefusalMessage`
+  shares #1405's mode sentences verbatim, adds the hop in the seat's own routing spelling (the
+  ledger's `provider` field, so an operator joins the two), and never repeats "User not found." — the
+  issuer's sentence stays in `upstream-errors.log` and in the route's journal line
+  `[Route] relay local auth refusal -> 503 for "<model>" (<mode>): local hop <hop> answered HTTP 401
+  to this seat's credential`. No "quota"/"limit"/"credit": #1405's rule holds, a relayed 5xx that
+  spoke budget would read as a wall up the chain.
+- **The kill switch is #1405's own** — `CLAUDISH_RELAY_LOCAL_REFUSAL_503` governs both classes; with
+  `0` the 401 passes through, still typed by the marker. A non-401 upstream error (403, 429…) is
+  never converted: a 403 about scope is not a credential the hub could replace.
+
+The usage ledger (#1697) now tells the truth about who answered: the hop's 401 is the non-final
+`upstream_error` attempt line, and the seat's 503 is the single `final:true` line
+(`status:"refused_local"`). Before, the 401 attempt *was* the final line, and a reader concluded the
+caller got it.
+
+**An error answer of the local serving pipeline names its route (#1963 B).** An answer the seat
+produced itself after the routing decision carries **`x-claudish-relay-local: autonomous |
+forward-fell-through | loop-back`** — one vocabulary shared with the #1405 message, so a header and
+a sentence never disagree. Only answers with status ≥ 400: a healthy locally-served 200 is NOT
+labelled, deliberately — that label would mean rebuilding a live SSE stream on the path that runs
+while the hub is down, and a missing label on a success is a smaller lie than a stalled stream. The
+mark is set right after the relay branch decides not to forward, and the label is applied by a route
+middleware (Hono: a middleware must assign `c.res`, not return a response, when the route has already
+finalised). A forward that the hub answered — including the hub's own 401 — carries no label: the hub
+is the route, and it is not local.
+
+Stated coverage (review 25/12): the answers returned **before** the routing decision carry no label
+— the bad-JSON 400, the drain-freeze 503 and the lane-stop refusal return above the relay branch,
+and no route was skipped for them. The one guard above the branch that DOES label is the
+`missing required field: model` 400 of `/v1/messages`: it is labelled only when a loop-back or a
+dead relay really skipped the forward (`loop-back` / `autonomous`), and a NOMINAL seat's 400 carries
+no label — nothing was forwarded, and `forward-fell-through` would name a route the request never
+took.
+
+**The mode is the one DECIDED AT ROUTING, not the relay state at the answer (review 24/12).** The
+route reads `relay.alive` once, before its relay branch, and stores the resulting mode with the mark
+(`markRelayLocalAnswer(c, mode)`); the label, the #1405 sentence and the #1963 (A) conversion all
+read that stored mode. Reading the liveness later — when the answer is built — names a route the
+request did not take: a request routed while AUTONOMOUS whose local serve outlasts the hub's recovery
+was labelled `forward-fell-through`, i.e. a forward that never happened, which is the misreading
+#1963 exists to close. The mirror case is the forward that fails and *is* the failure that flips the
+seat: the route was a fall-through, and the seat's liveness is already false when the answer is built.
+
+Two consequences, both pinned: the local 400 `missing required field: model` of `/v1/messages`
+returns BEFORE the relay branch (it must — a NOMINAL forward of `{}` made the hub pay a 500, #1422),
+so it carries no routing mark and is labelled **in the guard**, and only when the seat really
+skipped a forward: a loop-back (`requestLoopedBack(c)`, the own id in the hop list) or a dead relay
+(`!relay.alive`) — `loop-back` / `autonomous`. On a NOMINAL seat the same 400 carries **no** label:
+the guard ran before any forward, no route was skipped, and `forward-fell-through` would name a
+route the request never took (review 25/12). On `/v1/chat/completions` the same guard sits after the
+branch and the mark, so the middleware labels it with the stored mode. And the #1405
+missing-credential refusal is raised by a routing read (`requestBucketOf`) that this fix leaves
+untouched — the mark is set before that read, so the refusal's sentence is built from the stored
+mode and from nothing else: no stored mode, no refusal.
+
+Not covered, stated: the native lane's own 401s (#296 is a 403, the OAuth-refresh 401 is built
+elsewhere) are not marked, so they are not converted; the marker is per-process, so it does not
+survive a hub hop — which is exactly what the NOMINAL-forward rule needs. And when two credentialed
+hops both answer 401, the fallback handler returns its own 502 `all_providers_failed` (built without
+the upstream-auth marker), so (A) does not apply there: no conversion, no `retry-after`.
 
 ---
 
