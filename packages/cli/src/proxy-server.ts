@@ -4440,8 +4440,11 @@ export async function createProxyServer(
         // (CLAUDISH_STORED_KEY_PROBE=1): one entry per probeable variable whose
         // key is present, with the issuer's status and a 12-hex SHA-256 prefix
         // an operator compares across seats. ABSENT when the probe was never
-        // armed — "not measured" must not read as "all keys fine"; an empty
-        // list = armed, first pass still in flight. Never a key, never a body.
+        // armed — "not measured" must not read as "all keys fine". Armed, a
+        // `phase` says where the pass stands (review 25/12): `probing` (in
+        // flight), `done` (keys holds its rows), `nothing-to-probe` (no
+        // probeable stored key present — keys stays empty for good). Never a
+        // key, never a body.
         ...storedKeyProbeHealth(),
       },
       stalled ? 503 : 200

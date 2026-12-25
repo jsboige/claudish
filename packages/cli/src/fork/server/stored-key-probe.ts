@@ -182,27 +182,40 @@ export async function probeStoredKey(
 
 // ---- the process-wide snapshot /health reads ---------------------------------
 
+/**
+ * Where the armed probe stands — `keys: []` alone does not say (review 25/12):
+ * `probing` (a pass is in flight, or armed and not started yet), `done` (a pass
+ * settled: `keys` holds its rows), `nothing-to-probe` (armed, but no probeable
+ * stored key is present — `keys` stays empty FOR GOOD, it is not an in-flight
+ * pass). Without the third value an operator read `keys: []` as "still
+ * running" forever on a seat whose profile holds no probeable key.
+ */
+export type KeyProbePhase = "probing" | "done" | "nothing-to-probe";
+
 let lastResults: KeyProbeResult[] = [];
 let lastEnabled = false;
+let lastPhase: KeyProbePhase = "probing";
 let running = false;
 
 /** Reset the snapshot (tests). */
 export function __resetStoredKeyProbe(): void {
   lastResults = [];
   lastEnabled = false;
+  lastPhase = "probing";
   running = false;
 }
 
 /**
  * The /health field. ABSENT when the probe was never armed on this process —
- * "not measured" must not read as "all keys fine". When armed, the last result
- * per variable, or an empty list while the first pass is still in flight.
+ * "not measured" must not read as "all keys fine". When armed: `phase` says
+ * where the pass stands, and `keys` holds the last result per variable (empty
+ * while `probing`, or for good when `nothing-to-probe`).
  */
 export function storedKeyProbeHealth():
-  | { storedKeyProbe: { enabled: boolean; keys: KeyProbeResult[] } }
+  | { storedKeyProbe: { enabled: boolean; phase: KeyProbePhase; keys: KeyProbeResult[] } }
   | Record<string, never> {
   if (!lastEnabled) return {};
-  return { storedKeyProbe: { enabled: true, keys: lastResults } };
+  return { storedKeyProbe: { enabled: true, phase: lastPhase, keys: lastResults } };
 }
 
 /**
@@ -220,8 +233,10 @@ export function startStoredKeyProbe(
   const targets = storedKeyProbeTargets(env);
   if (targets.length === 0) {
     lastResults = [];
+    lastPhase = "nothing-to-probe";
     return;
   }
+  lastPhase = "probing";
   const timeoutMs = storedKeyProbeTimeoutMs(env);
   running = true;
   void (async () => {
@@ -247,6 +262,7 @@ export function startStoredKeyProbe(
         }
       }
       lastResults = results;
+      lastPhase = "done";
     } catch {
       // The probe observes; it can never take a start down with it.
     } finally {

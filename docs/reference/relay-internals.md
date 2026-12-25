@@ -1058,17 +1058,24 @@ stored keys against their issuer's own free read-only auth endpoint**, run once 
   issuer refuses this stored key; it stays in the chain until removed` line.
 - **It decides nothing.** No key is removed, no route changed, no failover armed: whether a refused
   key is replaced or removed is the registry question `Q-OR-CLE-AI01`, and (A) already gives the
-  caller a retryable answer while it stands. On `/health`, an armed probe with its first pass still
-  in flight reads `storedKeyProbe: { enabled: true, keys: [] }`.
+  caller a retryable answer while it stands. On `/health` an armed probe reports where the pass
+  stands — `storedKeyProbe: { enabled: true, phase, keys }`: `phase: "probing"` (a pass is in flight,
+  or armed and not started yet), `"done"` (`keys` holds the rows), `"nothing-to-probe"` (armed, but
+  no probeable stored key is present: `keys` stays empty for good). An empty `keys` alone read
+  "still in flight" forever on such a seat (review 25/12).
 
-Pins: `fork/server/stored-key-probe.test.ts` (22: opt-in grammar, bound grammar, target selection,
+Pins: `fork/server/stored-key-probe.test.ts` (25: opt-in grammar, bound grammar, target selection,
 fingerprint shape, the five verdicts and their edges (2xx only is `ok`, 401/403 `refused`, every
 other status `inconclusive` with its status), the redirect never followed, the never-leak assertions
-on both the line and the serialized /health field, no-double-egress, and three route pins on the
-real proxy — field absent with the switch off, verdict published with it on, and an issuer's 503
-published as `inconclusive`, never `ok`). The bound pin is awaited through `settleWithin` with a
-keep-alive interval: on bun 1.3.13 an abort-only wait neither aborts nor times the test out (#1487's
-trap, met here — the first version of this pin wedged the run with no `(fail)` line).
+on both the line and the serialized /health field, the phase vocabulary (probing → done with a
+probeable key; nothing-to-probe with none), no-double-egress, three route pins on the real proxy —
+field absent with the switch off, verdict published with it on, and an issuer's 503 published as
+`inconclusive`, never `ok` — and the structural wiring pin on `standalone-proxy.ts`: the import and
+exactly one top-level `startStoredKeyProbe();` call, AFTER `createProxyServer` resolves. Removing
+the call left every behavioural pin green with the feature silently off (review 25/12)). The bound
+pin is awaited through `settleWithin` with a keep-alive interval: on bun 1.3.13 an abort-only wait
+neither aborts nor times the test out (#1487's trap, met here — the first version of this pin
+wedged the run with no `(fail)` line).
 
 ---
 

@@ -16,6 +16,7 @@
  */
 
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { settleWithin } from "../../test-support/settle-within.js";
@@ -339,12 +340,44 @@ describe("#1963 (C) — the start hook and the /health field", () => {
     }
   });
 
-  test("armed but nothing probeable present → enabled with an empty list, zero fetch", async () => {
+  test("armed but nothing probeable present → phase nothing-to-probe, empty list, zero fetch (review 25/12)", async () => {
+    // An empty `keys` alone read "first pass still in flight" — forever, on a
+    // seat with no probeable stored key. The phase says which it is.
     const { fetchImpl, calls } = fakeFetch(() => okJson());
     startStoredKeyProbe({ CLAUDISH_STORED_KEY_PROBE: "1" } as NodeJS.ProcessEnv, fetchImpl);
     await new Promise((r) => setTimeout(r, 30));
     expect(calls).toHaveLength(0);
-    expect(storedKeyProbeHealth()).toEqual({ storedKeyProbe: { enabled: true, keys: [] } });
+    expect(storedKeyProbeHealth()).toEqual({
+      storedKeyProbe: { enabled: true, phase: "nothing-to-probe", keys: [] },
+    });
+  });
+
+  test("armed with a probeable key → phase probing while the pass is in flight, done once it settles (review 25/12)", async () => {
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const { fetchImpl } = fakeFetch(async () => {
+      await gate;
+      return refused();
+    });
+    startStoredKeyProbe(
+      { CLAUDISH_STORED_KEY_PROBE: "1", OPENROUTER_API_KEY: DEAD } as NodeJS.ProcessEnv,
+      fetchImpl
+    );
+    // In flight: empty keys AND a phase that says so — never "nothing to probe".
+    expect(storedKeyProbeHealth()).toEqual({
+      storedKeyProbe: { enabled: true, phase: "probing", keys: [] },
+    });
+    release();
+    const deadline = Date.now() + 3000;
+    while (storedKeyProbeHealth().storedKeyProbe?.phase !== "done" && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    const settled = storedKeyProbeHealth();
+    expect(settled.storedKeyProbe?.phase).toBe("done");
+    expect(settled.storedKeyProbe?.keys).toHaveLength(1);
+    expect(settled.storedKeyProbe?.keys[0]?.verdict).toBe("refused");
   });
 
   test("an issuer that throws inside the probe never takes the start down", async () => {
@@ -533,5 +566,30 @@ describe("#1963 (C) — /health on the real proxy", () => {
     expect(JSON.stringify(body)).not.toContain('"verdict":"ok"');
     expect(JSON.stringify(body)).not.toContain(DEAD);
     expect(probeCalls).toEqual(["https://openrouter.ai/api/v1/auth/key"]);
+  });
+});
+
+// ---- the container's start hook, read from its source (review 25/12) ---------
+
+describe("#1963 (C) — the start hook is wired in standalone-proxy.ts (structural, review 25/12)", () => {
+  // Removing `startStoredKeyProbe();` from standalone-proxy.ts leaves every
+  // other pin green and the feature silently off (review 25/12: 57 tests stayed
+  // green). The container's start is not importable in a test (it binds a port
+  // and reads the real profile), so the wiring is pinned on the source — the
+  // same instrument as the shutdown-die-log wiring pin.
+  const SRC = readFileSync(join(import.meta.dir, "standalone-proxy.ts"), "utf8");
+
+  test("the import and exactly one top-level call exist (instrument liveness)", () => {
+    expect(SRC).toContain('import { startStoredKeyProbe } from "./stored-key-probe.js";');
+    // One call, and at top level: not indented inside a branch or a function.
+    expect(SRC.split("startStoredKeyProbe();")).toHaveLength(2);
+    expect(SRC).toContain("\nstartStoredKeyProbe();\n");
+  });
+
+  test("the call sits AFTER createProxyServer resolves — a start never waits on an issuer", () => {
+    const server = SRC.indexOf("const server = await createProxyServer(");
+    const call = SRC.indexOf("\nstartStoredKeyProbe();\n");
+    expect(server).toBeGreaterThan(-1);
+    expect(call).toBeGreaterThan(server);
   });
 });
