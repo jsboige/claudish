@@ -134,13 +134,11 @@ function Get-ClaudishWindowsOnlyMarkers {
         )
         bun = @(
             ('\.(?:runIf|includesIf)\(\s*(?![^,\n]*' + $negated + ')[^,\n]*(?i:win)'),
-            ('\.(?:skipIf|excludesIf)\(\s*(?=[^,\n]*' + $negated + ')[^,\n]*(?i:win)'),
-            # #1949: `cond ? it : it.skip`, including a local alias. The
-            # complete assignment is matched below, not by the line net alone.
-            # The file-wide resolver reads BOTH arm orders, so this net has to
-            # name a platform comparison anywhere in the condition - even a
-            # negated one - or the reversed spelling never reaches the file.
-            ('(?:const|let|var)\s+[A-Za-z_$][\w$]*\s*=\s*(?=[^?\n]*(?i:win32))[^?\n]*\?\s*[A-Za-z_$][\w$]*(?:\.skip)?\s*:\s*[A-Za-z_$][\w$]*\.skip\b')
+            ('\.(?:skipIf|excludesIf)\(\s*(?=[^,\n]*' + $negated + ')[^,\n]*(?i:win)')
+            # A bun TERNARY has no line net, and none can be added: its
+            # direction is read from the file (Read-ClaudishBunTernary), never
+            # from the text of the line. The scan reaches every ternary of the
+            # file through Find-ClaudishBunTernaryMarker below.
         )
     }
 }
@@ -182,19 +180,13 @@ function Get-ClaudishDeclarationLine {
 function Find-ClaudishWindowsOnlyMarker {
     param([string]$Kind, [string]$Text)
     foreach ($pat in (Get-ClaudishWindowsOnlyMarkers)[$Kind]) {
-        # A bun ternary only CANDIDATES here. Returning the line pattern would
-        # accept a negated positive-order ternary - POSIX-only - without ever
-        # reading its direction, and would turn a liveness check green on a
-        # gate that does not name Windows at all.
-        $isTernary = $Kind -eq 'bun' -and $pat -match '\(\?:const\|let\|var\)'
-        if ($Text -match $pat) {
-            if ($isTernary) {
-                $hit = Find-ClaudishBunTernaryMarker -Text $Text
-                if ($hit) { return $hit }
-                continue
-            }
-            return $pat
-        }
+        # A line net reports the marker. A bun ternary is NOT a line net:
+        # returning its line pattern would accept a negated positive-order
+        # ternary - POSIX-only - without ever reading its direction, and would
+        # turn a liveness check green on a gate that does not name Windows at
+        # all. The ternaries of the file are read below, one declaration at a
+        # time.
+        if ($Text -match $pat) { return $pat }
     }
     if ($Kind -eq 'bun') { return (Find-ClaudishBunTernaryMarker -Text $Text) }
     return $null
@@ -211,11 +203,34 @@ function Find-ClaudishBunTernaryMarker {
     foreach ($m in [regex]::Matches($Text, $pattern)) {
         if ($m.Groups['rhs'].Value -notmatch $rhs) { continue }
         $name = $m.Groups['name'].Value
-        $gate = Read-ClaudishBunTernary -Text $Text -Name $name
+        # Each declaration is read on its OWN text. A name declared twice with
+        # opposite conditions is TWO gates, not one: reading the name would
+        # read the first declaration twice and hide the second (review of
+        # #1975, 25/12).
+        $gate = Read-ClaudishBunTernary -Text $Text -Name $name -Rhs $m.Groups['rhs'].Value
         if ($gate.WindowsOnly) { return "bun ternary alias $name" }
         if ($gate.Unlisted) { return "bun ternary alias $name (not read: " + $gate.Unlisted + ")" }
     }
     return $null
+}
+
+# Does this text NAME Windows? `win32`, `windows`, or the word `win` as a
+# token of its own (IS_WIN, win, isWin, winOnly, notWin). A name that merely
+# CONTAINS those letters does not: `darwin`, `cygwin` and `IS_DARWIN` name
+# another platform, and a condition on one says the group is skipped THERE -
+# a read exclusion, not a Windows gate (review of #1975, 25/12). The line
+# net only ever required `win`, so this is narrower on purpose: it withdraws
+# a candidate that names no Windows at all, and nothing else.
+# A token is an all-caps run, a capitalized or lowercase word (camelCase
+# splits there: isWin -> is + Win), or a digit run.
+function Test-ClaudishNamesWindows {
+    param([string]$Text)
+    if ([string]::IsNullOrEmpty($Text)) { return $false }
+    if ($Text -match '(?i)win32|windows') { return $true }
+    foreach ($m in [regex]::Matches($Text, '[A-Z]+(?![a-z])|[A-Z]?[a-z]+|[0-9]+')) {
+        if ($m.Value -ieq 'win') { return $true }
+    }
+    return $false
 }
 
 # ONE reader for a bun ternary gate, two verdicts that never hold together
@@ -255,39 +270,72 @@ function Find-ClaudishBunTernaryMarker {
 # family (the differential corpus counted 40 such gates).
 # What is NOT read: a flag the file cannot resolve, a compound condition, a
 # callee the file cannot resolve, two different arm names. Those are surfaced
-# when - and only when - the text names Windows (/win/i, as the line net
-# always required). A name with no Windows in it proves nothing and stays
-# out, as before.
+# when - and only when - the text names Windows: `win32`, `windows`, or the
+# word `win` as a token of its own (Test-ClaudishNamesWindows). A name that
+# merely CONTAINS those letters (`darwin`, `cygwin`) names another platform
+# and proves nothing: it stays out, as before.
 #
-# Limits, both on the safe side (a surfaced gate is reviewed, a dropped one
+# Limits, all on the safe side (a surfaced gate is reviewed, a dropped one
 # is not): a compound condition that names win32 is read by its comparison
 # and negation operators alone, so `platform !== "win32" && false ? it.skip
 # : it` is Windows-only here although `it` always runs; and the polarity of
 # an unresolved flag is not guessed - `isWindows ? it.skip : it` is surfaced
 # with the others, because a name is not a declaration.
+#
+# A name is looked up by NAME, and the FIRST declaration of that name is the
+# one read: an earlier (or commented out) `const isWindows = ...` shadows the
+# real one, and a gate that names such a flag is then read on the wrong
+# text. The scan does not suffer from it - it reads each ternary
+# DECLARATION on its own text - but the LIVENESS of a manifest entry does.
+# The remedy is local and behaviour-preserving: declare the flag once.
 function Read-ClaudishBunTernary {
-    param([string]$Text, [string]$Name)
+    param([string]$Text, [string]$Name, [string]$Rhs)
     $none = [pscustomobject]@{ WindowsOnly = $false; Unlisted = $null }
     $id = '[A-Za-z_$][\w$]*'
     # The gated alias may be reached through a local alias of it
     # (`const check = itWin32;`): bare alias declarations are followed,
     # bounded, until a declaration that is not one.
     $wanted = $Name
+    # When the caller holds the DECLARATION ITSELF, that text is what is
+    # read: a name declared twice with opposite conditions is two gates,
+    # and reading the name would read the first declaration twice.
+    # The parameter is [string]: an ABSENT one arrives EMPTY, not $null
+    # (measured on both interpreters), so $PSBoundParameters is what says
+    # which of the two it was.
+    if ($PSBoundParameters.ContainsKey('Rhs')) {
+        $line = $Rhs
+    } else {
+        $line = Get-ClaudishDeclarationLine -Text $Text -Name $wanted
+    }
     $bare = $false
     for ($depth = 0; $depth -le 8; $depth++) {
-        $line = Get-ClaudishDeclarationLine -Text $Text -Name $wanted
         if ($null -eq $line) { return $none }
         $alias = [regex]::Match($line, '^(?<alias>' + $id + ')\s*;?\s*$')
         $bare = $alias.Success
         if (-not $bare) { break }
         $wanted = $alias.Groups['alias'].Value
+        $line = Get-ClaudishDeclarationLine -Text $Text -Name $wanted
     }
     if ($bare) { return $none }
     # Either arm can carry .skip. The rule is ONE, whichever arm it is:
     # Windows-only = skipped wherever this is NOT Windows.
     $arm = '(?<yes>' + $id + ')(?<yesSkip>\.skip)?\s*:\s*(?<no>' + $id + ')(?<noSkip>\.skip)?'
     $ternary = [regex]::Match($line, '^(?<condition>[^?]*)\?\s*' + $arm + '\s*;?\s*$')
-    if (-not $ternary.Success) { return $none }
+    if (-not $ternary.Success) {
+        # The right-hand side MATCHED the ternary net and this reader cannot
+        # parse it (`? it : it.skip as typeof it`, a parenthesised gate): that
+        # is NOT a withdrawal, it is "not read" - surfaced, never live (review
+        # of #1975, 25/12). main's line net reported it.
+        # The condition cannot be read on such a line, so the whole text
+        # stands for it: a text that names no Windows is not a Windows
+        # candidate at all (the real tree is full of `typeof input ===
+        # "string" ? input : String(input.url)`, none of them a gate).
+        if ($line -match ('\?\s*' + $id + '(?:\.skip)?\s*:\s*' + $id + '(?:\.skip)?\b') -and
+            (Test-ClaudishNamesWindows -Text $line)) {
+            return [pscustomobject]@{ WindowsOnly = $false; Unlisted = "right-hand side not parsed: $line" }
+        }
+        return $none
+    }
     $yesSkip = $ternary.Groups['yesSkip'].Success
     $noSkip = $ternary.Groups['noSkip'].Success
     $yes = $ternary.Groups['yes'].Value
@@ -303,13 +351,25 @@ function Read-ClaudishBunTernary {
     # A platform flag defined in this file is followed, bounded. Its
     # right-hand side is the expression that names the platform. A bare
     # identifier declared nowhere stops the chain unresolved.
+    # A NEGATED flag (`!isWindows`) is followed too: the flag's own text says
+    # what it means, and the `!` in front of it is the opposite sense - so
+    # `!isWindows ? it : it.skip` is skipped ON Windows, not off it (review
+    # of #1975, 25/12).
     $unresolved = $false
-    for ($hop = 0; $hop -le 8 -and $condition -match ('^' + $id + '$'); $hop++) {
-        $resolved = Get-ClaudishDeclarationLine -Text $Text -Name $condition
+    $flipped = $false
+    $current = $condition
+    for ($hop = 0; $hop -le 8; $hop++) {
+        $ident = [regex]::Match($current, '^(?<bang>!\s*)?(?<name>' + $id + ')$')
+        if (-not $ident.Success) { break }
+        $current = $ident.Groups['name'].Value
+        if ($ident.Groups['bang'].Success) { $flipped = -not $flipped }
+        $resolved = Get-ClaudishDeclarationLine -Text $Text -Name $current
         if ($null -eq $resolved) { $unresolved = $true; break }
-        $condition = $resolved -replace ';\s*$', ''
+        $current = $resolved -replace ';\s*$', ''
     }
+    $condition = $current
     $negated = $condition -match (Get-ClaudishNegationPattern)
+    if ($flipped) { $negated = -not $negated }
     if (-not $unresolved -and $condition -match '(?i:win32)') {
         # READ: the direction. Windows-only = the arm that carries .skip is
         # the one taken wherever this is NOT Windows. The four cases, each
@@ -337,7 +397,7 @@ function Read-ClaudishBunTernary {
     }
     # NOT READ: an unresolved flag, a compound condition, or a flag declared
     # without a win32 comparison. Surfaced when the text names Windows.
-    if ($condition -notmatch '(?i:win)') { return $none }
+    if (-not (Test-ClaudishNamesWindows -Text $condition)) { return $none }
     return [pscustomobject]@{ WindowsOnly = $false; Unlisted = "condition '$condition'" }
 }
 
@@ -391,10 +451,17 @@ function Test-ClaudishWindowsOnlyGroup {
     if (-not $decl.Success) { return $false }
     $gated = $false
     $declLine = $decl.Groups['line'].Value
+    # A COMMENT is not code: `describe.skipIf(...); // why? kernel32: only
+    # there` carries a `?` and a colon that are not a ternary. Both routes -
+    # the choice between them and the line net - read the CODE of the
+    # declaration, or this one would be handed to the ternary reader and read
+    # STALE (review of #1975, 25/12); and a comment carrying `!==` and `win`
+    # would make a group skipped ON Windows read live.
+    $code = ($declLine -replace '//.*$', '') -replace '/\*.*?\*/', ''
     # A ternary gate is adjudicated by the file-wide resolver, never by the
     # line net: the resolver resolves the local flag and reads which arm
     # carries .skip. The line net's job is only to FIND candidate ternaries.
-    if ($declLine -match '\?\s*[A-Za-z_$][\w$]*(?:\.skip)?\s*:\s*[A-Za-z_$][\w$]*(?:\.skip)?') {
+    if ($code -match '^\s*[^?]*\?\s*[A-Za-z_$][\w$]*(?:\.skip)?\s*:\s*[A-Za-z_$][\w$]*(?:\.skip)?\s*;?\s*$') {
         $gated = Test-ClaudishBunTernary -Text $Text -Name $Entry.Group
     } else {
         foreach ($pat in $markers.bun) {
@@ -402,7 +469,7 @@ function Test-ClaudishWindowsOnlyGroup {
             # declaration captures only the right-hand side of "=", so the
             # method is the start of that line, not something preceded by a
             # callee name.
-            if ($declLine -match ('^(?:describe|test|it|suite)' + $pat)) { $gated = $true }
+            if ($code -match ('^(?:describe|test|it|suite)' + $pat)) { $gated = $true }
         }
     }
     if (-not $gated) { return $false }
