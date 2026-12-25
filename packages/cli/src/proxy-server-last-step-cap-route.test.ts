@@ -23,18 +23,23 @@
  *    no reservation was ever made for that step;
  *  - C5 (never-hang) a `stream:false` client that leaves during the wait gets no
  *    upstream call, and its reservation is RELEASED (the next arrival does not
- *    inherit the dead slot);
+ *    inherit the dead slot). **Departure detection needs bun ≥ 1.4** (#1535): on
+ *    a seat still running 1.3.x this test reads red at its "client left" wait,
+ *    which is a runtime gap, not a regression of the cap;
  *  - C6 (AC f) the kill switch is read PER REQUEST: flip `…LAST_CAP=0` on a live
  *    process and the next burst is served at once, with no reservation at all;
  *  - C7 (#1239) a liveness probe (`x-claudish-probe: 1`) is served UNCAPPED —
  *    a probe forgoes every wait, and a 529 with no upstream answer would read
  *    as a hang at the watchdog. The control in the same minute proves the gate
- *    is still armed for non-probe requests. MAIN-SIDE ONLY: `test.skip` on
- *    this base (see ADAPTATION below);
+ *    is still armed for non-probe requests. LIVE on this base since the #1535
+ *    port brought `handlers/shared/liveness-probe.ts` (see ADAPTATION below);
  *  - C8 (never-hang) the first-event watchdog is armed with the upstream
  *    RESPONSE, never with the request: after a cap wait, a pings-only upstream
  *    still gets its full window and ends in the labelled turn — the wait is
- *    outside that window (measured ~1000 ms of wait + ~400 ms of window).
+ *    outside that window (measured ~1000 ms of wait + ~400 ms of window);
+ *  - C9 (#1535) a BOUND refusal releases the slot it had reserved: the step's
+ *    next free slot falls back to the refused arrival's own slot, so the next
+ *    request is not charged for a request nobody served.
  *
  * Mutation proof (measured on main, counters in PR #1530): delete the single
  * `await waitForSlot(requiredWaitMs, signal)` inside `acquireLastStepCapSlot`
@@ -44,9 +49,8 @@
  * non-last placement check in `parseLastStepCaps` ⇒ C4 goes red at its warning
  * assertion.
  *
- * Mutation proof on THIS base (bun 1.4.2, win32; 13 mutants, 10 killed):
- *  - the module's `await waitForSlot(...)` deleted => C1, C3, C5, C8 red — the
- *    same population as on main, minus C7's control (skipped here);
+ * Mutation proof on THIS base (bun 1.4.2, win32):
+ *  - the module's `await waitForSlot(...)` deleted => C1, C3, C5, C8 red;
  *  - the call site's `await acquireLastStepCapSlot(...)` replaced by an
  *    admission-at-once => C1, C2, C3, C5, C6, C8 red;
  *  - the load wiring (`stepsOf` answering undefined) => C1–C6 and C8 red;
@@ -55,22 +59,27 @@
  *    reservation kept => C5 red; the last-step and the named-target conditions
  *    dropped => the `readLastStepCap` pin red, each; a quota word in the 529,
  *    or its `x-claudish-last-cap` header dropped => C2 red, each.
- * Three mutants SURVIVE, and why: (a) a BOUND refusal keeping its reservation —
- * the ported module DOES release it (verbatim from `244efb59a`), but main's C9
- * pin (added by #1535, PR #1562) is not ported here, so nothing on this base
- * kills that mutant; (b) the module reset dropped from `resetFailoverForTests`
- * — this file's own `afterEach` resets the module, so no test here can see the
- * difference; (c) an unmarked answer to a client that left mid-wait — that
- * response has no reader by construction (the socket is gone; C5 reads the
- * marker and the pacing state, not the answer).
+ *  - with the #1535 port: the cap's `!probeRequest` dropped => C7 red (its
+ *    probes are held and never answer in time); the BOUND refusal's release
+ *    removed => C9 red; the relay's probe header removed, the marked-529
+ *    marker check dropped and its status check dropped => one `relay.test.ts`
+ *    pin each; the leaf's `=== PROBE_MARKER` widened to a truthiness check =>
+ *    two `liveness-probe.test.ts` rows.
+ * Two mutants SURVIVE, and why: (a) the module reset dropped from
+ * `resetFailoverForTests` — this file's own `afterEach` resets the module, so no
+ * test here can see the difference; (b) an unmarked answer to a client that left
+ * mid-wait — that response has no reader by construction (the socket is gone; C5
+ * reads the marker and the pacing state, not the answer).
  *
  * ADAPTATION vs main (port to `replatform/v15`, #641):
  *  - the fake endpoints go through `ensureEndpointsRegistered` (the G6/G8
  *    pattern of this base's sibling route suites) instead of a swap of the
  *    real `~/.claudish/config.json` behind a backup — no config file is written;
- *  - C7 is `test.skip`: this base has no `x-claudish-probe` reader
- *    (`handlers/shared/liveness-probe.ts` is not re-ported), so the cascade
- *    loop carries no probe branch to pin. Its body is main's, unchanged.
+ *  - C7 is LIVE: the #1535 port brought the #1239 leaf
+ *    (`handlers/shared/liveness-probe.ts`) and the cap gate's probe branch. On
+ *    this base the cap is the ONLY wait that reads the header — the overload
+ *    patience, the recovery walk and the transports' 429 ladder of #1239 are
+ *    not ported here — so C7 pins exactly what the base does.
  *
  * Harness: the real proxy in-process on an EPHEMERAL port (`createProxyServer(0)`
  * → `proxy.port`, so no port has to be claimed), `installStubFetch` for every
@@ -608,12 +617,39 @@ describe("#1505 — LAST-step throughput cap, through the real cascade loop", ()
     ).toEqual([]);
   }, 20_000);
 
-  // v15 port — SKIPPED on this base, with its re-port pointer: C7 pins main's
-  // #1239 probe exemption, and `replatform/v15` has no `x-claudish-probe`
-  // reader (`handlers/shared/liveness-probe.ts` is not re-ported, and no
-  // component here sends the header), so the cascade loop carries no probe
-  // branch to pin. Re-enable with that module — the body is main's, unchanged.
-  test.skip("C7 (#1239): a liveness probe is served UNCAPPED — no slot, no bound 529", async () => {
+  test("C9 (#1535): a BOUND refusal releases its slot — the next arrival is not charged for it", async () => {
+    // 120 rpm = one slot every 500 ms, and a bound of 0 makes every request that
+    // would have to wait a refusal at once — the measurement needs no waiting.
+    await start(capEnv("sonnet:s1-ep@fake-s1:120:0"));
+    const first = await post();
+    expect(first.status).toBe(200);
+    expect(calls.s1).toBe(1);
+    const afterFirst = lastCapStateForTests("sonnet", "s1-ep@fake-s1")!;
+
+    // Second arrival: its slot lies 500 ms out, past the 0 ms bound ⇒ refused
+    // with the labelled 529, and its reservation given back.
+    const refused = await post();
+    expect(refused.status).toBe(529);
+    expect(calls.s1).toBe(1); // a refusal pays nothing upstream
+    const afterRefusal = lastCapStateForTests("sonnet", "s1-ep@fake-s1")!;
+    // RELEASED, not leaked: the step's next free slot is the one the refused
+    // arrival had taken (≈ afterFirst), never its END (≈ afterFirst + 500).
+    expect(afterRefusal.nextFreeAt).toBeLessThanOrEqual(afterFirst.nextFreeAt + 50);
+
+    // The proof that matters to the next client: once the step's real interval
+    // has elapsed, a new arrival is SERVED. A leaked reservation would still
+    // answer 529 here — its slot would sit ~400 ms further out.
+    await sleep(600);
+    const next = await post();
+    expect(next.status).toBe(200);
+    expect(calls.s1).toBe(2);
+  }, 20_000);
+
+  // v15 port: C7 was `test.skip` while this base had no `x-claudish-probe`
+  // reader. The #1535 port brought the #1239 leaf
+  // (`handlers/shared/liveness-probe.ts`) and the cap gate's probe branch, so
+  // the body below — main's, unchanged — runs here.
+  test("C7 (#1239): a liveness probe is served UNCAPPED — no slot, no bound 529", async () => {
     // 60 rpm = one slot per second: three capped arrivals would take slots at
     // +0 / +1000 / +2000 ms. The probes must land at once.
     await start(capEnv("sonnet:s1-ep@fake-s1:60:5000"));
@@ -788,6 +824,26 @@ describe("#1505 — parseLastStepCaps / readLastStepCap", () => {
     const clamped = parseLastStepCaps("sonnet:s1-ep@fake-s1:60:900000", lookup);
     expect(clamped.caps.get("sonnet")?.maxWaitMs).toBe(600_000);
     expect(clamped.warnings[0]).toContain("clamped to 600000ms");
+  });
+
+  // #1535: the clamp is not the only fact a bound can contradict. The relay
+  // abandons a forward after FORWARD_HEADERS_TIMEOUT_MS = 360 000 ms and replays
+  // it locally, so a hold above 300 000 ms leaves too little room under that
+  // deadline once cascade time is spent — warned at LOAD, never clamped.
+  test("a bound above the relay's forward budget is warned, never clamped (#1535)", () => {
+    const warned = parseLastStepCaps("sonnet:s1-ep@fake-s1:60:400000", lookup);
+    expect(warned.caps.get("sonnet")?.maxWaitMs).toBe(400_000); // NOT clamped
+    const relayLine = warned.warnings.filter((w) => w.includes("360000ms"));
+    expect(relayLine.length).toBe(1);
+    expect(relayLine[0]).toContain("#1535");
+    expect(warned.warnings.some((w) => w.includes("clamped"))).toBe(false); // a distinct fact
+
+    // At the threshold itself: silent.
+    expect(parseLastStepCaps("sonnet:s1-ep@fake-s1:60:300000", lookup).warnings).toEqual([]);
+    // Past the ceiling BOTH facts are said — the clamp does not absorb the warning.
+    const both = parseLastStepCaps("sonnet:s1-ep@fake-s1:60:700000", lookup);
+    expect(both.warnings.some((w) => w.includes("clamped to 600000ms"))).toBe(true);
+    expect(both.warnings.some((w) => w.includes("360000ms"))).toBe(true);
   });
 
   test("a duplicate role keeps the LAST entry and says so", () => {

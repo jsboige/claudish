@@ -640,6 +640,29 @@ unmarked — same shape, not measured here; a follow-up grain.
 with `forward failed (hub HTTP`. With both ends on the new image a dead model
 produces the former only, and never `forward-http-502`.
 
+**#1535 (2026-12-08) — the relay's own deep probe names itself, and reads the
+marked 529 as alive.** `probeAttempt` now sends `x-claudish-probe: 1` on both
+attempts, so the hub serves it **uncapped** (this base's `#1505` cap exemption:
+a probe reserves no slot and never collects the cap's bound 529). Without the
+name, a probe against a last step saturated past its bound waited out its
+deadline inside the cap's hold, or read the cap's 529 as a hang — a healthy hub
+read as dead, and the seat stayed AUTONOMOUS facing it. The same name buys the
+fast answer: a busy nominal answers at once with the **529 marked
+`x-claudish-upstream-error: 1`** (the hub relayed the provider's own overload,
+#1213's marker), and the probe reads that as **liveness** — the hub routed the
+request and its provider answered busy. Its line is the evidence: `deep probe:
+upstream answered 529 marked x-claudish-upstream-error: 1 — that IS liveness
+(…), returning to NOMINAL (model=<m>, attempt <n>/2)`; the recovery line then
+shows that attempt as `ok`. Both conjuncts are load-bearing: a **bare** 529 (the
+hub's own conversion, the cap's own refusal, or an old hub) and a marked 5xx
+that is not a 529 (a provider that answered *down*, the #1213 shape) still fail
+the probe, which then spends its fallback attempt. Pins: `relay.test.ts`,
+"#1535" — three, one per mutant (marker dropped, branch dropped, status
+dropped); `proxy-server-last-step-cap-route.test.ts` C7 pins the cap exemption
+the name buys. ⚠ The rest of `#1239` (the overload patience, the recovery walk,
+the transports' 429 ladder, the FIFO) is **not** on this base — only the probe
+name, the cap exemption and the marked-529 reading are.
+
 **Rollout.** A seat needs its container recreated to produce the marker (hub) or
 to honour it (sidecar). A hub recreated first changes nothing for old relays
 (they ignore the header); a relay recreated first changes nothing against an old

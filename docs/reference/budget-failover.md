@@ -1221,8 +1221,12 @@ in the manner of the #1477 patience, and never skips.
   scope): their wait is bounded by `maxWaitMs` alone.
 - Never-hang: one **unref'd** timer carries the wait (never holds the process
   open, never leaks); nothing client-visible has been emitted while waiting, so
-  the first-useful-event watchdog is not yet armed; the bound keeps the hold
-  inside the client's own 600 s timeout.
+  the first-useful-event watchdog is not yet armed. The **useful** bound is the
+  relay's, not the client's: a sidecar abandons a forward whose hub headers have
+  not arrived after `FORWARD_HEADERS_TIMEOUT_MS` = **360 000 ms** and replays the
+  request locally (double execution, off the central capture), so a hold must
+  stay well below 360 s **minus whatever cascade time the request already spent** —
+  the client's own 600 s timeout is the outer wall, not the operating point.
 
 ## Configuration
 
@@ -1241,7 +1245,10 @@ CLAUDISH_FAILOVER_LAST_CAP=sonnet:ds@deepseek-flash:12:30000
   line each on `console.log` (`log(w, true)`), the entry is ignored, the proxy
   starts. A duplicate role keeps the last entry with a warning.
 - `maxWaitMs` is clamped to `600000` **with a warning** (past the client's own
-  timeout a hold can only answer a client that left).
+  timeout a hold can only answer a client that left), and a bound above
+  `300000` gets its **own** load-time warning naming that ceiling: the useful
+  bound is the relay's 360 s forward budget minus the cascade time already
+  spent (#1535), and nothing here can know how much of it a request burned.
 - **Parameters are a startup read** (parsed in `initFailover`, validated against
   the rules just parsed) — changing them needs a recreate (#310).
 - **Kill switch**: the WHOLE value `0` (also `none` / `off`) disarms every
@@ -1302,11 +1309,11 @@ the exact #1239 incident. A 529 is not a substitute: the watchdog reads only a
 The exemption is per request; every other request in the same minute keeps the
 cap. Pinned by C7, whose control proves the gate is still armed right after the
 probes (a non-probe takes a slot; the arrival after it pays the interval).
-**Not covered**: the relay's own deep liveness probe does not send the header
-(`docs/reference/ops-scripts.md`), so on a hub whose last step is saturated past
-the bound it can read the cap 529 as `ok:false` and stay in AUTONOMOUS while the
-hub is alive — a stale-mode question, not a stream or availability one, and it
-needs a hub-served cascade plus a saturated cap to arise.
+**On this base the relay's own deep liveness probe names itself** (`#1535`:
+`probeAttempt` sends `x-claudish-probe: 1` on both attempts), so the stale mode
+this section used to leave open — a saturated cap answering the probe with its
+529, read as `ok:false`, sidecar AUTONOMOUS while the hub is alive — is closed
+here; a **marked** 529 is read as liveness in any case.
 
 ## Out of scope on purpose
 
@@ -1344,37 +1351,59 @@ cascade; a Pester pin holds that (`claudish-drain.Tests.ps1`).
 Ported from `244efb59a` (PR #1530). What this base has, and what it lacks:
 
 - `handlers/shared/last-step-rate-cap.ts` is **byte-identical to the source
-  commit's** (`244efb59a`, blob `8004e09e…`) — the module depends on nothing
-  this base lacks. Main's copy has since moved by 13 lines (`a1e547d03`,
-  #1535: the `LAST_CAP_WAIT_WARN_MS` load warning, blob `61b71829…`); those
-  13 lines are **not** in this port.
+  commit's** (`244efb59a`, blob `8004e09e…`) plus the 13 lines of the #1535
+  follow-up (`a1e547d03`: the `LAST_CAP_WAIT_WARN_MS` load warning) — the
+  module depends on nothing this base lacks, and with the warning it is
+  byte-identical to main's `61b71829…`.
 - The concrete the cap names at the call site is `serveModel` (the resolved
   attempt target on this base's cascade loop), not main's `override?.concrete`.
   The bound 529 is `wrapAnthropicError(529, …, "overloaded_error")` with the
   same wording and header; the abort turn uses this base's own
   `buildClientGoneResponse` / `isClientGoneResponse` (`client-gone.ts`,
   already present here) — `composed-handler.ts` is untouched.
-- **The #1239 liveness-probe exemption is NOT ported**: this base has no
-  `handlers/shared/liveness-probe.ts` and no reader of `x-claudish-probe`, so
-  the cascade loop carries no probe branch to pin. C7 is `test.skip` with its
-  body unchanged (main's).
-- **#1535 (PR #1562) is NOT in this port** — a separate grain: the relay sends
-  `x-claudish-probe: 1` on its deep probe (needs #1239 on this base), the
-  `LAST_CAP_WAIT_WARN_MS` load warning (a bound above 300 s is warned, not
-  clamped), the `client-gone.ts` comment and **main's C9 pin**. The
-  *behaviour* C9 pins — a BOUND refusal **releases** its reservation — is
-  already in the ported module (verbatim), but **nothing pins it here**: the
-  mutant that drops that release survives on this base (mutant M7) and is
-  killed on main by C9.
+- **The #1239 liveness-probe exemption IS ported** (with the #1535 follow-up):
+  `handlers/shared/liveness-probe.ts` — the #1239 leaf, re-ported — carries the
+  marker and its predicate, the cap gate exempts a named probe, and **C7 is
+  LIVE** (it was `test.skip` in the first port of this branch). The leaf's
+  doc states the whole list of what this base honours: the cap is the only
+  wait that reads the header here — #1239's overload patience, its recovery
+  walk, the transports' 429 ladder and the #1636 queue are not ported on this
+  base, so a probe still pays those.
+- **#1535 (PR #1562) is in this port**: the relay names itself
+  (`x-claudish-probe: 1` on both deep-probe attempts) and reads a **marked**
+  529 as liveness, the `LAST_CAP_WAIT_WARN_MS` load warning (a bound above
+  300 s is warned, not clamped), the `client-gone.ts` comment and **main's C9
+  pin** (a BOUND refusal releases its reservation). The marker needs no
+  composition: `x-claudish-*` is stripped before api.anthropic.com by
+  construction (the native lane's prefix sweep), pinned in
+  `native-passthrough-strip.test.ts`.
 - The route suite registers its fake endpoints with `ensureEndpointsRegistered`
   (the G6/G8 pattern of this base's sibling route suites) instead of writing
   the real `~/.claudish/config.json`.
 
-Measured on this port (bun 1.4.2, win32): the route file **17 pass / 1 skip /
-0 fail**; `bun run typecheck` rc 0; biome 1.9.4 exit 0 (0 error, 36 warnings,
-35 of them on files at `17a181355` and 1 in the verbatim module); the wide
-suite `packages/cli/src/fork packages/cli/src/test-support
-packages/cli/src/proxy-server` **934 pass / 43 skip / 3 fail** against the
-base's 917 / 42 / 3 — same failing population (`proxy-server.muse-code`, a
-`homedir()` comparison that fails on win32 before this port); the mutant bank
-**10 killed / 3 survived / 0 unmeasured**, every file restored (sha256).
+Measured on this port (bun 1.4.2, win32), base = the branch head before this
+fix (`7bf2fa2b2`, one commit behind `replatform/v15`'s `c9b9f80d0`, disjoint
+files): the route file **20 pass / 0 skip / 0 fail** (C7 live, C9 and the
+parse pin added); `relay.test.ts` **138 pass / 0 fail**; the leaf
+`liveness-probe.test.ts` **6 pass / 0 fail** and
+`native-passthrough-strip.test.ts` **1 pass / 1 skip** (the skip is the
+base's own `count_tokens` case); `bun run typecheck` rc 0; pinned biome 1.9.4
+on the 9 files: **0 error, 72 warnings on the head and the same 72 on the
+base** (outputs identical once line numbers are normalised — one score moved,
+`parseLastStepCaps` complexity 16 → 18, over the max on the base already);
+the wide suite `packages/cli/src/fork packages/cli/src/test-support
+packages/cli/src/proxy-server` **1015 pass / 42 skip / 3 fail** (1060 tests,
+79 files) against the base's **1008 / 43 / 3** (1054 tests, 79 files) — the
+delta is the six new pins plus C7 no longer skipped, and the failing
+population is the **same** (`proxy-server.muse-code`: TEST-37…41 and the two
+N5 cases, a win32 `homedir()` comparison that fails on the base too). Mutant
+bank: **11 mutants, 11 killed, 0 survived, 0 unmeasured** — the cap's
+`!probeRequest` dropped (C7), the relay's probe header dropped, the marked-529
+marker conjunct dropped (the bare 529), its status conjunct dropped (a marked
+502), the branch dropped, the `LAST_CAP_WAIT_WARN_MS` block disabled and its
+threshold lowered to 299999 (the parse pin), the bound give-back dropped
+(C9), and the leaf predicate widened to truthiness, made whitespace-tolerant
+(`trim()`) and its header name read with a trailing blank. One candidate
+mutant turned out **not** to be one (measured 6 pass / 0 fail): a
+case-insensitive comparison changes nothing on a digit marker — the leaf's
+doc says so. Every file restored from a byte copy, sha256 verified.

@@ -201,6 +201,7 @@ import { resolveInboundKeys } from "./handlers/shared/inbound-keys.js";
 // keyless request landing anywhere but the native passthrough.
 import { isKeylessExempt, keylessRefusalMessage } from "./handlers/shared/keyless-exempt.js";
 import { acquireLastStepCapSlot, readLastStepCap } from "./handlers/shared/last-step-rate-cap.js";
+import { isLivenessProbe } from "./handlers/shared/liveness-probe.js";
 import { type NativePoolScope, setNativePoolScope } from "./handlers/shared/native-account-swap.js";
 import {
   guardInboundNativeForward,
@@ -2825,16 +2826,31 @@ export async function createProxyServer(
         // swap seam, the two forms main's `attemptConcreteNow` collapsed — and
         // the wait OPENS the serve branch, ahead of the #747 note that mutates
         // the body, the #654 commit and both ledgers: main's order, kept.
-        // NOT carried: main's #1239 probe exemption. This base has no
-        // `x-claudish-probe` reader (`handlers/shared/liveness-probe.ts` is
-        // not re-ported, and no component here sends the header), so no probe
-        // reaches this gate; the exemption returns with that module (C7 of the
-        // route test stays skipped until then).
         const lastCap =
           role != null && rule != null && stepIndex >= 0 && stepIndex === rule.steps.length - 1
             ? readLastStepCap(role, serveModel, stepIndex, rule.steps.length)
             : null;
-        if (lastCap) {
+        // #1239 / #1535 — a probe forgoes EVERY wait, this one included. A probe
+        // carries its own bound (90 s for the watchdog, 10 s / 30 s for the
+        // relay's deep probe), and against a last step saturated past its bound
+        // it would wait out its deadline inside the cap's hold, or read the
+        // cap's 529 as a hang — a healthy hub read as dead, and the sidecar
+        // stuck AUTONOMOUS. So a probe is served UNCAPPED — no slot reserved, no
+        // bound 529 — and the skip is countable. The rule is per request: every
+        // other request in the same minute keeps the full cap.
+        //
+        // This base's probe reader is `handlers/shared/liveness-probe.ts` (the
+        // #1239 leaf, re-ported with this fix). Only the cap waits on it here:
+        // the overload patience, the recovery walk and the transports' 429
+        // ladder are not on this base, so no other wait has a probe branch yet.
+        const probeRequest = lastCap != null && isLivenessProbe(c);
+        if (probeRequest) {
+          log(
+            `[Failover] LAST-CAP ${role}[${stepIndex}] (${serveModel}) skipped — liveness probe (#1505)`,
+            true // forceConsole — operational event, countable marker
+          );
+        }
+        if (lastCap && !probeRequest) {
           const slot = await acquireLastStepCapSlot(lastCap, syncClientAbortSignal(c, body));
           if (slot.outcome === "aborted") {
             // #1209 class: a departed client's answer is a NON-state — the

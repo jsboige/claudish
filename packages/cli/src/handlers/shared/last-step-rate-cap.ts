@@ -106,6 +106,14 @@ export const LAST_CAP_ENV = "CLAUDISH_FAILOVER_LAST_CAP";
  *  can only answer a client that left. Clamped WITH a warning, never silently
  *  (same discipline as CLAUDISH_FAILOVER_STEP_BUSY_WAIT_MS). */
 export const LAST_CAP_WAIT_MAX_MS = 600_000;
+/** Above this, a hold outlives the relay's forward budget: `FORWARD_HEADERS_TIMEOUT_MS`
+ *  (`fork/server/relay.ts`) abandons a forward that has not seen the hub's headers
+ *  after 360 000 ms and replays the request LOCALLY (double execution, off the
+ *  central capture). The number is written here rather than imported: this module
+ *  is a leaf the hub and the sidecar both load, and reaching into the relay would
+ *  invert that dependency. A bound past 300 000 ms leaves too little room under
+ *  that deadline once cascade time is spent — warned at load, never clamped (#1535). */
+export const LAST_CAP_WAIT_WARN_MS = 300_000;
 
 /** `0` / `none` / `off` — the whole-value kill switch, in the house spelling
  *  (`CLAUDISH_FAILOVER_ACTIVE` accepts `none`; every kill switch accepts `0`).
@@ -202,6 +210,11 @@ export function parseLastStepCaps(raw: string | undefined, lookup: CapLookup): P
     if (configuredWait > LAST_CAP_WAIT_MAX_MS) {
       warnings.push(
         `[Failover] LAST-CAP ${role}: bound ${configuredWait}ms clamped to ${LAST_CAP_WAIT_MAX_MS}ms — past the client's own 600 s timeout a hold can only answer a client that left (#1505).`
+      );
+    }
+    if (maxWaitMs > LAST_CAP_WAIT_WARN_MS) {
+      warnings.push(
+        `[Failover] LAST-CAP ${role}: bound ${maxWaitMs}ms is above ${LAST_CAP_WAIT_WARN_MS}ms — the relay abandons a forward at 360000ms and replays it locally, so a hold that long only serves direct clients and costs a double execution on a sidecar (#1535).`
       );
     }
     const steps = lookup.stepsOf(role);
