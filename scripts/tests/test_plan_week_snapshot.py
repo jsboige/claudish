@@ -167,6 +167,23 @@ class PlanWeek(unittest.TestCase):
         self.assertIn('is unknown, not zero', text)
         self.assertIn('No provider was asked', text)
 
+    def test_the_silence_after_the_last_line_counts_to_the_end_of_the_week(self):
+        self.ingest([line(1, 1)])
+        self.record(reading(1, 10))
+        entry = self.snapshot()['plans']['minimax']
+        self.assertEqual(entry['ledger']['longest_silence_s'], 167 * 3600)
+        self.assertIn('ledger_silent_over_1h', entry['flags'])
+
+    def test_a_reading_that_changes_between_the_edges_changes_the_digest(self):
+        self.ingest([line(1, 1)])
+        self.record(reading(20, 12), reading(60, 30), reading(100, 60))
+        self.assertEqual(self.run_cli('--out', self.out)[0], 0)
+        self.record(reading(60, 31))            # the middle point only: count, first and last stay as they were
+        code, out, _err = self.run_cli('--replay', self.out)
+        self.assertEqual(code, 1, out)
+        self.assertIn('minimax: digest', out)
+        self.assertNotIn('minimax: readings', out)
+
     def test_no_weekly_reset_recorded_is_exit_3(self):
         self.ingest([line(1, 1)])
         self.record(reading(1, 10, window='5 h'))
