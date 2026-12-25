@@ -125,6 +125,23 @@ describe("allowance ledger I/O contract (§2.1; L9–L14)", () => {
     });
   });
 
+  test("a queued row goes to the directory named when it was recorded (#1971)", async () => {
+    await isolated(async (dir, env) => {
+      const other = mkdtempSync(join(tmpdir(), "allowance-ledger-other-"));
+      try {
+        api.appendUsageRow(row(), env);
+        // The caller's env is repointed before the drain runs, as `process.env` is
+        // between two test files that share the writer's queue.
+        env.CLAUDISH_ACCOUNTS_DIR = other;
+        await flushUsageLedger();
+        expect(existsSync(rawPath(other))).toBe(false);
+        expect(diskRows(rawPath(dir))).toHaveLength(1);
+      } finally {
+        rmSync(other, { recursive: true, force: true });
+      }
+    });
+  });
+
   test("off writes no response or no-eligible rows", async () => {
     await isolated(async (dir, env) => {
       env.CLAUDISH_ALLOWANCE_LEDGER = "off";
