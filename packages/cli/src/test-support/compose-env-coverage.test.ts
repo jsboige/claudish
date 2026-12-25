@@ -28,11 +28,22 @@
  *      fires, and "" becomes a live value (Number("") === 0 turned the
  *      overflow floor OFF; the catalog URL chain fetched ""). Reads of those
  *      names must treat "" as unset at the site.
+ *   4. compose → itself (#1956 review): a line that interpolates reads the
+ *      variable it sets. `A=${B:-}` passes directions 1 and 2 — A is injected,
+ *      A is read — while the value the operator writes under A goes nowhere
+ *      and B's value silently drives two knobs.
  *
  * Read shapes covered: `.NAME` dot access on `process.env` (or the `env`
  * parameter objects that carry it), `["NAME"]` bracket access with a literal
- * string, and the failover dynamic templates (`env[`CLAUDISH_FAILOVER_${role}`]`,
- * `env[`${key}_LABEL`]`). The templates cannot be extracted as literals, so
+ * string, the identifier indirections (#1986 review) — `env[CONST]` where
+ * `const CONST = "CLAUDISH_…"` anywhere in the scanned sources, and
+ * `env[ENV.KEY]` against config.ts's `ENV` name table — and the failover
+ * dynamic templates (`env[`CLAUDISH_FAILOVER_${role}`]`,
+ * `env[`${key}_LABEL`]`). A bracket that is an ASSIGNMENT TARGET
+ * (`env[CONST] = …`) or a `delete` operand is a write, not a read, and is
+ * skipped for the identifier shapes. Non-CLAUDISH names (OPENROUTER_API_KEY,
+ * ANTHROPIC_MODEL, …) are out of scope: this suite covers CLAUDISH_* only.
+ * The templates cannot be extracted as literals, so
  * the closed role set {OPUS,SONNET,HAIKU,FABLE} is resolved here, and the
  * resolution is itself pinned: if FAILOVER_ROLES ever grows a fifth role, the
  * bare-role anchor assertion below fails and forces the family (and compose)
@@ -87,12 +98,150 @@ const EXEMPT: ReadonlyArray<{ name: string; why: string }> = [
     why: "gates the MCP stdio server (--mcp), a host-side process; no MCP server runs in the proxy container",
   },
   {
+    name: "CLAUDISH_MCP_MODELS_LIST_PATH",
+    why: "#1028 overrides the model-list file of the host-side search_models MCP server (--mcp); the proxy container never reads it",
+  },
+  {
     name: "CLAUDISH_CATALOG_TTL_HOURS",
     why: "launcher cache-warm CLI knob; the proxy reads CLAUDISH_CATALOG_URL, not the warm TTL",
   },
   {
-    name: "CLAUDISH_CONFIG_PATH",
-    why: "#791 host-side (CLI/test) override of the config file location; the container's path is fixed by the compose bind mount (~/.claudish/config.json), and the fleet state is unset — never a proxy-container knob",
+    name: "CLAUDISH_CONFIG",
+    why: "#791 host-side (CLI/test) override of the config file location — v15 renamed main's CLAUDISH_CONFIG_PATH to CLAUDISH_CONFIG (config-override.ts); the container's path is fixed by the compose bind mount (~/.claudish/config.json), and the fleet state is unset — never a proxy-container knob",
+  },
+  {
+    name: "CLAUDISH_DEBUG",
+    why: "MCP stdio server debug knob (mcp-server.ts) — the MCP server is a host-side process; no MCP server runs in the proxy container",
+  },
+  {
+    name: "CLAUDISH_HERDR",
+    why: "host-side herdr front-end (herdr/front-end.ts) — the container serves no TUI front-end",
+  },
+  {
+    name: "CLAUDISH_HERDR_TITLE",
+    why: "host-side view CLI title (view/view-cli.ts) — same family as CLAUDISH_HERDR",
+  },
+  {
+    name: "CLAUDISH_THEME",
+    why: "host-side theme mode (theme/theme-mode.ts) — the container serves no TUI",
+  },
+  {
+    name: "CLAUDISH_PICKER",
+    why: "host-side model selector (model-selector.ts) — the container serves no picker",
+  },
+  {
+    name: "CLAUDISH_MAGMUX_VERSION_TIMEOUT_MS",
+    why: "host-side pane launcher (pane/pane-launch.ts) — no pane runs in the container",
+  },
+  {
+    name: "CLAUDISH_LAUNCHER_PID",
+    why: "MCP parent-session bookkeeping (mcp-session/parent-session.ts) — host-side",
+  },
+  {
+    name: "CLAUDISH_LAUNCHER_PPID",
+    why: "MCP parent-session bookkeeping (mcp-session/parent-session.ts) — host-side",
+  },
+  {
+    name: "CLAUDISH_SESSIONS_DIR",
+    why: "MCP session directory (mcp-session/home-dir.ts) — host-side sessions, not the container's",
+  },
+  {
+    name: "CLAUDISH_PRO_ON_ULTRACODE",
+    why: "CLI-side flag (cli.ts) — a host-side gesture, never a proxy-container knob",
+  },
+  // #1986 review — names the identifier shapes (env[CONST], env[ENV.KEY]) now
+  // resolve. Each is read only on the host side (CLI, claude-runner, pane
+  // launcher, MCP stdio server) or is a control value claudish writes into a
+  // child's env — never an operator knob of the proxy container.
+  {
+    name: "CLAUDISH_ANTHROPIC_API_BILLING",
+    why: "child-env marker (claude-runner.ts:225) — host-side launch",
+  },
+  {
+    name: "CLAUDISH_BIN",
+    why: "host-side claudish launcher path (spawn-claudish.ts) — no self-spawn inside the container",
+  },
+  { name: "CLAUDISH_CODE_MODE", why: "CLI code-mode flag (cli.ts:1294) — host-side gesture" },
+  { name: "CLAUDISH_DIAG_MODE", why: "CLI diagnostics flag (cli.ts:590) — host-side gesture" },
+  {
+    name: "CLAUDISH_FAST_MODE_GATES",
+    why: "marker claudish writes into a child's env (fast-mode-gates.ts, claude-runner only) — never operator-set",
+  },
+  {
+    name: "CLAUDISH_HARNESS_GATEWAY_OFF",
+    why: "claude-runner child-env gate (claude-runner.ts:2891) — host-side launch",
+  },
+  {
+    name: "CLAUDISH_HOOK_INBOX",
+    why: "pane-child inbox path (hooks/injection/sinks.ts) — honoured only in a pane child; the container proxy has no pane owner",
+  },
+  {
+    name: "CLAUDISH_HOOK_SESSION",
+    why: "session descriptor the launcher sets for the proxy it spawns (hooks/request-stage.ts; a launch-env.ts control var) — the compose proxy has no parent session",
+  },
+  {
+    name: "CLAUDISH_KEYCHAIN_FILE",
+    why: "#1986 review — read by PRESENCE (`!== undefined`, auth/claude-code-facts.ts:342): compose's ${VAR:-} makes an empty value count as SET and turns the Linux backend null instead of credentials-file, so the name must NOT be injected",
+  },
+  {
+    name: "CLAUDISH_LAUNCHER_DROPPED",
+    why: "set by the npm launcher bin/claudish.cjs and read once at startup (launch-env.ts) — the container entry is not that launcher path",
+  },
+  {
+    name: "CLAUDISH_MCP_PROGRESS_INTERVAL_MS",
+    why: "MCP stdio server heartbeat (mcp/progress-heartbeat.ts) — the MCP server is a host-side process",
+  },
+  {
+    name: "CLAUDISH_OP_UNAVAILABLE",
+    why: "1Password skip list a parent publishes to its children (prehydrate.ts writes, op-source.ts reads) — process handoff, never operator-set",
+  },
+  {
+    name: "CLAUDISH_PANE_CHILD",
+    why: "pane launcher marker (pane/child-env.ts, pane/pane-launch.ts) — host-side panes",
+  },
+  { name: "CLAUDISH_PANE_CWD", why: "pane launcher (pane/child-env.ts) — host-side panes" },
+  { name: "CLAUDISH_PANE_ENV", why: "pane launcher (pane/child-env.ts) — host-side panes" },
+  { name: "CLAUDISH_PANE_ROOT", why: "pane launcher (pane/pane-launch.ts) — host-side panes" },
+  {
+    name: "CLAUDISH_PARENT_SESSION",
+    why: "delegating Claude Code session id the pane/MCP owner writes (session-manager, team-orchestrator), honoured only in a pane child (allowance-service.ts:393)",
+  },
+  {
+    name: "CLAUDISH_PORT",
+    why: "CLI default port (cli.ts:563) — compose's command pins --port 3000, argv overrides the env as for CLAUDISH_HOST",
+  },
+  {
+    name: "CLAUDISH_SET_HARNESS_GATEWAY_TARGET",
+    why: "record of the X-Target-URL claudish gave a child (harness-gateway.ts) — child-env bookkeeping",
+  },
+  {
+    name: "CLAUDISH_SET_HOST_ROUTING_VARS",
+    why: "record of the routing vars claudish set in a child (host-routing-env.ts) — child-env bookkeeping",
+  },
+  {
+    name: "CLAUDISH_SET_MODEL_VARS",
+    why: "record of the model vars claudish set in a child (model-vars-env.ts) — child-env bookkeeping",
+  },
+  {
+    name: "CLAUDISH_SET_RETRY_WATCHDOG",
+    why: "marker claudish writes into a child's env beside CLAUDE_CODE_RETRY_WATCHDOG (recovery/settings.ts applyRetryWatchdog, called by claude-runner.ts:3076) — child-env bookkeeping",
+  },
+  { name: "CLAUDISH_SUMMARIZE_TOOLS", why: "CLI flag (cli.ts:572) — host-side gesture" },
+  {
+    name: "CLAUDISH_ACCOUNTS_FAULT",
+    why: "accounts fault-injection fixture (handlers/test-helpers/composed-handler-accounts-2a.ts) — test-only",
+  },
+  {
+    name: "CLAUDISH_TEST_UPSTREAM",
+    why: "test-only upstream override (auth/accounts/*.test-helper.ts, handlers/test-helpers/*) — the suites point the proxy at a fake upstream",
+  },
+  {
+    name: "CLAUDISH_GUARD_RUN_HOME",
+    why: "test harness preload (test-preload.ts) — the run-home proof, never a proxy knob",
+  },
+  {
+    name: "CLAUDISH_STRICT_WALL_CLOCK_MS",
+    why: "strict test runner knob (test-support/strict-runner.ts) — a harness bound, not a proxy knob",
   },
   { name: "CLAUDISH_TEST_ENV_ALLOW", why: "test harness gate (test-support/env-gate.ts)" },
   { name: "CLAUDISH_TEST_ENV_STRICT", why: "test harness gate (test-support/env-gate.ts)" },
@@ -126,6 +275,11 @@ const ENDPOINT_BUDGET_FAMILY_RE = /^CLAUDISH_ENDPOINT_(?:TOKEN_BUDGET|BIG_LIMIT)
 const PAYG_VAULT_NAMES: ReadonlySet<string> = new Set([
   "CLAUDISH_ANTHROPIC_PAYG_KEY",
   "CLAUDISH_OPENAI_PAYG_KEY",
+  // 01/12: a PAYG key dedicated to one consumer repo (CoursIA).
+  "CLAUDISH_ANTHROPIC_PAYG_COURSIA_KEY",
+  // 03/12 #1351: the voltron-harness inbound key (hub only, not PAYG credit)
+  // — same vault mechanics, same single reader.
+  "CLAUDISH_VOLTRON_KEY",
 ]);
 
 /** Recursively collect non-test .ts files under packages/cli/src. */
@@ -141,7 +295,7 @@ function collectSourceFiles(dir: string, out: string[] = []): string[] {
   return out;
 }
 
-// biome-ignore lint/suspicious/noExportsInTest: shared scan library, imported by src/fork/session-budget.ts and sibling suites
+// biome-ignore lint/suspicious/noExportsInTest: shared scan library — exported so sibling suites and fixtures can import the verdict functions
 export interface ScanResult {
   /** Literal name → where it is read (file:line). */
   staticReads: Map<string, string[]>;
@@ -155,20 +309,75 @@ export interface ScanResult {
 }
 
 /**
+ * `const NAME = "CLAUDISH_…"` across the scanned sources → identifier → name.
+ * #1986 review: `process.env[KILL_SWITCH_ENV]` is a read the literal scan
+ * never saw. CLAUDISH_* values only — the suite's scope.
+ */
+function buildConstNameMap(files: { path: string; text: string }[]): Map<string, string> {
+  const map = new Map<string, string>();
+  const re =
+    /(?:export\s+)?const\s+([A-Z][A-Z0-9_]*)\s*(?::\s*string\s*)?=\s*["'](CLAUDISH_[A-Z0-9_]+)["']/g;
+  for (const f of files) {
+    for (const m of f.text.matchAll(re)) map.set(m[1], m[2]);
+  }
+  return map;
+}
+
+/**
+ * config.ts's `ENV` name table (`KEY: "CLAUDISH_…"`) → key → name.
+ * #1986 review: `process.env[ENV.CLAUDISH_RECOVERY]` is a read that escaped the
+ * literal scan. Parsed from any scanned file declaring `const ENV = { … } as
+ * const`, so the synthetic fixtures below exercise the same derivation.
+ */
+function buildEnvNameMap(files: { path: string; text: string }[]): Map<string, string> {
+  const map = new Map<string, string>();
+  const blockRe = /const ENV = \{([\s\S]*?)\} as const/g;
+  const entryRe = /^\s*([A-Z][A-Z0-9_]*)\s*:\s*"([^"]+)"/gm;
+  for (const f of files) {
+    for (const block of f.text.matchAll(blockRe)) {
+      for (const m of block[1].matchAll(entryRe)) {
+        if (m[2].startsWith("CLAUDISH_")) map.set(m[1], m[2]);
+      }
+    }
+  }
+  return map;
+}
+
+/**
+ * True when the bracket a match ends at is a write, not a read: an assignment
+ * target (`env[CONST] = …`, never `==`) or a `delete` operand.
+ */
+function isWriteSite(line: string, start: number, end: number): boolean {
+  if (/\bdelete\s*$/.test(line.slice(0, start))) return true;
+  return /^\s*=(?!=|>)/.test(line.slice(end));
+}
+
+/**
  * Scan sources for the shapes the code uses to read the environment.
  * `\benv\b`: standalone `env.` / `env[…]` (parameter objects that carry the
  * process env, e.g. initFailover's) — must NOT match `xenv.`/`myenv.`;
  * `process.env` matched by its own alternative.
  */
-// biome-ignore lint/suspicious/noExportsInTest: shared scan library, imported by src/fork/session-budget.ts and sibling suites
+// biome-ignore lint/suspicious/noExportsInTest: shared scan library — exported so sibling suites and fixtures can import the verdict functions
 export function scanSources(files: { path: string; text: string }[]): ScanResult {
   const staticReads = new Map<string, string[]>();
+  const add = (name: string, where: string) => {
+    const list = staticReads.get(name) ?? [];
+    list.push(where);
+    staticReads.set(name, list);
+  };
   let dynamicBareRole = false;
   let dynamicEndpointBudget = false;
   let dynamicApiKeyExpansion = false;
   const dynamicSuffixes = new Set<string>();
   const dotRe = /(?:process\.env|\benv\b)\.(CLAUDISH_[A-Z0-9_]+)/g;
   const bracketRe = /(?:process\.env|\benv\b)\[\s*["'](CLAUDISH_[A-Z0-9_]+)["']\s*\]/g;
+  // #1986 review — the two identifier indirections the literal shapes miss.
+  // Reads only: an assignment target or a `delete` operand is a write.
+  const envMapRe = /(?:process\.env|\benv\b)\[\s*ENV\.([A-Z][A-Z0-9_]*)\s*\]/g;
+  const constBracketRe = /(?:process\.env|\benv\b)\[\s*([A-Z][A-Z0-9_]*)\s*\]/g;
+  const constNames = buildConstNameMap(files);
+  const envNames = buildEnvNameMap(files);
   const dynamicBareRe = /env\[`CLAUDISH_FAILOVER_\$\{[^}]+\}`\]/;
   // `env[`${key}_LABEL`]` — capture the suffix WITHOUT its joining underscore
   // (the required name is built as `${role}_${suffix}`).
@@ -187,11 +396,17 @@ export function scanSources(files: { path: string; text: string }[]): ScanResult
     lines.forEach((line, i) => {
       const where = `${f.path.replace(SRC_ROOT + "\\", "").replace(/\\/g, "/")}:${i + 1}`;
       for (const re of [dotRe, bracketRe]) {
-        for (const m of line.matchAll(re)) {
-          const list = staticReads.get(m[1]) ?? [];
-          list.push(where);
-          staticReads.set(m[1], list);
-        }
+        for (const m of line.matchAll(re)) add(m[1], where);
+      }
+      for (const m of line.matchAll(envMapRe)) {
+        if (isWriteSite(line, m.index!, m.index! + m[0].length)) continue;
+        const name = envNames.get(m[1]);
+        if (name !== undefined) add(name, where);
+      }
+      for (const m of line.matchAll(constBracketRe)) {
+        if (isWriteSite(line, m.index!, m.index! + m[0].length)) continue;
+        const name = constNames.get(m[1]);
+        if (name !== undefined) add(name, where);
       }
       if (dynamicBareRe.test(line)) dynamicBareRole = true;
       if (dynamicEndpointBudgetRe.test(line)) dynamicEndpointBudget = true;
@@ -209,7 +424,7 @@ export function scanSources(files: { path: string; text: string }[]): ScanResult
 }
 
 /** Extract the CLAUDISH_* names the compose environment: list injects. */
-// biome-ignore lint/suspicious/noExportsInTest: shared scan library, imported by src/fork/session-budget.ts and sibling suites
+// biome-ignore lint/suspicious/noExportsInTest: shared scan library — exported so sibling suites and fixtures can import the verdict functions
 export function composeEnvNames(composeText: string): Set<string> {
   const names = new Set<string>();
   for (const m of composeText.matchAll(/^\s*- (CLAUDISH_[A-Z0-9_]+)=\$\{/gm)) {
@@ -218,11 +433,37 @@ export function composeEnvNames(composeText: string): Set<string> {
   return names;
 }
 
+/** A compose environment line whose value comes from another variable. */
+// biome-ignore lint/suspicious/noExportsInTest: shared scan library — exported so sibling suites and fixtures can import the verdict functions
+export interface CrossedLine {
+  name: string;
+  reads: string;
+}
+
+/**
+ * Direction 4 verdict. Every `NAME=` line of the file counts, not only the
+ * CLAUDISH_* ones: the provider keys cross the same way. The name compared is
+ * the first one interpolated — a fallback nested behind it (`${A:-${B:-}}`) is
+ * a chain, not a cross. A line without `${` (`NODE_ENV=production`) is a
+ * literal and reads nothing.
+ */
+// biome-ignore lint/suspicious/noExportsInTest: shared scan library — exported so sibling suites and fixtures can import the verdict functions
+export function composeEnvLines(composeText: string): { lines: number; crossed: CrossedLine[] } {
+  let lines = 0;
+  const crossed: CrossedLine[] = [];
+  for (const m of composeText.matchAll(/^\s*- ["']?([A-Z][A-Z0-9_]*)=(.*)$/gm)) {
+    lines++;
+    const reads = m[2].match(/\$\{([A-Za-z_][A-Za-z0-9_]*)/)?.[1];
+    if (reads !== undefined && reads !== m[1]) crossed.push({ name: m[1], reads });
+  }
+  return { lines, crossed };
+}
+
 /**
  * The full set of names the code can read, dynamic templates resolved onto
  * the role family. Exemptions are NOT subtracted here — see coverageGaps.
  */
-// biome-ignore lint/suspicious/noExportsInTest: shared scan library, imported by src/fork/session-budget.ts and sibling suites
+// biome-ignore lint/suspicious/noExportsInTest: shared scan library — exported so sibling suites and fixtures can import the verdict functions
 export function requiredNames(scan: ScanResult): Set<string> {
   const required = new Set<string>();
   for (const name of scan.staticReads.keys()) required.add(name);
@@ -236,7 +477,7 @@ export function requiredNames(scan: ScanResult): Set<string> {
 }
 
 /** Direction 1 verdict: names the code reads that compose does not inject. */
-// biome-ignore lint/suspicious/noExportsInTest: shared scan library, imported by src/fork/session-budget.ts and sibling suites
+// biome-ignore lint/suspicious/noExportsInTest: shared scan library — exported so sibling suites and fixtures can import the verdict functions
 export function coverageGaps(scan: ScanResult, composeNames: Set<string>): string[] {
   const gaps: string[] = [];
   for (const name of requiredNames(scan)) {
@@ -247,7 +488,7 @@ export function coverageGaps(scan: ScanResult, composeNames: Set<string>): strin
 }
 
 /** Direction 2 verdict: CLAUDISH_* compose entries the code no longer reads. */
-// biome-ignore lint/suspicious/noExportsInTest: shared scan library, imported by src/fork/session-budget.ts and sibling suites
+// biome-ignore lint/suspicious/noExportsInTest: shared scan library — exported so sibling suites and fixtures can import the verdict functions
 export function deadComposeEntries(scan: ScanResult, composeNames: Set<string>): string[] {
   const required = requiredNames(scan);
   return (
@@ -276,7 +517,7 @@ export function deadComposeEntries(scan: ScanResult, composeNames: Set<string>):
 }
 
 /** A compose-injected name read with `??` whose effective RHS is not `""`. */
-// biome-ignore lint/suspicious/noExportsInTest: shared scan library, imported by src/fork/session-budget.ts and sibling suites
+// biome-ignore lint/suspicious/noExportsInTest: shared scan library — exported so sibling suites and fixtures can import the verdict functions
 export interface EmptyStringTrap {
   name: string;
   where: string;
@@ -319,7 +560,7 @@ function resolveNullishRhs(tail: string): string {
 }
 
 /** Direction 3 verdict: compose-injected names whose `??` fallback makes "" live. */
-// biome-ignore lint/suspicious/noExportsInTest: shared scan library, imported by src/fork/session-budget.ts and sibling suites
+// biome-ignore lint/suspicious/noExportsInTest: shared scan library — exported so sibling suites and fixtures can import the verdict functions
 export function emptyUnsafeNullishReads(
   files: { path: string; text: string }[],
   composeNames: Set<string>
@@ -458,14 +699,18 @@ describe("#310 compose env coverage (all CLAUDISH_*)", () => {
 
   test("the 06/11 PAYG vault literals are pinned and only live while the ${VAR} resolver is", () => {
     // Same two-direction pin as the #654 family above: (1) the detector sees
-    // the generic ${VAR} apiKey resolver; (2) the two deployment literals
-    // stay in compose (without the interpolation line the value never reaches
-    // the container — #310's whole failure mode) and are counted as read.
+    // the generic ${VAR} apiKey resolver; (2) EVERY vault literal stays in
+    // compose (without the interpolation line the value never reaches the
+    // container — #310's whole failure mode) and is counted as read. The loop
+    // runs over PAYG_VAULT_NAMES itself, so a name added to the set is pinned
+    // the moment it is added — a hand-written list once left the 01/12 CoursIA
+    // key out of both checks.
     expect(scan.dynamicApiKeyExpansion).toBe(true);
-    expect(composeNames.has("CLAUDISH_ANTHROPIC_PAYG_KEY")).toBe(true);
-    expect(composeNames.has("CLAUDISH_OPENAI_PAYG_KEY")).toBe(true);
-    expect(deadComposeEntries(scan, composeNames)).not.toContain("CLAUDISH_ANTHROPIC_PAYG_KEY");
-    expect(deadComposeEntries(scan, composeNames)).not.toContain("CLAUDISH_OPENAI_PAYG_KEY");
+    expect(PAYG_VAULT_NAMES.size).toBeGreaterThanOrEqual(3);
+    const notInCompose = [...PAYG_VAULT_NAMES].filter((n) => !composeNames.has(n));
+    expect(notInCompose).toEqual([]);
+    const dead = new Set(deadComposeEntries(scan, composeNames));
+    expect([...PAYG_VAULT_NAMES].filter((n) => dead.has(n))).toEqual([]);
     // The allowance is keyed to the live resolver read: kill the read and the
     // literals are dead again — the allowance can never outlive its code.
     const noResolver = scanSources([{ path: "synthetic-none.ts", text: "const x = 1;\n" }]);
@@ -495,35 +740,155 @@ describe("#310 compose env coverage (all CLAUDISH_*)", () => {
     expect(synthetic.staticReads.has("CLAUDISH_BRACKET_FIXTURE")).toBe(true);
   });
 
-  // LANDING BLOCKER (main-forward sync): v14's tree and main's docker-compose.yml diverge on the env surface — measured gaps below need fleet reconciliation, not a silent green.
-  test.skip("every env name the code reads is injected or exempted (#310 AC1)", () => {
+  test("positive control: the identifier shapes resolve — env[CONST] and env[ENV.KEY] (#1986 review)", () => {
+    // A const named anywhere in the scanned sources, read through a bracket.
+    const constFixture = scanSources([
+      {
+        path: "synthetic-const.ts",
+        text: [
+          'export const SYNTHETIC_KNOB_ENV = "CLAUDISH_SYNTHETIC_INDIRECT";',
+          "const a = env[SYNTHETIC_KNOB_ENV];",
+          'const b = process.env[SYNTHETIC_KNOB_ENV] ?? "";',
+        ].join("\n"),
+      },
+    ]);
+    expect(constFixture.staticReads.has("CLAUDISH_SYNTHETIC_INDIRECT")).toBe(true);
+    expect(constFixture.staticReads.get("CLAUDISH_SYNTHETIC_INDIRECT")?.length).toBe(2);
+
+    // config.ts's ENV name table, read through ENV.KEY.
+    const envFixture = scanSources([
+      {
+        path: "synthetic-config.ts",
+        text: [
+          "export const ENV = {",
+          '  SYNTHETIC_KEY: "CLAUDISH_SYNTHETIC_TABLE",',
+          '  FOREIGN_NAME: "ANTHROPIC_MODEL",',
+          "} as const;",
+          "const c = process.env[ENV.SYNTHETIC_KEY];",
+          "const d = env[ENV.FOREIGN_NAME];",
+        ].join("\n"),
+      },
+    ]);
+    expect(envFixture.staticReads.has("CLAUDISH_SYNTHETIC_TABLE")).toBe(true);
+    // Out of scope: non-CLAUDISH names never enter the required set.
+    expect(envFixture.staticReads.has("ANTHROPIC_MODEL")).toBe(false);
+
+    // Writes and deletes are not reads: a name only assigned or deleted never
+    // becomes required, and an unknown identifier resolves to nothing.
+    const writeFixture = scanSources([
+      {
+        path: "synthetic-writes.ts",
+        text: [
+          'export const WRITE_ONLY_ENV = "CLAUDISH_SYNTHETIC_WRITE";',
+          'env[WRITE_ONLY_ENV] = "1";',
+          "delete env[WRITE_ONLY_ENV];",
+          "delete process.env[WRITE_ONLY_ENV];",
+          "const z = env[NOT_A_DECLARED_CONST];",
+        ].join("\n"),
+      },
+    ]);
+    expect(writeFixture.staticReads.size).toBe(0);
+  });
+
+  test("the identifier shapes are live in production sources (#1986 review)", () => {
+    // The three names the review measured as invisible before the fix, plus
+    // the recovery flags read through the ENV table.
+    for (const name of [
+      "CLAUDISH_UPSTREAM_ERROR_LOG",
+      "CLAUDISH_NO_PREDEFINED_ENDPOINTS",
+      "CLAUDISH_ANTIGRAVITY_PLAIN_FETCH",
+      "CLAUDISH_RECOVERY",
+      "CLAUDISH_RECOVERY_UI",
+    ]) {
+      expect(scan.staticReads.has(name)).toBe(true);
+    }
+  });
+
+  test("every env name the code reads is injected or exempted (#310 AC1)", () => {
     const gaps = coverageGaps(scan, composeNames);
-    expect(gaps).toEqual([]);
+    // The message goes in expect()'s 2nd arg — measured on bun 1.3.13, a 2nd
+    // toEqual argument is never printed, so this diagnostic lived nowhere until
+    // #310's CR moved it here.
+    const detail = gaps.map((g) => {
+      const where = scan.staticReads.get(g) ?? ["(dynamic role-family read)"];
+      const exempt = EXEMPT.find((e) => e.name === g);
+      return `  ${g} — read at ${where.join(", ")}${exempt ? ` (exempt: ${exempt.why})` : ""}`;
+    });
+    expect(
+      gaps,
+      `names read in code but absent from docker-compose.yml environment:\n${detail.join("\n")}\n(the env file only interpolates — these never reach a container; add them to compose or to EXEMPT with a reason)`
+    ).toEqual([]);
   });
 
-  // LANDING BLOCKER: same divergence, direction 2 — note at least one verdict (CLAUDISH_GLM_THINKING) contradicts a live read in openai-request-to-anthropic.ts, so the scan scope itself needs v14 retuning.
-  test.skip("every CLAUDISH_* compose entry is read by the code (no dead knobs)", () => {
+  test("every CLAUDISH_* compose entry is read by the code (no dead knobs)", () => {
     const dead = deadComposeEntries(scan, composeNames);
-    expect(dead).toEqual([]);
+    expect(
+      dead,
+      "compose entries the code never reads (renamed knob? stale line?):\n  " + dead.join("\n  ")
+    ).toEqual([]);
   });
 
-  // LANDING BLOCKER: CLAUDISH_CONFIG_PATH is main's #894 name; v14 reads CLAUDISH_CONFIG.
-  test.skip("no stale exemptions — every EXEMPT name is still read somewhere", () => {
+  test("every compose line reads the variable it sets (no crossed line)", () => {
+    const { lines, crossed } = composeEnvLines(composeText);
+    // Parser alive: it sees at least every name the CLAUDISH_* parser sees.
+    expect(lines).toBeGreaterThanOrEqual(composeNames.size);
+    expect(
+      crossed,
+      "compose lines fed by another variable — the operator's value for the name never arrives:\n" +
+        crossed.map((c) => `  ${c.name}=\${${c.reads}…}`).join("\n")
+    ).toEqual([]);
+  });
+
+  test("positive control (mutation): a crossed line is named, a literal and a nested fallback are not", () => {
+    // The real compose with one line fed by its neighbour: the copy-paste slip
+    // directions 1 and 2 both accept.
+    const slipped = composeText.replace(
+      "- CLAUDISH_OLD_REASONING_TRIM_SESSIONS=${CLAUDISH_OLD_REASONING_TRIM_SESSIONS:-}",
+      "- CLAUDISH_OLD_REASONING_TRIM_SESSIONS=${CLAUDISH_OLD_REASONING_TRIM_MODELS:-}"
+    );
+    expect(slipped).not.toBe(composeText);
+    expect(composeEnvLines(slipped).crossed).toEqual([
+      { name: "CLAUDISH_OLD_REASONING_TRIM_SESSIONS", reads: "CLAUDISH_OLD_REASONING_TRIM_MODELS" },
+    ]);
+    expect(coverageGaps(scan, composeEnvNames(slipped))).toEqual([]);
+    expect(deadComposeEntries(scan, composeEnvNames(slipped))).toEqual([]);
+
+    const shapes = [
+      "      - NODE_ENV=production",
+      "      - A_KEY=${A_KEY:-${B_KEY:-}}",
+      '      - "C_KEY=${C_KEY-}"',
+      '      - "D_KEY=${E_KEY-}"',
+      "      # - F_KEY=${G_KEY:-}",
+    ].join("\n");
+    expect(composeEnvLines(shapes)).toEqual({
+      lines: 4,
+      crossed: [{ name: "D_KEY", reads: "E_KEY" }],
+    });
+  });
+
+  test("no stale exemptions — every EXEMPT name is still read somewhere", () => {
     // An exemption that no longer corresponds to a read is how a future gap
     // hides: the name would be skipped forever for a reason that no longer
     // exists. Each must anchor to a live read.
     const stale = EXEMPT.filter((e) => !scan.staticReads.has(e.name));
-    expect(stale.map((e) => e.name)).toEqual([]);
+    expect(
+      stale.map((e) => e.name),
+      "exemptions whose read disappeared (rename? deletion?) — remove them:\n" +
+        stale.map((e) => `  ${e.name} — ${e.why}`).join("\n")
+    ).toEqual([]);
   });
 
-  // LANDING BLOCKER: CLAUDISH_CATALOG_URL ?? chain lives in v14's catalog-client.ts with a different default-RHS shape.
-  test.skip("empty-string safety: no compose-injected name is read with `?? <non-empty>` (#310 review)", () => {
+  test("empty-string safety: no compose-injected name is read with `?? <non-empty>` (#310 review)", () => {
     // compose injects every listed name as "" — for those names "" must behave
     // like unset, and `?? nonEmpty` is the one read shape where it does not.
     // First real catch (pre-fix tree, this PR): openrouter.ts:21
     // CLAUDISH_CATALOG_URL ?? FIREBASE_CATALOG_URL ?? "https://…cloudfunctions…".
     const traps = emptyUnsafeNullishReads(files, composeNames);
-    expect(traps).toEqual([]);
+    expect(
+      traps,
+      'compose injects these names as "" — a ?? whose effective RHS is not "" makes "" a live value:\n' +
+        traps.map((t) => `  ${t.name} — ?? ${t.rhs} (${t.where})`).join("\n")
+    ).toEqual([]);
   });
 
   test("positive control: the empty-string trap detector fires on the pre-fix openrouter shape", () => {

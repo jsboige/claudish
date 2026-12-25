@@ -43,9 +43,13 @@ export const DEFAULT_HOST = "https://us-central1-claudish-6da10.cloudfunctions.n
  */
 const DEFAULT_CATALOG_URL = `${DEFAULT_HOST}/queryModels?status=all&catalog=slim&includeRouteVariants=true&limit=1000`;
 
-/** The catalog endpoint in effect: `CLAUDISH_CATALOG_URL`, else the published one. */
+/** The catalog endpoint in effect: `CLAUDISH_CATALOG_URL`, else the published one.
+ *
+ * `||`, never `??` (#310 review): compose injects the name as `${VAR:-}`, so an
+ * unset knob arrives as the EMPTY STRING — `??` would keep "" as the URL and the
+ * catalog chain would fetch it. Empty must read as unset at the site. */
 export function catalogUrl(): string {
-  return process.env.CLAUDISH_CATALOG_URL ?? DEFAULT_CATALOG_URL;
+  return process.env.CLAUDISH_CATALOG_URL || DEFAULT_CATALOG_URL;
 }
 
 /**
@@ -71,17 +75,22 @@ function siblingEndpoint(pathname: string, fallback: string): string {
   }
 }
 
-/** The subscription-plans endpoint, derived from the catalog URL unless set. */
+/** The subscription-plans endpoint, derived from the catalog URL unless set.
+ *
+ * `||`, never `??` (#310 review): compose injects the name as `${VAR:-}`, so an
+ * unset knob arrives as the EMPTY STRING — `??` would keep "" as the URL. */
 export function plansUrl(): string {
   return (
-    process.env.CLAUDISH_PLANS_URL ?? siblingEndpoint("/queryPlans", `${DEFAULT_HOST}/queryPlans`)
+    process.env.CLAUDISH_PLANS_URL || siblingEndpoint("/queryPlans", `${DEFAULT_HOST}/queryPlans`)
   );
 }
 
-/** The endpoint that serves the probe picks, derived from the catalog URL unless set. */
+/** The endpoint that serves the probe picks, derived from the catalog URL unless set.
+ *
+ * `||`, never `??` (#310 review) — same empty-string shape as `plansUrl`. */
 export function probeModelsUrl(): string {
   return (
-    process.env.CLAUDISH_PROBE_MODELS_URL ??
+    process.env.CLAUDISH_PROBE_MODELS_URL ||
     siblingEndpoint("/probeModels", `${DEFAULT_HOST}/probeModels`)
   );
 }

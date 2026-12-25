@@ -57,7 +57,7 @@
  */
 
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
-import { readFileSync, readdirSync, rmSync } from "node:fs";
+import { readFileSync, readdirSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Hono } from "hono";
@@ -163,6 +163,14 @@ async function post(app: Hono): Promise<Response> {
 
 async function waitForCapture(dir: string, timeoutMs = 3000): Promise<string | null> {
   const deadline = Date.now() + timeoutMs;
+  // #831 class, native lane: a directory entry is not a completed write. The
+  // capture write is fire-and-forget async (response-capture.ts `done()`), so
+  // between create and flush the file reads as a prefix — settling on
+  // EXISTENCE hands the caller a half-written file, which is what reddened
+  // #1961 once. Settle on the CONTENT instead: the header's own terminator
+  // (`# =====`) is present AND the size did not move between two polls.
+  let lastPath: string | null = null;
+  let lastSize = -1;
   while (Date.now() < deadline) {
     // The capture directory is created LAZILY by the capture itself (at done()
     // time), so a missing directory means "no capture yet", not a failure.
@@ -172,7 +180,20 @@ async function waitForCapture(dir: string, timeoutMs = 3000): Promise<string | n
     } catch {
       files = [];
     }
-    if (files.length > 0) return join(dir, files[0]);
+    if (files.length > 0) {
+      const path = join(dir, files[0]);
+      let size = -1;
+      let complete = false;
+      try {
+        size = statSync(path).size;
+        complete = readFileSync(path, "utf-8").includes("# =====");
+      } catch {
+        // still being written — keep polling
+      }
+      if (complete && size > 0 && path === lastPath && size === lastSize) return path;
+      lastPath = path;
+      lastSize = size;
+    }
     await new Promise((r) => setTimeout(r, 25));
   }
   return null;

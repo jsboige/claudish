@@ -81,6 +81,7 @@ const SANDBOX_ENV_KEYS = [
   "CLAUDISH_FAILOVER_ARM_AFTER",
   "CLAUDISH_FAILOVER_SONNET",
   "CLAUDISH_CONTEXT_ADMISSION",
+  "CLAUDISH_MACHINE_NOMINAL",
 ];
 const savedEnv: Record<string, string | undefined> = {};
 
@@ -150,6 +151,10 @@ function registerFakeEndpoints(): void {
     "cd-ep": fakeEp("cd", { contextLimit: 128_000 }),
     "cs-ep": fakeEp("cs", { contextLimit: 400_000 }),
     "cn-ep": fakeEp("cn", { contextLimit: 400_000 }),
+    // #1490 — this machine's OWN sonnet nominal: a wider window than the
+    // fleet's sonnet path (400k), so the census that weighs it stands the
+    // refusal down on a request the fleet's windows could not take.
+    "own-ep": fakeEp("own", { contextLimit: 900_000 }),
   };
   ensureEndpointsRegistered({
     config: {
@@ -175,13 +180,16 @@ function cascadeEnv(extra: Record<string, string> = {}): Record<string, string> 
 }
 
 async function postMessage(
-  opts: { content?: string; stream?: boolean; path?: string; model?: string } = {}
+  opts: { content?: string; stream?: boolean; path?: string; model?: string; machine?: string } = {}
 ): Promise<Response> {
   return realFetch(`${activeProxy!.url}${opts.path ?? "/v1/messages"}`, {
     method: "POST",
     headers: {
       "Content-Type": "application/json",
       "anthropic-version": "2023-06-01",
+      // #1490 — the seat this request comes from; the machine's own nominal
+      // is only weighed when the request carries it.
+      ...(opts.machine ? { "x-claudish-machine": opts.machine } : {}),
     },
     body: JSON.stringify({
       model: opts.model ?? "claude-haiku-4-5",
@@ -196,7 +204,7 @@ const messageText = (msg: any): string =>
   (msg?.content ?? []).map((b: any) => (b?.type === "text" ? b.text : "")).join("\n");
 
 beforeEach(() => {
-  calls = { nm: 0, s0: 0, s1: 0, sm: 0, bare: 0, ch: 0, c0: 0, cd: 0, cs: 0, cn: 0 };
+  calls = { nm: 0, s0: 0, s1: 0, sm: 0, bare: 0, ch: 0, c0: 0, cd: 0, cs: 0, cn: 0, own: 0 };
   markerLog = [];
   overflowEndpoints = new Set();
   registerFakeEndpoints();
@@ -576,6 +584,87 @@ describe("#939 — census + jump: an all-declared origin path narrower than the 
     expect(calls.cd).toBe(0);
     expect(calls.ch).toBe(0);
     expect(calls.cs).toBe(0);
+    expect(markerLog.some((l) => l.includes("[ContextAdmission] REFUSE"))).toBe(true);
+    expect(markerLog.some((l) => l.includes("ROLE-JUMP sonnet"))).toBe(false);
+  }, 30_000);
+});
+
+// ---------------------------------------------------------------------------
+// #1490 × #939 — the admission census weighs the MACHINE's own nominal after
+// the #681 jump.
+//
+// The seat declares its own sonnet nominal (`CLAUDISH_MACHINE_NOMINAL=
+// sonnet@<machine>=own-ep@fake-own`, 900k) while the FLEET's sonnet path
+// declares 400k. The request is ~500k: over every fleet window, under the
+// machine's own. The jump target exists (a sonnet rule + a mapped nominal), so
+// the census weighs the sonnet path — and on THIS seat it weighs that seat's
+// own nominal too (#1490's `collectWindow(jumpMachineNominal)`).
+//
+// The pin is a difference, not a number: WITHOUT that weight the census
+// refuses at 400k and the request never reaches the jump (zero upstream
+// calls); WITH it the request is admitted, pays the haiku nominal once, is
+// refused on size by the upstream, and the #681 jump serves it.
+//
+// Mutation proof: the `if (jumpMachineNominal) collectWindow(jumpMachineNominal)`
+// line removed from proxy-server.ts ⇒ the census refuses ⇒ "REFUSE" in the log,
+// no upstream call, no jump ⇒ this pin goes red.
+// ---------------------------------------------------------------------------
+
+describe("#1490 × #939 — the census weighs the machine's own nominal after the #681 jump", () => {
+  const BIG = "x".repeat(2_000_000); // est ≈ 500k tokens: over 400k, under 900k
+  const MAP: Record<string, string> = { sonnet: "cn-ep@fake-cn", haiku: "ch-ep@fake-ch" };
+  const HAIKU_CASCADE = "c0-ep@fake-c0>cd-ep@fake-cd";
+  const SEAT = "myia-po-2027";
+
+  test("C3: on a seat with its own nominal, the jump's census admits what the fleet's windows could not take", async () => {
+    await spin(MAP, {
+      CLAUDISH_FAILOVER_HAIKU: HAIKU_CASCADE,
+      CLAUDISH_FAILOVER_SONNET: "cs-ep@fake-cs",
+      CLAUDISH_FAILOVER_ACTIVE: "haiku,sonnet",
+      // The seat's own sonnet nominal — a wider window than the fleet's.
+      CLAUDISH_MACHINE_NOMINAL: `sonnet@${SEAT}=own-ep@fake-own`,
+    });
+    // The declared windows are census metadata; the refusal comes from the
+    // upstream (the vLLM 400) — same family as C1.
+    overflowEndpoints = new Set(["c0"]);
+
+    const r = await postMessage({ model: "claude-haiku-4-5", content: BIG, machine: SEAT });
+
+    expect(r.status).toBe(200);
+    const text = await responseText(r);
+    // THE PIN: admitted — the machine's own nominal is in the census.
+    expect(text).not.toContain("exceeds every declared context window");
+    expect(markerLog.some((l) => l.includes("[ContextAdmission] REFUSE"))).toBe(false);
+    // …and the jump really happened (the census weighing the sonnet path
+    // is what let the request reach it).
+    expect(markerLog.some((l) => l.includes("ROLE-JUMP sonnet"))).toBe(true);
+    expect(calls.c0).toBe(1); // the haiku nominal paid exactly once, refused on size
+    expect(calls.cs).toBe(1); // the jump's first servable step served it
+    expect(calls.cd).toBe(0); // the narrower rungs are never paid
+    expect(calls.own).toBe(0); // the seat's own nominal is a CENSUS window here
+  }, 30_000);
+
+  test("C3b: the same seat, WITHOUT its own nominal — the census refuses at the fleet's window", async () => {
+    // The witness: same request, same seat, no override. The census weighs
+    // the fleet's sonnet path only (400k) ⇒ 500k is over it ⇒ the refusal
+    // comes back at admission and nothing is paid. This is what the pin above
+    // would degenerate into if the machine's own nominal were not weighed.
+    await spin(MAP, {
+      CLAUDISH_FAILOVER_HAIKU: HAIKU_CASCADE,
+      CLAUDISH_FAILOVER_SONNET: "cs-ep@fake-cs",
+      CLAUDISH_FAILOVER_ACTIVE: "haiku,sonnet",
+    });
+    overflowEndpoints = new Set(["c0"]);
+
+    const r = await postMessage({ model: "claude-haiku-4-5", content: BIG, machine: SEAT });
+
+    expect(r.status).toBe(200);
+    const text = await responseText(r);
+    expect(text).toContain("exceeds every declared context window");
+    expect(text).toContain("400000"); // the fleet's largest declared window
+    expect(calls.c0).toBe(0); // not one round-trip, on any candidate
+    expect(calls.cs).toBe(0);
+    expect(calls.own).toBe(0);
     expect(markerLog.some((l) => l.includes("[ContextAdmission] REFUSE"))).toBe(true);
     expect(markerLog.some((l) => l.includes("ROLE-JUMP sonnet"))).toBe(false);
   }, 30_000);

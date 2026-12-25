@@ -168,7 +168,7 @@ import {
 // #291 / #1057 — /health publishes the verdict of an ACTUAL write+unlink into
 // CLAUDISH_CAPTURE_DIR (async-refreshed cache, never a sync write here).
 import { captureBindWriteVerdict } from "./handlers/shared/capture-bind-probe.js";
-import { isClientGoneResponse } from "./handlers/shared/client-gone.js";
+import { buildClientGoneResponse, isClientGoneResponse } from "./handlers/shared/client-gone.js";
 // #565 (port-map row 1) — the admission census and the recoverable-turn
 // constructors its refusal answers with. See handlers/shared/context-overflow.ts.
 import {
@@ -200,6 +200,8 @@ import { resolveInboundKeys } from "./handlers/shared/inbound-keys.js";
 // (proxy-auth + relay); this grain wires the RESOLUTION half that refuses a
 // keyless request landing anywhere but the native passthrough.
 import { isKeylessExempt, keylessRefusalMessage } from "./handlers/shared/keyless-exempt.js";
+import { acquireLastStepCapSlot, readLastStepCap } from "./handlers/shared/last-step-rate-cap.js";
+import { isLivenessProbe } from "./handlers/shared/liveness-probe.js";
 import { type NativePoolScope, setNativePoolScope } from "./handlers/shared/native-account-swap.js";
 import {
   guardInboundNativeForward,
@@ -868,8 +870,12 @@ export async function createProxyServer(
   // Resolved BEFORE the handlers are built: NativeHandler needs the accepted
   // proxy keys to swap a cluster-key client credential for the stored
   // Anthropic one (#282/#296/#305 — same wiring as the fork, #641 étape 3).
+  // `||`, not `??` (#310 review): compose injects CLAUDISH_PROXY_KEY as
+  // `${VAR:-}`, so an unset key arrives as "" — `??` would keep "" as the
+  // resolved key (and "" matches nothing) instead of falling back to the
+  // config snapshot's key. Same shape as main (`|| loadedConfig.proxyKey`).
   const proxyKeys = resolveProxyKeys(
-    process.env.CLAUDISH_PROXY_KEY ?? configSnapshot?.proxyKey,
+    process.env.CLAUDISH_PROXY_KEY || configSnapshot?.proxyKey,
     process.env.CLAUDISH_PROXY_KEY_PREVIOUS
   );
   // #439 — while a rotation window is open, count per-bucket hits of the
@@ -2809,6 +2815,94 @@ export async function createProxyServer(
       if (budgetSynthResponse) {
         response = budgetSynthResponse;
       } else {
+        // ── #1505 — the LAST-step throughput cap (DISARMED by default) ──────
+        // A walled cascade lands every request of the wall on its last step
+        // (measured 06/12: ×4.5–×6 arrivals on `ds@deepseek-flash` the moment
+        // the z.ai nominal walled, because PAYG released the GLM latency the
+        // agent loops were bound by). With a cap armed for this role's last
+        // step, the attempt reserves a slot at the configured rate and waits
+        // for it — bounded, abort-aware, BEFORE any upstream call (nothing
+        // client-visible was emitted; the first-event watchdog starts with the
+        // response). Unset ⇒ `readLastStepCap` returns null on the kill-switch
+        // read alone: no added routing decision, no added bytes.
+        //
+        // v15 port: the attempt's concrete is `serveModel` — this base's own
+        // swap seam, the two forms main's `attemptConcreteNow` collapsed — and
+        // the wait OPENS the serve branch, ahead of the #747 note that mutates
+        // the body, the #654 commit and both ledgers: main's order, kept.
+        const lastCap =
+          role != null && rule != null && stepIndex >= 0 && stepIndex === rule.steps.length - 1
+            ? readLastStepCap(role, serveModel, stepIndex, rule.steps.length)
+            : null;
+        // #1239 / #1535 — a probe forgoes EVERY wait, this one included. A probe
+        // carries its own bound (90 s for the watchdog, 10 s / 30 s for the
+        // relay's deep probe), and against a last step saturated past its bound
+        // it would wait out its deadline inside the cap's hold, or read the
+        // cap's 529 as a hang — a healthy hub read as dead, and the sidecar
+        // stuck AUTONOMOUS. So a probe is served UNCAPPED — no slot reserved, no
+        // bound 529 — and the skip is countable. The rule is per request: every
+        // other request in the same minute keeps the full cap.
+        //
+        // This base's probe reader is `handlers/shared/liveness-probe.ts` (the
+        // #1239 leaf, re-ported with this fix). Only the cap waits on it here:
+        // the overload patience, the recovery walk and the transports' 429
+        // ladder are not on this base, so no other wait has a probe branch yet.
+        const probeRequest = lastCap != null && isLivenessProbe(c);
+        if (probeRequest) {
+          log(
+            `[Failover] LAST-CAP ${role}[${stepIndex}] (${serveModel}) skipped — liveness probe (#1505)`,
+            true // forceConsole — operational event, countable marker
+          );
+        }
+        if (lastCap && !probeRequest) {
+          const slot = await acquireLastStepCapSlot(lastCap, syncClientAbortSignal(c, body));
+          if (slot.outcome === "aborted") {
+            // #1209 class: a departed client's answer is a NON-state — the
+            // marked turn (shared/client-gone.ts), which the loop's
+            // isClientGoneResponse guard returns before any bookkeeping.
+            log(
+              `[Failover] LAST-CAP ${role}[${stepIndex}] (${serveModel}) — client left ${slot.waitedMs}ms into the wait, slot released, no upstream call (#1505)`,
+              true // forceConsole — operational event, countable marker
+            );
+            return buildClientGoneResponse(requestedModel);
+          }
+          if (slot.outcome === "bound") {
+            // Past the bound the request is answered with the labelled 529
+            // overload form — on main the one the #1477 patience answers
+            // with (that patience is not on this base; the form is). The
+            // wording names the CAP, never a quota (isQuotaExhaustion must
+            // not match it — pinned by the route test), and the step keeps
+            // its health: no markStepFailed, no wall, no arm — the throttle
+            // is OURS, not the step's.
+            log(
+              `[Failover] LAST-CAP ${role}[${stepIndex}] (${serveModel}) would wait ${slot.requiredWaitMs}ms > bound ${lastCap.maxWaitMs}ms at ${lastCap.rpm}/min — answering 529 (#1505)`,
+              true // forceConsole — operational event, countable marker
+            );
+            return new Response(
+              JSON.stringify(
+                wrapAnthropicError(
+                  529,
+                  `Cascade ${role} last step ${serveModel} is throughput-capped at ${lastCap.rpm} req/min — its slot is ${slot.requiredWaitMs}ms out, past the ${lastCap.maxWaitMs}ms bound; retry shortly (#1505)`,
+                  "overloaded_error"
+                )
+              ),
+              {
+                status: 529,
+                headers: {
+                  "Content-Type": "application/json",
+                  "Retry-After": "5",
+                  "x-claudish-last-cap": `${serveModel}; rpm=${lastCap.rpm}; bound=${lastCap.maxWaitMs}ms; wait=${slot.requiredWaitMs}ms`,
+                },
+              }
+            );
+          }
+          if (slot.waitedMs > 0) {
+            log(
+              `[Failover] LAST-CAP ${role}[${stepIndex}] (${serveModel}) waited ${slot.waitedMs}ms at ${lastCap.rpm}/min — serving (#1505)`,
+              true // forceConsole — operational event, countable marker
+            );
+          }
+        }
         if (servingNote) appendSystemNote(body, servingNote);
         if (budgetDecision) releaseBudget = budgetDecision.commit();
         // Upstream v15: a `claude@<id>` target reaches the native passthrough
