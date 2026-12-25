@@ -303,6 +303,32 @@ describe("#1993 — response_format reaches a custom endpoint on the OpenAI wire
     }
   }, 30_000);
 
+  // #1999: the hub answered free text on 3/3 calls of this shape. This pins
+  // what leaves the proxy for it, so the layer is named on a fact.
+  test("tools + tool_choice none + response_format: all three reach the engine", async () => {
+    await spinEngine();
+    const parameters = {
+      type: "object",
+      properties: { city: { type: "string" } },
+      required: ["city"],
+    };
+    const tools = [
+      { type: "function", function: { name: "get_weather", description: "weather", parameters } },
+    ];
+    for (const stream of [true, false]) {
+      const { body } = await wireFor({
+        stream,
+        tools,
+        tool_choice: "none",
+        response_format: SCHEMA_FORMAT,
+      });
+      expect(body.response_format).toEqual(SCHEMA_FORMAT);
+      expect(body.tool_choice).toBe("none");
+      expect(body.tools).toEqual(tools);
+    }
+    expect(formatLines()).toEqual([]);
+  }, 30_000);
+
   test("a litellm endpoint is on the lane too", async () => {
     await spin({
       "rf-ll": {
@@ -357,7 +383,13 @@ describe("#1993 — response_format reaches a custom endpoint on the OpenAI wire
       expect(raw).toBe(baseline);
       expect(formatLines().length).toBe(1);
       expect(formatLines()[0]).toContain("response_format dropped");
+      // #1999: the line names the JS type of the value, never its content.
+      expect(formatLines()[0]).toContain(`(got ${typeof bad})`);
     }
+    consoleLines = [];
+    await wireFor({ response_format: { type: "client-text-7f3a" } });
+    expect(formatLines().length).toBe(1);
+    expect(formatLines()[0]).not.toContain("client-text-7f3a");
   }, 30_000);
 
   test("absent or null: nothing written, nothing logged", async () => {
@@ -382,6 +414,8 @@ describe("#1993 — every other serving lane: not sent, and said", () => {
     expect(formatLines().length).toBe(1);
     expect(formatLines()[0]).toContain("response_format not sent");
     expect(formatLines()[0]).toContain("wire anthropic-sse");
+    // #1999: one line per attempt, so it must not read as the request's outcome.
+    expect(formatLines()[0]).toContain("this attempt goes without it");
   }, 30_000);
 
   test("a BUILT-IN openai-sse provider is not a custom endpoint: same bytes as without the field", async () => {
