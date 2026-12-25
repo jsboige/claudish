@@ -85,10 +85,15 @@
 # DRY RUN before installing (Register-ScheduledTask has no -WhatIf):
 #   powershell -ExecutionPolicy Bypass -File <this file> -ClaudishHome $env:TEMP\fe-dry
 # then inspect %TEMP%\fe-dry\failover-events.log + -state.json — the values
-# are the ones the task will write, from the same code path. Only then:
-#   schtasks /create /tn "ClaudishFailoverEvents" /tr "powershell -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File D:\Dev\claudish\scripts\failover-events-collect.ps1" /sc minute /mo 15 /ru SYSTEM /rl HIGHEST /f
+# are the ones the task will write, from the same code path. Only then, as the
+# logged-on operator, no elevation (docker answers that account):
+#   schtasks /create /tn "ClaudishFailoverEvents" /tr "powershell.exe -NoProfile -ExecutionPolicy Bypass -File D:\Dev\claudish\scripts\failover-events-collect.ps1" /sc minute /mo 15 /rl LIMITED /f
+#   powershell.exe -NoProfile -ExecutionPolicy Bypass -File D:\Dev\claudish\scripts\Set-HiddenTaskLauncher.ps1 -TaskName ClaudishFailoverEvents -LauncherDir C:\Users\<op>\.claudish -DryRun
+# (then the second line again without -DryRun, which hides the console window),
 # and verify by RE-READING the registered task (not by trusting the create):
 #   schtasks /query /tn "ClaudishFailoverEvents" /v /fo list
+# An existing SYSTEM registration is removed first, from an elevated shell:
+#   schtasks /delete /tn "ClaudishFailoverEvents" /f
 # On a machine whose operator is not `jsboi`, append
 #   -ClaudishHome C:\Users\<op>\.claudish  (and -HealthUrl when not :3000)
 #
