@@ -2,7 +2,12 @@
 # The saturation organ (#1887) takes the same recipe on its own interval:
 #   -Script D:\dev\claudish\scripts\lane-saturation.py -TaskName ClaudishLaneSaturation
 #   -EveryMinutes 10 -AtMinute 8
-# Run -WhatIf before registering either.
+# A script that needs options takes them as one string, written after its path
+# exactly as given (#1769, docs/reference/traffic-analysis.md):
+#   -ScriptArguments:'--db D:\store.sqlite --dir "D:\a folder" --retain-days 90'
+# Keep the colon: under pwsh -File, a separate value that starts with -- is read
+# as a parameter name and the run stops on "missing argument".
+# Run -WhatIf before registering any of them.
 [CmdletBinding(SupportsShouldProcess=$true)]
 param(
     [string]$Python = 'C:\Users\jsboi\AppData\Local\Microsoft\WindowsApps\PythonSoftwareFoundation.Python.3.13_qbz5n2kfra8p0\python.exe',
@@ -11,7 +16,9 @@ param(
     [ValidateRange(1, 1440)][int]$EveryMinutes = 60,
     [ValidateRange(0, 59)][int]$AtMinute = 23,
     # Empty = <profile>\.claudish\<script name>\<task name>.vbs, one launcher per task.
-    [string]$Launcher = ''
+    [string]$Launcher = '',
+    # Empty = the script runs bare. Printable ASCII only: the launcher refuses the rest.
+    [string]$ScriptArguments = ''
 )
 $ErrorActionPreference = 'Stop'
 $now = Get-Date
@@ -22,6 +29,7 @@ if (-not $Launcher) {
     $Launcher = Join-Path $env:USERPROFILE ".claudish\$folder\$TaskName.vbs"
 }
 $arguments = '"' + $Script + '"'
+if ($ScriptArguments) { $arguments += ' ' + $ScriptArguments }
 $taskArguments = '//B //Nologo "' + $Launcher + '"'
 Write-Output "Task: $TaskName"
 Write-Output "User: $env:USERDOMAIN\$env:USERNAME (Limited)"

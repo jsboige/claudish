@@ -83,6 +83,35 @@ Describe 'register-lane-board-task (#1887)' {
         Get-Content -LiteralPath $vbs -Raw | Should -BeLike '*lane-board.py*'
     }
 
+    It 'leaves the command as it was when no script argument is given' {
+        $out = @(& $script:Recipe -Script 'D:\job.py' -WhatIf)
+        Get-Line $out 'Launcher Arguments' | Should -Be '"D:\job.py"'
+    }
+
+    It 'writes the script arguments after the script, as given, into the launcher' {
+        $vbs = Join-Path $TestDrive 'job\ClaudishJob.vbs'
+        $extra = '--db D:\s.sqlite --dir "D:\a folder" --retain-days 90'
+        $out = @(& $script:Recipe -Python 'C:\py\python.exe' -Script 'D:\job.py' -TaskName 'ClaudishJob' -ScriptArguments $extra -Launcher $vbs -Confirm:$false)
+        Get-Line $out 'Launcher Arguments' | Should -Be ('"D:\job.py" ' + $extra)
+        # The launcher splits the command over several lines and doubles its quotes
+        # for VBScript. Put the pieces back together and read what will run.
+        $text = Get-Content -LiteralPath $vbs -Raw
+        $block = [regex]::Match($text, '(?s)\ncommand = (.*?)\nOn Error Resume Next').Groups[1].Value
+        $pieces = @([regex]::Matches($block, '"((?:[^"]|"")*)"') |
+            ForEach-Object { $_.Groups[1].Value.Replace('""', '"') })
+        $pieces.Count | Should -BeGreaterThan 0
+        ($pieces -join '') | Should -Be ('"C:\py\python.exe" "D:\job.py" ' + $extra)
+    }
+
+    It 'binds the documented colon form from a -File command line' {
+        # A child process has no recorder: -WhatIf is what keeps this run dry.
+        $exe = (Get-Process -Id $PID).Path
+        $vbs = Join-Path $TestDrive 'never\Never.vbs'
+        $out = @(& $exe -NoProfile -ExecutionPolicy Bypass -File $script:Recipe -Script 'D:\job.py' -TaskName 'ClaudishNeverRegistered' -Launcher $vbs '-ScriptArguments:--db D:\s.sqlite --retain-days 90' -WhatIf)
+        Get-Line $out 'Launcher Arguments' | Should -Be '"D:\job.py" --db D:\s.sqlite --retain-days 90'
+        Test-Path -LiteralPath $vbs | Should -BeFalse
+    }
+
     It 'refuses an interval or a minute outside the clock' {
         { & $script:Recipe -EveryMinutes 0 -WhatIf } | Should -Throw
         { & $script:Recipe -AtMinute 60 -WhatIf } | Should -Throw

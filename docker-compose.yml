@@ -527,6 +527,11 @@ services:
       - CLAUDISH_NATIVE_PIN_AUTO_INTERVAL_MS=${CLAUDISH_NATIVE_PIN_AUTO_INTERVAL_MS:-}
       # Routing, catalog & capability vocabulary (#83 gate, default off).
       - CLAUDISH_DEFAULT_PROVIDER=${CLAUDISH_DEFAULT_PROVIDER:-}
+      # #1982 — plain route (FallbackHandler): how long a preference for a
+      # candidate other than the first survives (ms) before the first candidate
+      # is tried again. Default 600000; 0 = today's behaviour (the preference
+      # never expires). Read per request.
+      - CLAUDISH_ROUTE_PRIMARY_RETRY_MS=${CLAUDISH_ROUTE_PRIMARY_RETRY_MS:-}
       - CLAUDISH_CATALOG_URL=${CLAUDISH_CATALOG_URL:-}
       - CLAUDISH_CAPABILITY_VOCAB=${CLAUDISH_CAPABILITY_VOCAB:-}
       - CLAUDISH_CAPABILITY_QUERY_MAX_ASKS=${CLAUDISH_CAPABILITY_QUERY_MAX_ASKS:-}

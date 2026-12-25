@@ -38,7 +38,11 @@ import { filterIdentity } from "./shared/openai-compat.js";
 import { stripReasoningContent } from "./shared/format/openai-messages.js";
 import { countReplayedReasoningItems } from "../adapters/codex-api-format.js";
 import { resolveInlineSystemMessages } from "./shared/format/inline-system.js";
-import { CLIENT_CHAT_TEMPLATE_REASONING_EFFORT_CONTEXT_KEY } from "./shared/format/openai-request-to-anthropic.js";
+import {
+  CLIENT_CHAT_TEMPLATE_REASONING_EFFORT_CONTEXT_KEY,
+  CLIENT_RESPONSE_FORMAT_CONTEXT_KEY,
+  responseFormatNotSentLine,
+} from "./shared/format/openai-request-to-anthropic.js";
 import { createStreamingResponseHandler } from "./shared/stream-parsers/openai-sse.js";
 import { createResponsesStreamHandler } from "./shared/stream-parsers/openai-responses-sse.js";
 import { createAnthropicPassthroughStream } from "./shared/stream-parsers/anthropic-sse.js";
@@ -446,6 +450,9 @@ export interface ComposedHandlerOptions {
    * already encoded the off-switch keeps full ownership (#783 AC3c), and the
    * skips are #783's too (`omitReasoningContent` and friends). Independent of
    * `effortTarget`: arming one never implies the other.
+   *
+   * The same presence marks the lane that takes the client's `response_format`
+   * (#1993, step 5a-quater).
    */
   reasoningEffortKnob?: { thinkingOff?: string };
 }
@@ -1251,6 +1258,25 @@ export class ComposedHandler implements ModelHandler {
             );
           }
         }
+      }
+    }
+
+    // 5a-quater. #1993 — the client's `response_format`, carried like #1872's
+    // depth knob: the /v1/chat/completions route puts it in the Context, and it
+    // is written here verbatim on the OpenAI wire of a custom endpoint (the
+    // `reasoningEffortKnob` object is that lane's marker). Any other lane does
+    // not receive it and says so on the console: a dropped format answers free
+    // text with a 200, which the client cannot tell from disobedience. Judged
+    // per handler, so a cascade step onto another wire carries nothing.
+    const clientResponseFormat = (c as { get?: (key: string) => unknown })?.get?.(
+      CLIENT_RESPONSE_FORMAT_CONTEXT_KEY
+    );
+    if (clientResponseFormat !== undefined) {
+      const wire = this.resolveStreamFormat();
+      if (this.options.reasoningEffortKnob !== undefined && wire === "openai-sse") {
+        (requestPayload as { response_format?: unknown }).response_format = clientResponseFormat;
+      } else {
+        log(responseFormatNotSentLine(this.provider.displayName, wire), true);
       }
     }
     const toolNameMap = adapter.getToolNameMap();

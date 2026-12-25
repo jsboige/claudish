@@ -211,6 +211,24 @@ class ExportPins(unittest.TestCase):
         self.assertEqual(lane["by_provider"]["unknown"], {"requests": 1, "input_tokens": None, "output_tokens": None})
         self.assertEqual(lane["by_model"]["null"], {"requests": 1, "input_tokens": None, "output_tokens": None})
 
+    def test_an_idle_lane_of_a_read_machine_has_zero_tokens_and_a_blind_one_unknown(self):
+        # m-a has a line in the 2 h window and m-b has none: fleet declared or not.
+        rows = [
+            ledger_line("2026-12-06T16:10:00.000Z", 0),
+            ledger_line("2026-12-06T22:10:00.000Z", 1, workspace="busy", cwd_tail="busy"),
+            ledger_line("2026-12-06T16:11:00.000Z", 2, machine="m-b", workspace="ws-b", cwd_tail="ws-b"),
+        ]
+        for fleet in (("m-a", "m-b"), ()):
+            self.store.close()
+            if os.path.exists(self.db):
+                os.unlink(self.db)
+            self.store = store_mod.UsageStore(self.db)
+            self.ingest(rows, fleet=fleet)
+            payload = self.build()
+            idle, blind = payload["lanes"]["m-a:ws-a"]["w2h"], payload["lanes"]["m-b:ws-b"]["w2h"]
+            self.assertEqual((idle["requests"], idle["input_tokens"], idle["output_tokens"]), (0, 0, 0), fleet)
+            self.assertEqual((blind["requests"], blind["input_tokens"], blind["output_tokens"]), (0, None, None), fleet)
+
     def test_cli_writes_complete_json_and_reports_lane_count(self):
         self.ingest([ledger_line("2026-12-06T22:10:00.000Z", 0)])
         expected = self.build()
@@ -295,8 +313,8 @@ class SessionMapPins(unittest.TestCase):
         self.assertEqual((second["errors"], second["last_request_utc"]), (0, "2026-12-06T22:50:00.000Z"))
         self.assertEqual(second["by_provider"], {"Mistral": {"requests": 1, "input_tokens": 30, "output_tokens": 40}})
         self.assertEqual(second["by_model"], {"zai-glm-5-3": {"requests": 1, "input_tokens": 30, "output_tokens": 40}})
-        self.assertEqual(payload["session_map"],
-                         {"status": "read", "sessions": 2, "named_requests": 2, "not_respelled": []})
+        self.assertEqual(payload["session_map"], {"status": "read", "sessions": 2, "declared_seats": 0,
+                                                  "named_requests": 2, "not_respelled": []})
         self.assertEqual(payload["known_biases"], list(export.KNOWN_BIASES) + [export.SESSION_BIAS])
 
     def test_what_the_map_cannot_name_stays_as_it_was(self):
@@ -392,6 +410,54 @@ class SessionMapPins(unittest.TestCase):
             self.assertEqual(payload.pop("session_map"), {"status": status})
             self.assertIn(path, err)
             self.assertEqual(payload, plain)
+
+    def declare(self, *seats):
+        """The seat registry lane-board.py reads, one level above the map's directory."""
+        Path(self.tmp, "cron-declared.json").write_text(
+            json.dumps({"schema": "cron-declared/1", "seats": {seat: {} for seat in seats}}), encoding="utf-8")
+
+    def write_hub_map(self, content):
+        folder = os.path.join(self.tmp, "lane-board")
+        os.makedirs(folder, exist_ok=True)
+        path = os.path.join(folder, "session-map.json")
+        Path(path).write_text(json.dumps(content), encoding="utf-8")
+        return path
+
+    def test_a_scratch_folder_of_a_declared_seat_counts_on_the_seat(self):
+        # A session of a seat works in <seat>/.tmp/<name>: the ledger writes the
+        # leaf, which no worktree pattern matches.
+        self.ingest([
+            self.unnamed("2026-12-06T22:00:00.000Z", 0, "aaaaaaaa", "31809-pymc"),
+            self.unnamed("2026-12-06T22:01:00.000Z", 1, "aaaaaaaa", "c97", status="broken"),
+            self.unnamed("2026-12-06T22:02:00.000Z", 2, "aaaaaaaa", "coursia-2"),
+            # The folder is itself a declared seat: the request stays there.
+            self.unnamed("2026-12-06T22:03:00.000Z", 3, "aaaaaaaa", "roo-extensions"),
+            # A stated workspace is never moved.
+            ledger_line("2026-12-06T22:04:00.000Z", 4, workspace="notes", session8="aaaaaaaa"),
+            # The map names a lane that is no seat: the folder stays.
+            self.unnamed("2026-12-06T22:05:00.000Z", 5, "bbbbbbbb", "scratch"),
+            # The seat of another machine is not a seat here.
+            self.unnamed("2026-12-06T22:06:00.000Z", 6, "cccccccc", "py_34279"),
+        ])
+        self.declare("m-a:CoursIA-2", "m-a:roo-extensions", "m-b:vllm")
+        path = self.write_hub_map({"m-a:aaaaaaaa": {"workspace": "CoursIA-2"}, "m-a:bbbbbbbb": {"workspace": "Elsewhere"},
+                                   "m-a:cccccccc": {"workspace": "vllm"}})
+        payload, _err = self.build_with(path)
+        self.assertEqual(self.counts(payload), {"m-a:CoursIA-2": 3, "m-a:roo-extensions": 1, "m-a:notes": 1,
+                                                "m-a:scratch": 1, "m-a:py_34279": 1})
+        seat = payload["lanes"]["m-a:CoursIA-2"]["w2h"]
+        self.assertEqual((seat["errors"], seat["last_request_utc"], seat["input_tokens"], seat["output_tokens"]),
+                         (1, "2026-12-06T22:02:00.000Z", 30, 60))
+        self.assertEqual(payload["session_map"]["named_requests"], 3)
+
+    def test_without_the_seat_registry_a_folder_keeps_its_name(self):
+        self.ingest([self.unnamed("2026-12-06T22:00:00.000Z", 0, "aaaaaaaa", "31809-pymc")])
+        path = self.write_hub_map({"m-a:aaaaaaaa": {"workspace": "CoursIA-2"}})
+        for registry in (None, "{not json", json.dumps({"schema": "other", "seats": {"m-a:CoursIA-2": {}}})):
+            if registry is not None:
+                Path(self.tmp, "cron-declared.json").write_text(registry, encoding="utf-8")
+            payload, _err = self.build_with(path)
+            self.assertEqual(self.counts(payload), {"m-a:31809-pymc": 1}, registry)
 
     def test_cli_takes_the_map(self):
         self.ingest([self.unnamed("2026-12-06T22:00:00.000Z", 0, "aaaaaaaa")])

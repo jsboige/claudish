@@ -8,9 +8,10 @@ UTC windows (2 h, 6 h, 24 h) are exported per machine:workspace.  `w2h`, `w6h`,
 same dictionaries under the merged CoursIA consumer's names, not a second read.
 
 Every window carries the store's coverage, including parse errors and declared
-BLIND machines.  A lane with no request in an otherwise read window has 0
-requests and null tokens.  If the whole window has no line, lanes are omitted
-and coverage says so: an empty lane map is not a claim of zero fleet traffic.
+BLIND machines.  A lane with no request has 0 requests, and 0 tokens when its
+machine has a line in the window; otherwise its tokens are null.  If the whole
+window has no line, lanes are omitted and coverage says so: an empty lane map is
+not a claim of zero fleet traffic.
 
 A lane label is the store's normalised `machine:workspace`, so the last-request
 stamp is read through the same normalisation: an unattributed workspace
@@ -27,9 +28,12 @@ Only hub-traffic-hourly.py declares roots, right after its own ingestion pass.
 
 `--session-map` is optional: the hub session map lane-board.py writes
 (`machine:session8` -> workspace).  With it, a `(worktree)` or `(unknown)`
-request takes its session's lane, and a lowercase lane (the ledger lowercases
-`cwd_tail`) takes the map's spelling unless that would merge two lanes.  An
-absent or unreadable map is said (`session_map`, stderr) and changes no lane.
+request takes its session's lane; a request named only by its folder takes it
+when that lane is a declared seat (`cron-declared.json`, one level above the
+map's directory) and the folder is not itself one; and a lowercase lane (the
+ledger lowercases `cwd_tail`) takes the map's spelling unless that would merge
+two lanes.  A stated workspace header is never moved.  An absent or unreadable
+map is said (`session_map`, stderr) and changes no lane.
 
 Run:
   python scripts/hub-traffic-export.py --db <store> --out <path> [--session-map <json>]
@@ -70,7 +74,8 @@ KNOWN_BIASES = (
     "Only finished attempts present in the usage store are counted; a line the ledger writer dropped is absent.",
     "A machine whose ledger root is not ingested, or whose proxy does not write the ledger, is BLIND, not idle.",
     "A window without a store line has no lane entries: this is unknown traffic, never a fleet-wide zero.",
-    "For a lane with no request in a read window, requests is 0 and token totals are null (unknown), not 0.",
+    "A lane with no request has 0 requests and 0 tokens when its machine has a line in the window; otherwise"
+    " its token totals are null (unknown), not 0.",
     "Input tokens exclude cache_read and cache_create; see the #1698 coherent usage rule.",
     "The native wire can lose the cache split and a parser seed can publish in=100/out=1 when upstream sent no usage.",
     "Provider and model dimensions use the store's normalised provider_family and the concrete model_served; null is kept as null.",
@@ -85,8 +90,9 @@ KNOWN_BIASES = (
 NO_FLEET_REASON = ("not measured: the store declares no fleet"
                    " (usage_store.py ingest --fleet lists its machines)")
 SESSION_BIAS = ("With a session map, a request the store labels (worktree) or (unknown) takes the workspace the map"
-                " gives its machine:session8, and a lowercase lane takes the map's spelling unless that spelling"
-                " is already another lane.")
+                " gives its machine:session8; a request named only by its folder takes it when the map gives a"
+                " declared seat (cron-declared.json) and the folder is not itself one; a lowercase lane takes the"
+                " map's spelling unless that spelling is already another lane.")
 
 
 def _hour(moment):
@@ -197,6 +203,28 @@ def _coverage_with_blind(coverage):
     return marked
 
 
+def _stated(workspace):
+    """True when the line carried a workspace of its own (usage_dims.workspace's rule)."""
+    return isinstance(workspace, str) and bool(workspace.strip())
+
+
+def _declared_seats(map_path):
+    """{(machine, lowercased name)} of the seat registry lane-board.py reads.
+
+    It sits one level above the map's directory (`~/.claudish/cron-declared.json`
+    for `~/.claudish/lane-board/session-map.json`).  Unreadable: no seat, so no
+    folder-named request moves.
+    """
+    try:
+        declared = json.loads((map_path.parent.parent / "cron-declared.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return set()
+    seats = declared.get("seats") if isinstance(declared, dict) else None
+    if not isinstance(seats, dict) or declared.get("schema") != "cron-declared/1":
+        return set()
+    return {(machine, name.lower()) for machine, _, name in (seat.partition(":") for seat in seats) if name}
+
+
 def _session_lanes(db, path, since, until):
     """(report, label) for the optional hub session map (#1769).
 
@@ -215,6 +243,7 @@ def _session_lanes(db, path, since, until):
               % (path, "absent" if status == "absent" else "unreadable or names no session"), file=sys.stderr)
         return {"status": status}, None
     board, dims = verdict.lane_board, usage_store._dims()
+    seats = _declared_seats(path)
 
     def mapped(machine, session):
         stated = sessions.get("%s:%s" % (machine, session), {}).get("workspace")
@@ -239,27 +268,44 @@ def _session_lanes(db, path, since, until):
     conn = usage_query._open(str(db))
     try:
         fold = usage_store.meta_get(conn, "fold", {})
-        seen = [("(none)" if machine is None else machine, dims.workspace(ws_raw, cwd_tail, fold), session, n)
+        seen = [("(none)" if machine is None else machine, dims.workspace(ws_raw, cwd_tail, fold),
+                 _stated(ws_raw), session, n)
                 for machine, ws_raw, cwd_tail, session, n in conn.execute(
                     'SELECT "machine", "workspace", "cwd_tail", "session8", COUNT(*) FROM requests'
                     ' WHERE "ts_hour" >= ? AND "ts_hour" < ? GROUP BY 1, 2, 3, 4', (since, until))]
     finally:
         conn.close()
-    present = {(machine, workspace) for machine, workspace, _session, _n in seen}
+    present = {(machine, workspace) for machine, workspace, _stated_ws, _session, _n in seen}
     unnamed = (dims.WORKTREE_CLASS, dims.NO_WORKSPACE)
     clashes = {(machine, ws) for machine, ws in present if ws in proper and (machine, proper[ws]) in present}
 
-    def label(machine, workspace, session):
-        if workspace in unnamed:
-            name = mapped(machine, session)
-            workspace = proper.get(name, name) if name else workspace
-        elif (machine, workspace) not in clashes:
+    def named(machine, workspace, stated, session):
+        """The lane the map gives a request, or None when it keeps what the store says.
+
+        An unnamed request takes its session's lane.  A folder-named one (no
+        workspace header: a scratch folder under a seat) takes it only when that
+        lane is a declared seat and the folder is neither a seat itself nor a
+        fold the operator declared.
+        """
+        if workspace not in unnamed and (stated or workspace.endswith("(wt)")
+                                         or (machine, workspace.lower()) in seats):
+            return None
+        name = mapped(machine, session)
+        if name and (workspace in unnamed or (machine, name.lower()) in seats):
+            return proper.get(name, name)
+        return None
+
+    def label(machine, workspace, stated, session):
+        name = named(machine, workspace, stated, session)
+        if name:
+            workspace = name
+        elif workspace not in unnamed and (machine, workspace) not in clashes:
             workspace = proper.get(workspace, workspace)
         return "%s:%s" % (machine, workspace)
 
-    report = {"status": "read", "sessions": len(sessions),
-              "named_requests": sum(n for machine, ws, session, n in seen
-                                    if ws in unnamed and mapped(machine, session)),
+    report = {"status": "read", "sessions": len(sessions), "declared_seats": len(seats),
+              "named_requests": sum(n for machine, ws, stated, session, n in seen
+                                    if named(machine, ws, stated, session)),
               "not_respelled": sorted("%s:%s" % key for key in clashes)}
     return report, label
 
@@ -281,7 +327,7 @@ def _window_by_label(db, since, until, label):
                 ' "status", COUNT(*), SUM("in"), SUM("out"), MAX("ts") FROM requests'
                 ' WHERE "ts_hour" >= ? AND "ts_hour" < ? GROUP BY 1, 2, 3, 4, 5, 6, 7, 8', (since, until)):
             lane = label("(none)" if machine is None else machine,
-                         dims.workspace(ws_raw, cwd_tail, fold), session)
+                         dims.workspace(ws_raw, cwd_tail, fold), _stated(ws_raw), session)
             grouped.append({"dims": {"machine_ws": lane, "model": model,
                                      "provider": dims.provider_family(provider, model, parser)},
                             "n": n, "in": n_in, "out": n_out})
@@ -356,6 +402,13 @@ def build_payload(db, now=None, live_roots=(), session_map=None):
                 payload["lanes"][lane] = {"windows": {}}
             payload["lanes"][lane][short] = item
             payload["lanes"][lane]["windows"][consumer] = item
+        # A lane with no request, on a machine that has a line in this window, has
+        # used no token.  Without such a line its zero is not a measurement and the
+        # totals stay null.
+        read_machines = {lane.split(":", 1)[0] for lane in window_lanes}
+        for lane, known in payload["lanes"].items():
+            if lane not in window_lanes and lane.split(":", 1)[0] in read_machines:
+                known[short]["input_tokens"] = known[short]["output_tokens"] = 0
         if not window_lanes:
             continue
 

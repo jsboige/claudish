@@ -246,6 +246,24 @@ session, 24 h against its own 24 h before: compactions per 100 main-thread reque
 (`scripts/compaction-census.py --per-session`), cache-read share, turns ending without a tool
 call (`scripts/turn-end-census.py`), plus the `[ReasoningTrim]` lines. The session, the request
 floor and the stop conditions are written in #1955, before the measure.
+**The two ledger-readable figures have their own instrument**: `scripts/trim-trial-census.py`
+reads the hub's usage ledger (one file per UTC day, instead of the capture corpus's 313 905
+files) for ONE session and prints the request counts, the served concretes, the cache-read
+share, the ended turns and the floor. Two figures it does NOT answer, and says so: the
+condensations (no request body in the ledger — `compaction-census.py` on the corpus) and the
+FULL session id (the ledger publishes 8 chars; the switch compares the full id exactly, so a
+pasted `session8` scopes NOTHING and the trial would measure an unscoped run).
+Three reading rules the trial depends on, each printed in the instrument's own output: the
+**denominator is the PROVEN main thread** (`subagent: false`; the ledger's `true` and its `null`
+= "no proof, never guessed" are counted beside it, never inside the floor — a null is not a main
+turn); a **missing input counter leaves the share** (a null is unknown, not 0, and a share over
+nothing prints `n/a` / JSON null); and a **day of the window with no file is named**, an
+unreadable line counted, so a half-covered window never reads complete. Under the floor the exit
+code is **3** (0 = met, 2 = a bad argument), in text and JSON alike, and `--min-req < 1` is
+refused. **Not checked here** (read them on the seat and in the container): whether the trim
+actually ran — the `[ReasoningTrim]` lines, the image the hub is running and the effective scope
+of `CLAUDISH_OLD_REASONING_TRIM_SESSIONS`. A custom `--models` that names a never-trimmed
+concrete (`deepseek*`, `kimi*`…) does not widen the subset: the code's never-list wins.
 Revert = unset the gate, or empty the session list, same gesture. Tests:
 `handlers/shared/old-reasoning-trim.test.ts` (unit),
 `handlers/composed-handler-reasoning-trim.test.ts` (the cut on the wire) and

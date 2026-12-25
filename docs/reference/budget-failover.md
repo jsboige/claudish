@@ -1661,3 +1661,55 @@ curl -s http://<hub>:3000/health | jq .anthropicUsage          # from the LAN
 docker logs claudish-proxy --since 24h 2>&1 | grep -F '[AnthropicUsage]'   # on the hub's host
 ```
 
+# #1973 / #1982 — the plain route: a full candidate is passed, and a detour expires (2026-12-24)
+
+The plain route is the bare-name `FallbackHandler` chain (on the hub:
+`local-agent` = the local engine → GLM → DeepSeek). Two grains share its one
+success block:
+
+- **#1973 — a full candidate is passed, not credited.** A NON-LAST candidate
+  whose endpoint has reached `maxConcurrency` waits at most
+  `CLAUDISH_FAILOVER_STEP_BUSY_WAIT_MS` (the #431 bound, default 2 s) for a
+  slot, then the route tries the next candidate. Only the queue's own expiry
+  advances — a `busy` skip whose detail carries the `wait=<n>ms` token; a z.ai
+  `1302` and the #654 budget synth keep their own path. A success reached after
+  a busy advance does NOT move the preference (`if (!busyAdvanced)`): the route
+  must not leave the local engine for good on an overflow minute. The LAST
+  candidate keeps the unbounded FIFO — under an outer caller's bound when there
+  is one, which the route restores before returning.
+- **#1982 — the preference is a detour with a lifetime.** `lastSuccessIndex`
+  used to move to whichever candidate served last, and nothing brought it back:
+  after ONE failure of the first candidate every later request started at the
+  second. Now a preference for a candidate other than the first expires
+  `CLAUDISH_ROUTE_PRIMARY_RETRY_MS` after it was TAKEN or moved (default
+  600000 ms, `0` = the old permanent preference, read per request). It is never
+  renewed by later successes on the already-preferred candidate.
+- **The cross — one probe per period.** At expiry ONE request takes the probe:
+  the stored preference stays where it is and the period restarts at the take,
+  so a request arriving while the probe is in flight starts at the preferred
+  candidate instead of paying, with every other request, a first candidate that
+  is full or hangs. Only the probe's own outcome moves the preference — the
+  first candidate serving puts it back on the first; a full first candidate
+  (#1973) leaves it as it was for the restarted period.
+- **#1989 — the preference is a compare-and-set.** A success writes the
+  preference only while the request still holds the preference it found on
+  arrival. A request already in flight when the probe was won — one that
+  started on the preferred candidate and succeeds there, or that failed there
+  and was served by a third candidate — carries older news: its success lands
+  after the return and used to undo it for one more period. ONE exception: the
+  first candidate serving always puts the preference back on the first, even
+  when another request moved it while the probe was in flight — the latest
+  news about the candidate the route wants.
+
+One countable line names the return, per probe:
+
+```sh
+docker logs claudish-proxy --since 24h 2>&1 | grep -F 'returning to'   # … (#1982)
+```
+
+Pins: `packages/cli/src/handlers/fallback-handler-busy-advance.test.ts`
+(P1–P6, R1/R2/P5, F1–F3 = the outer bound left in place) and
+`packages/cli/src/handlers/fallback-handler-primary-retry.test.ts` (pins 1–5,
+X1 = the cross of both grains, X2 = one probe per period, X3/X4 = an in-flight
+request does not undo the return, X5 = the probe's win wins — #1989).
+

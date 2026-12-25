@@ -7970,6 +7970,267 @@ Describe 'A tail rung fitted to the hole (#1763)' {
     }
 }
 
+Describe 'the window is indexed ONCE per tick (#1816 AC3)' {
+    # The ladder adjudicates the SAME window at every rung: only the rung's
+    # slice changes. So the window's line identities and its extent are
+    # computed ONCE per tick (New-DockerLineSetIndex) and handed to every
+    # adjudication - instead of being parsed again at each rung, which made a
+    # rung's cost a function of the WINDOW's size rather than of the rung's
+    # depth. Measured on the hub (23-24/12, 96 ticks, read by the coordinator
+    # from the hub's own History): `rung-judge@100` cost as much as
+    # `rung-judge@100000000` - 905 s and 915 s of the same 2 300 s of
+    # adjudication, on windows of 15 000-19 000 lines. Measured on po-2024
+    # (24/12, synthetic corpora, this seat): a 20 000-line window cost 6.6 s
+    # of adjudication at a non-spanning rung under pwsh 7 and 19.6 s under
+    # Windows PowerShell 5.1 - of which the sort of the identities the window
+    # lacks was 4.3 s and 12.0 s.
+    # These pins prove the index answers EXACTLY what the parsing path
+    # answered, that the index is not shared mutable state between two rungs,
+    # and that the collector really hands it over.
+    BeforeAll {
+        function FeIxLine([string]$Stamp, [string]$Text) { return ($Stamp + ' ' + $Text) }
+        function FeIxProbe([string]$FirstTs) { return @{ Ok = $true; FirstTs = $FirstTs; Depth = 100; Code = 0 } }
+        # THE REFERENCE: the shape Compare-DockerLineSets had BEFORE the index
+        # (the left group parsed here, the lacking identities collected and
+        # sorted). The index must answer the same, field for field.
+        function Get-FeIxReferenceCompare($Left, $Right) {
+            $out = @{ Same = 0; LeftOnly = 0; LeftOnlyFirstTs = ''; LeftOnlyLastTs = ''; RightOnly = 0; RightOnlyFirstTs = '' }
+            $counts = New-Object System.Collections.Hashtable ([System.StringComparer]::Ordinal)
+            $stampOf = New-Object System.Collections.Hashtable ([System.StringComparer]::Ordinal)
+            $rightFirstKey = ''
+            foreach ($l in @($Left)) {
+                if ([string]::IsNullOrWhiteSpace([string]$l)) { continue }
+                $p = ConvertFrom-DockerLogLine -Line ([string]$l)
+                $k = $null
+                try { $k = ConvertTo-Rfc3339NanoKey -Value ([string]$p.Ts) } catch { $k = $null }
+                if ($null -eq $p -or $null -eq $k) { continue }
+                $id = $k + '|' + [string]$p.Rest
+                $counts[$id] = [int]$counts[$id] + 1
+                if (-not $stampOf.ContainsKey($id)) { $stampOf[$id] = [string]$p.Ts }
+            }
+            foreach ($l in @($Right)) {
+                if ([string]::IsNullOrWhiteSpace([string]$l)) { continue }
+                $p = ConvertFrom-DockerLogLine -Line ([string]$l)
+                $k = $null
+                try { $k = ConvertTo-Rfc3339NanoKey -Value ([string]$p.Ts) } catch { $k = $null }
+                if ($null -eq $p -or $null -eq $k) { continue }
+                $id = $k + '|' + [string]$p.Rest
+                if ([int]$counts[$id] -gt 0) {
+                    $counts[$id] = [int]$counts[$id] - 1
+                    $out.Same = [int]$out.Same + 1
+                    continue
+                }
+                $out.RightOnly = [int]$out.RightOnly + 1
+                if ($rightFirstKey -eq '' -or [string]::CompareOrdinal($k, $rightFirstKey) -lt 0) { $rightFirstKey = $k; $out.RightOnlyFirstTs = [string]$p.Ts }
+            }
+            $lacked = @()
+            foreach ($id in @($counts.Keys)) {
+                if ([int]$counts[$id] -gt 0) {
+                    $out.LeftOnly = [int]$out.LeftOnly + [int]$counts[$id]
+                    $lacked += , @($id, [string]$stampOf[$id])
+                }
+            }
+            if ($lacked.Count -gt 0) {
+                $sorted = @($lacked | Sort-Object -Property @{ Expression = { [string]$_[0] } })
+                $out.LeftOnlyFirstTs = [string]$sorted[0][1]
+                $out.LeftOnlyLastTs = [string]$sorted[$sorted.Count - 1][1]
+            }
+            return $out
+        }
+        function Get-FeIxCollectorCommands([System.Management.Automation.Language.Ast]$Ast, [string]$Name) {
+            return @($Ast.FindAll({ param($x) $x -is [System.Management.Automation.Language.CommandAst] -and $x.GetCommandName() -eq $Name }, $true))
+        }
+        function Get-FeIxArgumentAfter($Command, [string]$Parameter) {
+            $els = $Command.CommandElements
+            for ($i = 0; $i -lt $els.Count; $i++) {
+                if ($els[$i] -is [System.Management.Automation.Language.CommandParameterAst] -and $els[$i].ParameterName -eq $Parameter) {
+                    if ($null -ne $els[$i].Argument) { return $els[$i].Argument.Extent.Text }
+                    if ($i + 1 -lt $els.Count) { return $els[$i + 1].Extent.Text }
+                }
+            }
+            return $null
+        }
+        # The window: two lines over the SAME instant with different texts (the
+        # tie the ordinal scan breaks), a line printed twice, a line with no
+        # stamp, a blank line, a line whose text starts with a space, and a
+        # line whose stamp is rendered at SIX digits - the key and the raw
+        # stamp differ there, so a stamp that answers the key answers a
+        # different instant.
+        $script:FeIxWindow = @(
+            (FeIxLine '2026-12-24T05:00:00.000000000Z' '[Request] pid=1 reqN=1 model=x'),
+            (FeIxLine '2026-12-24T05:00:00.000000000Z' '[Request] pid=1 reqN=1 model=X'),
+            (FeIxLine '2026-12-24T05:00:01.000000000Z' '[Request] pid=1 reqN=2 model=x'),
+            (FeIxLine '2026-12-24T05:00:01.000000000Z' '[Request] pid=1 reqN=2 model=x'),
+            (FeIxLine '2026-12-24T05:00:02.500000000Z' '[Failover] ARMED bucket sonnet'),
+            'not a docker line',
+            '',
+            (FeIxLine '2026-12-24T05:00:03.000000000Z' ' [Request] pid=1 reqN=3 model=x'),
+            (FeIxLine '2026-12-24T05:00:04.500000Z' '[Failover] DWELL sonnet')
+        )
+        $script:FeIxSlice = @($script:FeIxWindow[0], $script:FeIxWindow[2], $script:FeIxWindow[2], $script:FeIxWindow[3], $script:FeIxWindow[4], $script:FeIxWindow[7])
+        $script:FeIxSliceOther = @($script:FeIxWindow[5], $script:FeIxWindow[6], $script:FeIxWindow[7])
+        $script:FeIxSince = '2026-12-24T05:00:00.000Z'
+        $script:FeIxUntil = '2026-12-24T05:00:10.000Z'
+        $script:FeIxProbeInside = FeIxProbe '2026-12-24T05:00:02.500000000Z'
+        $script:FeIxProbeSpan = FeIxProbe '2026-12-24T04:59:00.000000000Z'
+    }
+
+    It 'the index carries the same extent as Get-DockerLinesExtent, and one entry per identity' {
+        $idx = New-DockerLineSetIndex -Lines $script:FeIxWindow
+        $ext = Get-DockerLinesExtent -Lines $script:FeIxWindow
+        $idx.Count | Should -Be $ext.Count
+        $idx.RawLines | Should -Be $ext.RawLines
+        $idx.Unstamped | Should -Be $ext.Unstamped
+        $idx.FirstTs | Should -Be $ext.FirstTs
+        $idx.LastTs | Should -Be $ext.LastTs
+        $idx.FirstKey | Should -Be $ext.FirstKey
+        $idx.LastKey | Should -Be $ext.LastKey
+        # The identities: one entry per DISTINCT identity, the counts kept.
+        $idx.Counts.Count | Should -Be 6
+        $sum = 0
+        foreach ($k in @($idx.Counts.Keys)) { $sum = $sum + [int]$idx.Counts[$k] }
+        $sum | Should -Be $idx.Count
+        # The stamped lines are 7 of the 9 read (one has no stamp, one is blank)
+        $idx.Count | Should -Be 7
+        $idx.Unstamped | Should -Be 1
+        $idx.RawLines | Should -Be 8
+        # The instants are the RAW stamps, the keys the normalised ones: the
+        # last line renders its fraction at six digits.
+        # NAMED MUTANT "the index answers a key where a stamp is due".
+        $idx.LastTs | Should -Be '2026-12-24T05:00:04.500000Z'
+        $idx.LastKey | Should -Be '2026-12-24T05:00:04.500000000Z'
+    }
+
+    It 'the indexed comparison answers EXACTLY what the parsing comparison answered' {
+        $cases = @(
+            @{ Left = $script:FeIxWindow; Right = $script:FeIxSlice },
+            @{ Left = $script:FeIxWindow; Right = $script:FeIxSliceOther },
+            @{ Left = $script:FeIxSlice; Right = $script:FeIxWindow },
+            @{ Left = $script:FeIxWindow; Right = @() },
+            @{ Left = @(); Right = $script:FeIxWindow },
+            @{ Left = @(); Right = @() }
+        )
+        foreach ($case in $cases) {
+            $left = @($case.Left); $right = @($case.Right)
+            $ref = Get-FeIxReferenceCompare $left $right
+            $now = Compare-DockerLineSets -Left $left -Right $right
+            $idx = Compare-DockerLineSets -Left $left -Right $right -LeftIndex (New-DockerLineSetIndex -Lines $left)
+            foreach ($field in @('Same', 'LeftOnly', 'LeftOnlyFirstTs', 'LeftOnlyLastTs', 'RightOnly', 'RightOnlyFirstTs')) {
+                $now[$field] | Should -Be $ref[$field] -Because ('the parsing path answers ' + $field)
+                $idx[$field] | Should -Be $ref[$field] -Because ('the indexed path answers ' + $field)
+            }
+        }
+    }
+
+    It 'the index is not shared mutable state: the next rung sees the window as it was' {
+        $idx = New-DockerLineSetIndex -Lines $script:FeIxWindow
+        $before = @{}
+        foreach ($k in @($idx.Counts.Keys)) { $before[$k] = [int]$idx.Counts[$k] }
+        $first = Compare-DockerLineSets -Left $script:FeIxWindow -Right $script:FeIxSlice -LeftIndex $idx
+        foreach ($k in @($idx.Counts.Keys)) { [int]$idx.Counts[$k] | Should -Be $before[$k] -Because ('the index keeps its count for ' + $k) }
+        # A second rung, with another slice, on the SAME index: the answer is
+        # the one a fresh index gives (a decremented index would answer less).
+        $second = Compare-DockerLineSets -Left $script:FeIxWindow -Right $script:FeIxSliceOther -LeftIndex $idx
+        $fresh = Compare-DockerLineSets -Left $script:FeIxWindow -Right $script:FeIxSliceOther -LeftIndex (New-DockerLineSetIndex -Lines $script:FeIxWindow)
+        foreach ($field in @('Same', 'LeftOnly', 'LeftOnlyFirstTs', 'LeftOnlyLastTs', 'RightOnly', 'RightOnlyFirstTs')) {
+            $second[$field] | Should -Be $fresh[$field] -Because ('the second rung answers ' + $field)
+        }
+        # NAMED MUTANT "the index is decremented in place": the second rung
+        # would then answer as if the first rung's slice had been consumed
+        # (Same 0, RightOnly 1, LeftOnly 1 - only the other text of the first
+        # instant would be left).
+        $first.Same | Should -Be 5
+        $first.LeftOnly | Should -Be 2
+        $first.RightOnly | Should -Be 1
+        $second.Same | Should -Be 1
+        $second.LeftOnly | Should -Be 6
+        $second.RightOnly | Should -Be 0
+    }
+
+    It 'the indexed span adjudication answers EXACTLY what the parsing one answered' {
+        foreach ($probe in @($script:FeIxProbeInside, $script:FeIxProbeSpan)) {
+            foreach ($slice in @($script:FeIxSlice, $script:FeIxSliceOther, @())) {
+                $parsed = Test-DockerWindowTailSpan -WindowLines $script:FeIxWindow -SliceOk $true -SliceLines $slice -TailOldest $probe -SinceUtc $script:FeIxSince
+                $indexed = Test-DockerWindowTailSpan -WindowLines $script:FeIxWindow -SliceOk $true -SliceLines $slice -TailOldest $probe -SinceUtc $script:FeIxSince -WindowIndex (New-DockerLineSetIndex -Lines $script:FeIxWindow)
+                foreach ($field in @('Verdict', 'Reason', 'Spans', 'Same', 'Lacked', 'New', 'Door1StopUtc', 'Door2StartUtc')) {
+                    $indexed[$field] | Should -Be $parsed[$field] -Because ('the indexed span answers ' + $field)
+                }
+            }
+        }
+    }
+
+    It 'the indexed fitted adjudication answers EXACTLY what the parsing one answered' {
+        foreach ($slice in @($script:FeIxSlice, $script:FeIxSliceOther, @())) {
+            $parsed = Test-DockerFittedRungSpan -WindowLines $script:FeIxWindow -SliceOk $true -SliceLines $slice -TailOldest $script:FeIxProbeSpan -SinceUtc $script:FeIxSince -UntilUtc $script:FeIxUntil
+            $indexed = Test-DockerFittedRungSpan -WindowLines $script:FeIxWindow -SliceOk $true -SliceLines $slice -TailOldest $script:FeIxProbeSpan -SinceUtc $script:FeIxSince -UntilUtc $script:FeIxUntil -WindowIndex (New-DockerLineSetIndex -Lines $script:FeIxWindow)
+            foreach ($field in @('Verdict', 'Reason', 'Spans', 'OldestTs', 'Silent', 'Same', 'Lacked', 'New', 'Outside')) {
+                $indexed[$field] | Should -Be $parsed[$field] -Because ('the indexed fitted adjudication answers ' + $field)
+            }
+        }
+    }
+
+    It 'the lacking identities are found by ONE scan: the module does not sort them any more' {
+        # The shape that cost a tick its budget: an array of every lacking
+        # identity, grown one element at a time, then sorted (measured
+        # po-2024, 24/12: 12.0 s of that alone under Windows PowerShell 5.1 on
+        # a 20 000-line window). The scan is the guard against its return.
+        $moduleText = [System.IO.File]::ReadAllText((Join-Path $script:ScriptsRoot 'lib\claudish-engine.psm1'))
+        $tokens = $null; $errs = $null
+        $ast = [System.Management.Automation.Language.Parser]::ParseInput($moduleText, [ref]$tokens, [ref]$errs)
+        $errs.Count | Should -Be 0
+        $fn = @($ast.FindAll({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -eq 'Compare-DockerLineSets' }, $true))
+        $fn.Count | Should -Be 1
+        $body = $fn[0].Body.Extent.Text
+        $body | Should -Not -Match 'Sort-Object'
+        $body | Should -Not -Match '\$lacked'
+        # NAMED MUTANT "the lacking identities are collected and sorted again":
+        # the sort is back, and the scan is not the only pass.
+        $body | Should -Match 'CompareOrdinal\(\$id, \$lastId\)'
+    }
+
+    It 'the collector indexes the window ONCE and hands it to every adjudication of the ladder' {
+        $path = Join-Path $script:ScriptsRoot 'failover-events-collect.ps1'
+        $tokens = $null; $errs = $null
+        $ast = [System.Management.Automation.Language.Parser]::ParseFile($path, [ref]$tokens, [ref]$errs)
+        $errs.Count | Should -Be 0
+        # ONE index per tick.
+        @(Get-FeIxCollectorCommands $ast 'New-DockerLineSetIndex').Count | Should -Be 1
+        # and it is the window's: the pool of door 1.
+        $idxCall = @(Get-FeIxCollectorCommands $ast 'New-DockerLineSetIndex')[0]
+        (Get-FeIxArgumentAfter $idxCall 'Lines') | Should -Be '$pool'
+        # EVERY adjudication of the ladder carries it.
+        foreach ($name in @('Test-DockerWindowTailSpan', 'Test-DockerFittedRungSpan')) {
+            $calls = @(Get-FeIxCollectorCommands $ast $name)
+            $calls.Count | Should -BeGreaterThan 0
+            foreach ($c in $calls) {
+                (Get-FeIxArgumentAfter $c 'WindowIndex') | Should -Be '$windowIndex' -Because ($name + ' is handed the index')
+            }
+        }
+        # The window's extent comes from the index, not from a second read of
+        # the pool.
+        @(Get-FeIxCollectorCommands $ast 'Get-DockerLinesExtent').Count | Should -Be 1
+        # The index is DROPPED when the pool becomes a door-2 read: it does not
+        # describe it any more. Read through the AST: the assignments of the
+        # index, in order, are declared empty, built, then dropped after EACH
+        # of the two replacements of the pool.
+        $assigns = @($ast.FindAll({ param($x) $x -is [System.Management.Automation.Language.AssignmentStatementAst] }, $true))
+        $idxAssigns = @($assigns | Where-Object { $_.Left -is [System.Management.Automation.Language.VariableExpressionAst] -and $_.Left.VariablePath.UserPath -eq 'windowIndex' } | Sort-Object { $_.Extent.StartOffset })
+        $idxAssigns.Count | Should -Be 4
+        $idxAssigns[0].Right.Extent.Text | Should -Be '$null'
+        $idxAssigns[1].Right.Extent.Text | Should -Be '$winExtent'
+        $poolReplaces = @($assigns | Where-Object { $_.Left -is [System.Management.Automation.Language.VariableExpressionAst] -and $_.Left.VariablePath.UserPath -eq 'pool' -and $_.Right.Extent.Text -match '@\(\$(slicePool|fitted\.Pool)\)' } | Sort-Object { $_.Extent.StartOffset })
+        $poolReplaces.Count | Should -Be 2
+        foreach ($r in $poolReplaces) {
+            $next = @($idxAssigns | Where-Object { $_.Extent.StartOffset -gt $r.Extent.StartOffset })[0]
+            $null -ne $next | Should -Be $true
+            $next.Right.Extent.Text | Should -Be '$null' -Because 'the pool is a door-2 read from here on'
+        }
+        # NAMED MUTANT "the index outlives the pool": a replacement of the pool
+        # that keeps the window's index would hand a stale one to the next
+        # adjudication.
+    }
+}
+
 Describe 'the collector contains no actuator' {
     # Same shape and reasoning as the docker-events guard (#192): collecting
     # is not acting (#173). Note: Remove-Item is deliberately NOT in the

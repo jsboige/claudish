@@ -10,6 +10,10 @@ import { endUpstreamAttempt } from "../fork/usage-ledger.js";
 import { recordSessionBudgetOutput } from "../fork/session-budget.js";
 import { recordLaneBudgetOutput } from "../fork/lane-budget.js";
 import { stripUnsignedThinkingBlocks } from "./shared/thinking-signature.js";
+import {
+  CLIENT_RESPONSE_FORMAT_CONTEXT_KEY,
+  responseFormatNotSentLine,
+} from "./shared/format/openai-request-to-anthropic.js";
 import { matchesProxyKey } from "./shared/proxy-keys.js";
 import { noteProxyKeyAuthentication } from "./shared/proxy-key-rotation.js";
 import {
@@ -339,6 +343,12 @@ export class NativeHandler implements ModelHandler {
         body: JSON.stringify(payload),
         label: `Anthropic-native ${String(payload?.model ?? "claude")}`,
       });
+      // #1993 — this lane sends the converted Anthropic body, which has no
+      // `response_format`: say so rather than answer unconstrained in silence.
+      const narrow = c as { get?: (key: string) => unknown };
+      if (narrow.get?.(CLIENT_RESPONSE_FORMAT_CONTEXT_KEY) !== undefined) {
+        log(responseFormatNotSentLine("native Anthropic", "anthropic-sse"), true);
+      }
       const anthropicResponse = await fetch(`${this.baseUrl}/v1/messages`, {
         method: "POST",
         headers,
