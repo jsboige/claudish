@@ -360,7 +360,10 @@ describe("#1993 — response_format reaches a custom endpoint on the OpenAI wire
         omitReasoningContent: true,
       },
     });
-    const { body } = await wireFor({ model: "rf-strict@some-model", response_format: SCHEMA_FORMAT });
+    const { body } = await wireFor({
+      model: "rf-strict@some-model",
+      response_format: SCHEMA_FORMAT,
+    });
     expect(body.response_format).toEqual(SCHEMA_FORMAT);
   }, 30_000);
 
@@ -490,10 +493,7 @@ describe("#1993 — every other serving lane: not sent, and said", () => {
         JSON.stringify({ type: "error", error: { type: "billing_error", message: "no credit" } }),
         { status: 402, headers: { "content-type": "application/json" } }
       );
-    await spin(
-      { "rf-step": simple("s0", "openai") },
-      { modelMap: { sonnet: "claude-sonnet-5" } }
-    );
+    await spin({ "rf-step": simple("s0", "openai") }, { modelMap: { sonnet: "claude-sonnet-5" } });
     resetFailoverForTests({
       CLAUDISH_FAILOVER_SONNET: "rf-step@fake-s0",
       CLAUDISH_FAILOVER_AUTO: "1",
