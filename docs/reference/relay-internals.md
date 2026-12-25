@@ -1020,6 +1020,65 @@ survive a hub hop — which is exactly what the NOMINAL-forward rule needs. And 
 hops both answer 401, the fallback handler returns its own 502 `all_providers_failed` (built without
 the upstream-auth marker), so (A) does not apply there: no conversion, no `retry-after`.
 
+### The stored-key startup probe (C) — opt-in, an observation, never an actuator
+
+(A) and (B) make a dead stored key *survivable*; they do not say it is dead. The third measure is
+the one that would have surfaced the root cause before a caller hit it: a **bounded probe of the
+stored keys against their issuer's own free read-only auth endpoint**, run once at startup.
+
+- **Off unless asked.** `CLAUDISH_STORED_KEY_PROBE=1` (or `true`/`yes`) arms it; unset, empty, `0`
+  or anything else = no fetch, no line beyond #1525's, and `/health` carries **no** `storedKeyProbe`
+  field at all — "not measured" must never read as "all keys fine". Both names are in the compose
+  pass-through list (`${VAR:-}` makes *empty* the fleet default, which is off).
+- **Bounded, after the server listens, fire-and-forget.** `standalone-proxy.ts` calls
+  `startStoredKeyProbe()` after `createProxyServer` resolves; a start never waits on an issuer. One
+  pass at a time, sequential (a start is the wrong moment for a burst of egress), each key bounded
+  by `CLAUDISH_STORED_KEY_PROBE_TIMEOUT_MS` (default 5 000 ms, floor 500, ceiling 30 000; empty,
+  garbage, `0` or out-of-range fall back to the default — a bound must never be unbounded).
+- **Only providers that publish a free read-only auth endpoint are probed** (today:
+  `OPENROUTER_API_KEY` → `GET https://openrouter.ai/api/v1/auth/key`, Bearer). A provider without
+  one is not approximated by a paid call. Adding one is one row in `KEY_PROBE_SPECS` plus a test.
+- **Never a credential in a line or on /health.** The verdict names the VARIABLE and the issuer's
+  HTTP status, and carries a **12-hex SHA-256 prefix of the key** — the same fingerprint the
+  coordinator and ai-01 compared by hand on 24/12 to establish that both seats hold the same refused
+  key. The issuer's *body* is never read into a line: it can quote what was sent, and its
+  "User not found." is the exact sentence that read as the caller's own key being unknown.
+- **The vocabulary separates a verdict ON THE KEY from everything else** (review 24/12): `ok` — the
+  issuer answered **2xx**, nothing else; `refused` — 401/403; `inconclusive` — the issuer (or
+  something in front of it) answered *without saying anything about the key*: a 429, a 5xx, a 4xx
+  that is not 401/403, a 3xx — carrying the status; `unreachable` · `timeout` — nobody answered. A
+  probe built to stop a dead key from passing for a live one must not vouch for a key it did not look
+  at: a 503 reads `[KeyProbe] <VAR>: inconclusive HTTP 503 (key sha256:<fp>) — no verdict on this
+  key: the issuer answered, but not about it`, never `ok`. A **403 can come from an intermediary**
+  (a WAF, a geo block) rather than from the key: the status is on the line, so it reads as "refused
+  by something on the way" until confirmed against the issuer's own console. The probe never follows
+  a redirect (`redirect: "manual"`): on a followed one `Authorization` is dropped across origins,
+  while an `x-api-key` header is not guaranteed to be — the 3xx comes back as the answer and is
+  `inconclusive`. A refusal adds one `[KeyProbe] <VAR>: refused HTTP 401 (key sha256:<fp>) — the
+  issuer refuses this stored key; it stays in the chain until removed` line.
+- **It decides nothing.** No key is removed, no route changed, no failover armed: whether a refused
+  key is replaced or removed is the registry question `Q-OR-CLE-AI01`, and (A) already gives the
+  caller a retryable answer while it stands. On `/health` an armed probe reports where the pass
+  stands — `storedKeyProbe: { enabled: true, phase, keys }`: `phase: "probing"` (a pass is in
+  flight; before the first call the whole field is absent, it is never read as `probing`),
+  `"done"` (`keys` holds the rows), `"nothing-to-probe"` (armed, but
+  no probeable stored key is present: `keys` stays empty for good). An empty `keys` alone read
+  "still in flight" forever on such a seat (review 25/12).
+
+Pins: `fork/server/stored-key-probe.test.ts` (26: opt-in grammar, bound grammar, target selection,
+fingerprint shape, the five verdicts and their edges (2xx only is `ok`, 401/403 `refused`, every
+other status `inconclusive` with its status), the redirect never followed, the never-leak assertions
+on both the line and the serialized /health field, the phase vocabulary (probing → done with a
+probeable key; nothing-to-probe with none; the whole field absent before the first call, switch
+and key present in the environment), no-double-egress, three route pins on the real proxy —
+field absent with the switch off, verdict published with it on, and an issuer's 503 published as
+`inconclusive`, never `ok` — and the structural wiring pin on `standalone-proxy.ts`: the import and
+exactly one top-level `startStoredKeyProbe();` call, AFTER `createProxyServer` resolves. Removing
+the call left every behavioural pin green with the feature silently off (review 25/12)). The bound
+pin is awaited through `settleWithin` with a keep-alive interval: on bun 1.3.13 an abort-only wait
+neither aborts nor times the test out (#1487's trap, met here — the first version of this pin
+wedged the run with no `(fail)` line).
+
 ---
 
 # Migrated verbatim from the repo-level `CLAUDE.md` (#445 A1, 2026-10-12)

@@ -72,6 +72,7 @@ import { admissionFreezeState } from "./handlers/shared/admission-freeze.js";
 import { captureBindWriteVerdict } from "./handlers/shared/capture-bind-probe.js";
 import { configShapeOf, configShapeStartupLine } from "./handlers/shared/config-shape.js";
 import { codexUsageHealth } from "./providers/transport/codex-usage-watch.js";
+import { storedKeyProbeHealth } from "./fork/server/stored-key-probe.js";
 import {
   announcedWallResetFor,
   anthropicUsageHealth,
@@ -4437,6 +4438,16 @@ export async function createProxyServer(
         // `lastError`. Additive; nothing gates on it. A NOMINAL relay seat is
         // `enabled` with 0 written by contract — the hub captures.
         usageLedger: usageLedgerHealth(),
+        // #1963 (C) — the stored-key startup probe's verdicts, OPT-IN
+        // (CLAUDISH_STORED_KEY_PROBE=1): one entry per probeable variable whose
+        // key is present, with the issuer's status and a 12-hex SHA-256 prefix
+        // an operator compares across seats. ABSENT when the probe was never
+        // armed — "not measured" must not read as "all keys fine". Armed, a
+        // `phase` says where the pass stands (review 25/12): `probing` (in
+        // flight), `done` (keys holds its rows), `nothing-to-probe` (no
+        // probeable stored key present — keys stays empty for good). Never a
+        // key, never a body.
+        ...storedKeyProbeHealth(),
       },
       stalled ? 503 : 200
     );

@@ -13,6 +13,7 @@ import { config } from "dotenv";
 config({ quiet: true });
 
 import { loadStoredApiKeys } from "./stored-keys.js";
+import { startStoredKeyProbe } from "./stored-key-probe.js";
 
 // Stored profile keys → the environment (#1525): one line at the start, names
 // and counts only. A profile that cannot be read says so instead of taking
@@ -85,6 +86,13 @@ const server = await createProxyServer(
 console.log(`[claudish-proxy] Standalone proxy running on http://${hostname}:${port}`);
 console.log(`[claudish-proxy] Config: ~/.claudish/config.json`);
 console.log(`[claudish-proxy] Press Ctrl+C to stop`);
+
+// #1963 (C) — a stored key its issuer REFUSES is said at startup, on the
+// [KeyProbe] line and /health, instead of sitting armed until an AUTONOMOUS
+// episode exercises it. Opt-in (CLAUDISH_STORED_KEY_PROBE=1), bounded per key,
+// AFTER the server is listening, fire-and-forget: a start never waits on an
+// issuer, and nothing is removed or rerouted — an observation, not an actuator.
+startStoredKeyProbe();
 
 // stats-buffer.ts registers SIGTERM/SIGINT listeners while the import graph
 // above is being evaluated — i.e. before this line runs — and they exit the
