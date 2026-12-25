@@ -139,6 +139,24 @@ and `ComposedHandler`'s step **5a-quater** writes it back. The converted body is
   it writes the same console line before the upstream call.
 - **Relay**: a sidecar forwards the raw OpenAI body to the hub's same route, so it needs nothing.
 
+**With `tools`** (#1999; measured 25/12 on the hub at `e498b4cc5`, `swift-1.5-27b`, not streamed
+unless said; the schema was in no prompt):
+
+| Call | n | Result |
+|---|---|---|
+| `response_format` json_schema, no `tools` | 9 | 9 valid against the schema |
+| same, `stream: true` | 1 | reassembled text valid |
+| `tools` + `response_format`, first turn, default tool choice | 1 | `finish_reason: tool_calls`, with free text beside the call |
+| `tools` + `response_format`, turn after the tool result | 3 | 3 valid |
+| `tools` + `tool_choice: "none"` + `response_format` | 3 | 3 free text, `finish_reason: stop`, no tool call |
+
+The last row is not a conversion loss: the proxy puts `tools`, `tool_choice: "none"` and
+`response_format` on the engine wire together (route test in
+`proxy-server-openai-ingress-response-format.test.ts`). It is attributed to the engine by
+elimination — no direct engine call with that body has been read. A caller that needs the schema
+on such a turn omits `tools`. A turn that ends in a tool call is not the final answer, and the
+text beside the call is not held to the schema.
+
 **Thinking and the schema** (measured 25/12 on the local engine behind `swift-1.5-27b`, thinking
 left on, `max_tokens` 4096, one primality question): the schema constrains the answer only.
 `reasoning_content` stays free prose of the same order as without the field, and `content`
