@@ -43,6 +43,36 @@
  *       flight, another request had moved it to a third candidate.
  *
  * The clock is injected (`FallbackHandler` `{ now }` option) — no real sleep.
+ *
+ * #1984 review — a first candidate that CANNOT BE REACHED does not fail the
+ * probe's request. This base's chain never advances past claudish's own verdict
+ * that a host cannot be reached (`hop-decision.ts`: a network fault must not
+ * walk a subscription user onto metered billing). Before the fix the probe's
+ * request ended on that verdict: once per period a client received a terminal
+ * 400 (or the 503 hold) while the preferred candidate was serving. The request
+ * now resumes at the preferred candidate — already elected, so no provider is
+ * engaged that the period had not engaged — and writes nothing:
+ *
+ *   C1  the probe's request is served by the preferred candidate, every period
+ *       (both arms of the verdict: the 400 and the 503 hold);
+ *   C2  it resumes at the PREFERRED candidate, not at the one after the first;
+ *   C3  it writes nothing: the preference stays and the period, restarted at
+ *       the take, is not re-anchored at the resumed success;
+ *   C4  a resumed probe walks on when the preferred candidate fails, and that
+ *       move IS written (it still held the preference it found);
+ *   C5  the verdict is never folded into a combined answer, and one request
+ *       asks the first candidate once;
+ *   C6  a request that is NOT the probe gets the verdict as before;
+ *   C7  the preferred candidate answering the verdict too ends the request on
+ *       that verdict: the resumed probe does not advance either (both arms);
+ *   C8  the next hop a resumed probe announces is the one it really asks next.
+ *
+ * #1996 follow-ups — the pins that review asked for:
+ *
+ *   S1  sequential: preference on the 2nd, probe, the 1st and the 2nd both
+ *       fail, the 3rd serves → the preference moves to the 3rd;
+ *   N1  a refused write does not re-anchor the period;
+ *   N2  `busyAdvanced` is read before the first-candidate exception.
  */
 
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
@@ -50,9 +80,17 @@ import { Hono } from "hono";
 import {
   FallbackHandler,
   ROUTE_PRIMARY_RETRY_DEFAULT_MS,
+  _resetCredentialRejectionNotices,
   readRoutePrimaryRetryMs,
 } from "./fallback-handler.js";
 import { wrapAnthropicError } from "./shared/anthropic-error.js";
+import {
+  CONNECTION_FAULT_HEADER,
+  RECOVERY_MARKER_HEADER,
+  RECOVERY_MARKER_VALUE,
+  connectionFaultHeaders,
+  recoveryHoldHeaders,
+} from "./shared/recovery-marker.js";
 import { STEP_SKIP_HEADER, encodeStepSkipHeader, readStepSkip } from "./shared/step-skip.js";
 import type { ModelHandler } from "./types.js";
 
@@ -93,6 +131,34 @@ function busyExpiry(label: string): Response {
   response.headers.set("Retry-After", "2");
   response.headers.set(STEP_SKIP_HEADER, encodeStepSkipHeader("busy", `wait=50ms label=${label}`));
   return response;
+}
+
+/**
+ * claudish's own verdict that a host cannot be reached, in the two shapes
+ * `ComposedHandler` answers it (`recovery-marker.ts`): the 400 every headless
+ * run gets, and the 503 hold a surface gets. The REAL markers — the chain
+ * reads those, never the status or the wording.
+ */
+function unreachable(arm: "400" | "503"): Response {
+  const message = "Could not connect to the local engine at 127.0.0.1:11434 (ECONNREFUSED)";
+  if (arm === "503") {
+    return new Response(JSON.stringify(wrapAnthropicError(503, message, "overloaded_error")), {
+      status: 503,
+      headers: recoveryHoldHeaders(),
+    });
+  }
+  return new Response(JSON.stringify(wrapAnthropicError(400, message, "connection_error")), {
+    status: 400,
+    headers: { "Content-Type": "application/json", ...connectionFaultHeaders() },
+  });
+}
+
+/** A candidate that rejects its key, answered without the verdict header (as F3's does). */
+function refusedKey(): Response {
+  return new Response(JSON.stringify({ error: { message: "invalid api key" } }), {
+    status: 401,
+    headers: { "Content-Type": "application/json" },
+  });
 }
 
 interface Candidate {
@@ -178,6 +244,27 @@ function stderrSpy(): { lines: string[]; restore: () => void } {
   const spy = ((chunk: string | Uint8Array, ...rest: unknown[]) => {
     const text = typeof chunk === "string" ? chunk : String(chunk);
     for (const line of text.split("\n")) if (line.includes("[Fallback]")) lines.push(line);
+    return (realWrite as (...a: unknown[]) => boolean)(chunk, ...rest);
+  }) as typeof process.stderr.write;
+  process.stderr.write = spy;
+  return {
+    lines,
+    restore: () => {
+      process.stderr.write = realWrite;
+    },
+  };
+}
+
+/**
+ * Every stderr line while it is installed — the credential announcements too,
+ * which the first time around are written WITHOUT the `[Fallback]` tag.
+ */
+function stderrLines(): { lines: string[]; restore: () => void } {
+  const lines: string[] = [];
+  const realWrite = process.stderr.write.bind(process.stderr);
+  const spy = ((chunk: string | Uint8Array, ...rest: unknown[]) => {
+    const text = typeof chunk === "string" ? chunk : String(chunk);
+    for (const line of text.split("\n")) if (line.trim()) lines.push(line);
     return (realWrite as (...a: unknown[]) => boolean)(chunk, ...rest);
   }) as typeof process.stderr.write;
   process.stderr.write = spy;
@@ -719,4 +806,477 @@ describe("#1982 — a plain route's preference for its second candidate expires"
       readRoutePrimaryRetryMs({ CLAUDISH_ROUTE_PRIMARY_RETRY_MS: "0" } as NodeJS.ProcessEnv)
     ).toBe(0);
   });
+});
+
+describe("#1984 review — a first candidate that cannot be reached does not fail the probe's request", () => {
+  for (const arm of ["400", "503"] as const) {
+    test(`C1 (${arm}): the probe's request is served by the preferred candidate — every period, and the verdict never reaches the client`, async () => {
+      const T0 = 1_000_000;
+      const P = ROUTE_PRIMARY_RETRY_DEFAULT_MS;
+      let now = T0;
+      let engineStopped = false;
+      const first = candidate(() => (engineStopped ? unreachable(arm) : retryableFailure()));
+      const second = candidate(() => okResponse("from-second"));
+      const app = bench(first, second, () => now);
+      const spy = stderrSpy();
+      try {
+        // T0: the first candidate fails once, the second serves and is preferred.
+        const r1 = await app.request("/x", { method: "POST" });
+        expect(await r1.text()).toContain("from-second");
+
+        // Then the first candidate cannot be reached at all — a local engine
+        // that is stopped.
+        engineStopped = true;
+
+        // T0+P: the probe. THE PIN: 200 from the candidate that was serving.
+        // Before the fix this request ended here, on the verdict.
+        now = T0 + P;
+        const rProbe1 = await app.request("/x", { method: "POST" });
+        expect(rProbe1.status).toBe(200);
+        expect(await rProbe1.text()).toContain("from-second");
+        expect(rProbe1.headers.get(CONNECTION_FAULT_HEADER)).toBeNull();
+        expect(rProbe1.headers.get(RECOVERY_MARKER_HEADER)).toBeNull();
+
+        // Between two probes an ordinary request is served by the second
+        // candidate; the first is not asked.
+        now = T0 + P + 1_000;
+        const rBetween = await app.request("/x", { method: "POST" });
+        expect(await rBetween.text()).toContain("from-second");
+        expect(first.calls).toBe(2);
+
+        // T0+2P: the next probe — the same verdict, the same 200.
+        now = T0 + 2 * P;
+        const rProbe2 = await app.request("/x", { method: "POST" });
+        expect(rProbe2.status).toBe(200);
+        expect(await rProbe2.text()).toContain("from-second");
+
+        // The first candidate is asked once per probe; every request is served.
+        expect(first.calls).toBe(3);
+        expect(second.calls).toBe(4);
+
+        // One countable line per probe, naming both candidates.
+        const resumed = spy.lines.filter((l) => l.includes("cannot be reached"));
+        expect(resumed.length).toBe(2);
+        for (const line of resumed) {
+          expect(line).toContain("local");
+          expect(line).toContain("glm");
+          expect(line).toContain("resuming at");
+        }
+      } finally {
+        spy.restore();
+      }
+    }, 10_000);
+  }
+
+  test("C2: the request resumes at the PREFERRED candidate — never at the one after the first", async () => {
+    const T0 = 1_000_000;
+    let now = T0;
+    let engineStopped = false;
+    const first = candidate(() => (engineStopped ? unreachable("400") : retryableFailure()));
+    // glm: spent when the detour was taken, and still spent.
+    const second = candidate(() => retryableFailure());
+    const third = candidate(() => okResponse("from-third"));
+    const app = bench(first, second, () => now, third);
+
+    // T0: local and glm both fail, deepseek serves and is preferred.
+    const r1 = await app.request("/x", { method: "POST" });
+    expect(await r1.text()).toContain("from-third");
+    expect(second.calls).toBe(1);
+
+    // T0+P: the probe. The first candidate cannot be reached.
+    engineStopped = true;
+    now = T0 + ROUTE_PRIMARY_RETRY_DEFAULT_MS;
+    const rProbe = await app.request("/x", { method: "POST" });
+    expect(rProbe.status).toBe(200);
+    expect(await rProbe.text()).toContain("from-third");
+
+    // THE PIN: deepseek — the preferred candidate — was asked next, directly.
+    // A plain advance would have asked glm first.
+    expect(first.calls).toBe(2);
+    expect(second.calls).toBe(1);
+    expect(third.calls).toBe(2);
+  }, 10_000);
+
+  test("C3: the resume writes nothing — the preference stays and the period is not re-anchored at the resumed success", async () => {
+    const T0 = 1_000_000;
+    const P = ROUTE_PRIMARY_RETRY_DEFAULT_MS;
+    // What the unreachable first candidate costs the clock: its hold, then the verdict.
+    const VERDICT_COST = 90_000;
+    let now = T0;
+    let engineStopped = false;
+    const first = candidate(() => {
+      if (!engineStopped) return retryableFailure();
+      now += VERDICT_COST;
+      return unreachable("400");
+    });
+    const second = candidate(() => okResponse("from-second"));
+    const app = bench(first, second, () => now);
+
+    // T0: the first candidate fails once, the second serves and is preferred.
+    const r1 = await app.request("/x", { method: "POST" });
+    expect(await r1.text()).toContain("from-second");
+
+    // T0+P: the probe is taken. The verdict lands at T0+P+VERDICT_COST and
+    // the second candidate serves the request right after it.
+    engineStopped = true;
+    now = T0 + P;
+    const rProbe = await app.request("/x", { method: "POST" });
+    expect(await rProbe.text()).toContain("from-second");
+    expect(now).toBe(T0 + P + VERDICT_COST);
+
+    // THE PIN (a) — the preference stayed on the second candidate.
+    const rNext = await app.request("/x", { method: "POST" });
+    expect(await rNext.text()).toContain("from-second");
+    expect(first.calls).toBe(2);
+
+    // THE PIN (b) — nothing re-anchored the period. It restarts at the TAKE
+    // (T0+P), not at the success that followed the verdict
+    // (T0+P+VERDICT_COST): one millisecond short of T0+2P the first candidate
+    // is still not asked...
+    now = T0 + 2 * P - 1;
+    const rBefore = await app.request("/x", { method: "POST" });
+    expect(await rBefore.text()).toContain("from-second");
+    expect(first.calls).toBe(2);
+
+    // ...and at T0+2P it is: the second probe.
+    now += 1;
+    const rProbe2 = await app.request("/x", { method: "POST" });
+    expect(await rProbe2.text()).toContain("from-second");
+    expect(first.calls).toBe(3);
+  }, 10_000);
+
+  test("C4: a resumed probe walks on when the preferred candidate fails — and that move IS written", async () => {
+    const T0 = 1_000_000;
+    const P = ROUTE_PRIMARY_RETRY_DEFAULT_MS;
+    let now = T0;
+    let engineStopped = false;
+    let glmUp = true;
+    const first = candidate(() => (engineStopped ? unreachable("400") : retryableFailure()));
+    const second = candidate(() => (glmUp ? okResponse("from-second") : retryableFailure()));
+    const third = candidate(() => okResponse("from-third"));
+    const app = bench(first, second, () => now, third);
+
+    // T0: local fails, glm serves and is preferred.
+    const r1 = await app.request("/x", { method: "POST" });
+    expect(await r1.text()).toContain("from-second");
+
+    // T0+P: the probe. The first candidate cannot be reached, so the request
+    // resumes at glm — which fails it. The third candidate serves.
+    engineStopped = true;
+    glmUp = false;
+    now = T0 + P;
+    const rProbe = await app.request("/x", { method: "POST" });
+    expect(rProbe.status).toBe(200);
+    expect(await rProbe.text()).toContain("from-third");
+    expect(first.calls).toBe(2);
+    expect(second.calls).toBe(2);
+    expect(third.calls).toBe(1);
+
+    // THE PIN: that is a move of the preference, and it is written — the
+    // request still held the preference it found on arrival (#1989). The next
+    // request is served by the third candidate, asked first.
+    now = T0 + P + 1_000;
+    const rNext = await app.request("/x", { method: "POST" });
+    expect(await rNext.text()).toContain("from-third");
+    expect(first.calls).toBe(2);
+    expect(second.calls).toBe(2);
+    expect(third.calls).toBe(2);
+
+    // The next probe resumes at the candidate preferred NOW (the third); glm,
+    // which sits before it, is not asked.
+    now = T0 + 2 * P;
+    const rProbe2 = await app.request("/x", { method: "POST" });
+    expect(await rProbe2.text()).toContain("from-third");
+    expect(first.calls).toBe(3);
+    expect(second.calls).toBe(2);
+    expect(third.calls).toBe(3);
+  }, 10_000);
+
+  test("C5: the verdict is never folded into a combined answer — a resumed probe that fails answers with the preferred candidate's own failure", async () => {
+    let now = 1_000_000;
+    let engineStopped = false;
+    let secondUp = true;
+    const first = candidate(() => (engineStopped ? unreachable("503") : retryableFailure()));
+    const second = candidate(() => (secondUp ? okResponse("from-second") : refusedKey()));
+    const app = bench(first, second, () => now);
+
+    // T0: the first candidate fails once, the second serves and is preferred.
+    const r1 = await app.request("/x", { method: "POST" });
+    expect(await r1.text()).toContain("from-second");
+
+    // The probe: the first candidate cannot be reached, the request resumes
+    // at the second — which rejects its key.
+    engineStopped = true;
+    secondUp = false;
+    now += ROUTE_PRIMARY_RETRY_DEFAULT_MS;
+    const rProbe = await app.request("/x", { method: "POST" });
+
+    // THE PIN: the client reads the second candidate's own answer — a chain of
+    // one, exactly as if the request had started there. Not a combined "All 2
+    // providers failed" carrying the verdict: folded, a marked 503 behind a
+    // rejected key turns into a terminal 400 (`exhaustedChainStatus`). And
+    // the first candidate was asked once by this request, not again at the end.
+    expect(rProbe.status).toBe(401);
+    expect(await rProbe.text()).toContain("invalid api key");
+    expect(rProbe.headers.get(RECOVERY_MARKER_HEADER)).toBeNull();
+    expect(first.calls).toBe(2);
+    expect(second.calls).toBe(2);
+  }, 10_000);
+
+  for (const [arm, status, marker] of [
+    ["400", 400, CONNECTION_FAULT_HEADER],
+    ["503", 503, RECOVERY_MARKER_HEADER],
+  ] as const) {
+    test(`C6 (${arm}, control): a request that is NOT the probe gets the verdict as before — the chain does not advance`, async () => {
+      let engineStopped = false;
+      const first = candidate(() => (engineStopped ? unreachable(arm) : okResponse("from-first")));
+      const second = candidate(() => okResponse("from-second"));
+      const app = bench(first, second, () => 1_000_000);
+
+      // No detour: the first candidate serves, so the preference is on it.
+      const r1 = await app.request("/x", { method: "POST" });
+      expect(await r1.text()).toContain("from-first");
+
+      // The first candidate cannot be reached: its verdict is the answer,
+      // verbatim, and the second candidate is never asked. The resume is the
+      // probe's alone.
+      engineStopped = true;
+      const r2 = await app.request("/x", { method: "POST" });
+      expect(r2.status).toBe(status);
+      expect(r2.headers.get(marker)).toBe(RECOVERY_MARKER_VALUE);
+      expect(first.calls).toBe(2);
+      expect(second.calls).toBe(0);
+    }, 10_000);
+  }
+
+  for (const [arm, status, marker] of [
+    ["400", 400, CONNECTION_FAULT_HEADER],
+    ["503", 503, RECOVERY_MARKER_HEADER],
+  ] as const) {
+    test(`C7 (${arm}): the preferred candidate answers the verdict too → that verdict is the answer; the resumed probe does not advance`, async () => {
+      let now = 1_000_000;
+      let engineStopped = false;
+      let linkDown = false;
+      const first = candidate(() => (engineStopped ? unreachable(arm) : retryableFailure()));
+      const second = candidate(() => (linkDown ? unreachable(arm) : okResponse("from-second")));
+      const third = candidate(() => okResponse("from-third"));
+      const app = bench(first, second, () => now, third);
+
+      // T0: the first candidate fails once, the second serves and is preferred.
+      const r1 = await app.request("/x", { method: "POST" });
+      expect(await r1.text()).toContain("from-second");
+
+      // The probe: the first candidate cannot be reached, the request resumes
+      // at the second — and the link is down for that one too.
+      engineStopped = true;
+      linkDown = true;
+      now += ROUTE_PRIMARY_RETRY_DEFAULT_MS;
+      const rProbe = await app.request("/x", { method: "POST" });
+
+      // THE PIN: the chain-safety rule holds for the resumed probe as for any
+      // request — a network fault never advances it. The client reads the
+      // preferred candidate's own verdict, with its marker, and the third
+      // candidate is not asked. The resume is the FIRST candidate's alone: a
+      // verdict from any other candidate is not resumed past.
+      expect(rProbe.status).toBe(status);
+      expect(rProbe.headers.get(marker)).toBe(RECOVERY_MARKER_VALUE);
+      expect(first.calls).toBe(2);
+      expect(second.calls).toBe(2);
+      expect(third.calls).toBe(0);
+    }, 10_000);
+  }
+
+  test("C8: a resumed probe announces the next hop of ITS OWN order — here the preferred candidate is the last one", async () => {
+    const T0 = 1_000_000;
+    let now = T0;
+    let engineStopped = false;
+    let deepseekKey = false;
+    const first = candidate(() => (engineStopped ? unreachable("400") : retryableFailure()));
+    const second = candidate(() =>
+      engineStopped ? okResponse("from-second") : retryableFailure()
+    );
+    const third = candidate(() => (deepseekKey ? refusedKey() : okResponse("from-third")));
+    const app = bench(first, second, () => now, third);
+
+    // T0: local and glm both fail, deepseek serves and is preferred.
+    const r1 = await app.request("/x", { method: "POST" });
+    expect(await r1.text()).toContain("from-third");
+
+    // The probe: local cannot be reached, the request resumes at deepseek —
+    // which rejects its key. The walk goes on to the one candidate left, glm.
+    engineStopped = true;
+    deepseekKey = true;
+    now = T0 + ROUTE_PRIMARY_RETRY_DEFAULT_MS;
+    // The first announcement of a rejection goes to stderr; a repeated one
+    // does not — so this test owns the "first" for its key.
+    _resetCredentialRejectionNotices();
+    const spy = stderrLines();
+    let rProbe: Response;
+    try {
+      rProbe = await app.request("/x", { method: "POST" });
+    } finally {
+      spy.restore();
+    }
+    expect(rProbe.status).toBe(200);
+    expect(await rProbe.text()).toContain("from-second");
+    expect(first.calls).toBe(2);
+    expect(second.calls).toBe(2);
+    expect(third.calls).toBe(2);
+
+    // THE PIN: the announcement names the hop the request really takes next.
+    // The resumed order is local, deepseek, glm: after deepseek comes glm.
+    // (Read as "the candidate after this one, around" it named local — the
+    // candidate this request had just judged unreachable.)
+    const notices = spy.lines.filter((l) => l.includes("rejected its credential"));
+    expect(notices.length).toBe(1);
+    expect(notices[0]).toContain("deepseek rejected its credential");
+    expect(notices[0]).toContain("moving to glm");
+    expect(notices[0]).not.toContain("moving to local");
+  }, 10_000);
+});
+
+describe("#1996 follow-ups — the pins the review asked for", () => {
+  test("S1 (sequential): preference on the 2nd, probe, the 1st AND the 2nd fail, the 3rd serves → the preference moves to the 3rd", async () => {
+    const T0 = 1_000_000;
+    let now = T0;
+    let glmUp = true;
+    const first = candidate(() => retryableFailure());
+    const second = candidate(() => (glmUp ? okResponse("from-second") : retryableFailure()));
+    const third = candidate(() => okResponse("from-third"));
+    const app = bench(first, second, () => now, third);
+
+    // T0: local fails, glm serves and is preferred.
+    const r1 = await app.request("/x", { method: "POST" });
+    expect(await r1.text()).toContain("from-second");
+
+    // T0+P: the probe. The first candidate fails again — a failure the chain
+    // advances on — and so does the second; the third serves.
+    glmUp = false;
+    now = T0 + ROUTE_PRIMARY_RETRY_DEFAULT_MS;
+    const rProbe = await app.request("/x", { method: "POST" });
+    expect(await rProbe.text()).toContain("from-third");
+    expect(first.calls).toBe(2);
+    expect(second.calls).toBe(2);
+    expect(third.calls).toBe(1);
+
+    // THE PIN: the preference MOVED to the third candidate. The probe's
+    // request STARTED at the first (`startIndex` 0) but FOUND the preference
+    // on the second (`prefAtStart` 1), which is still the stored one — so the
+    // compare-and-set is written. The next request is served by the third
+    // candidate, asked first. With `startIndex` in that condition the write
+    // is refused, and that request starts at glm again.
+    now = T0 + ROUTE_PRIMARY_RETRY_DEFAULT_MS + 1_000;
+    const rNext = await app.request("/x", { method: "POST" });
+    expect(await rNext.text()).toContain("from-third");
+    expect(first.calls).toBe(2);
+    expect(second.calls).toBe(2);
+    expect(third.calls).toBe(2);
+  }, 10_000);
+
+  test("N1: a refused write does not re-anchor the period", async () => {
+    const T0 = 1_000_000;
+    const P = ROUTE_PRIMARY_RETRY_DEFAULT_MS;
+    let now = T0;
+    let glmUp = true;
+    const first = candidate(() => retryableFailure());
+    const second = holdable(() => (glmUp ? okResponse("from-second") : retryableFailure()));
+    const third = candidate(() => okResponse("from-third"));
+    const app = bench(first, second, () => now, third);
+
+    // T0: the first candidate fails once, the second serves and is preferred.
+    const r1 = await app.request("/x", { method: "POST" });
+    expect(await r1.text()).toContain("from-second");
+
+    // T0+100: request R starts on the preferred second candidate — and is
+    // held there.
+    const rEntered = second.arm();
+    now = T0 + 100;
+    const reqR = app.request("/x", { method: "POST" });
+    try {
+      await Promise.race([rEntered, afterMs(2_000)]);
+      expect(first.calls).toBe(1); // R did not start at the first candidate
+      expect(second.calls).toBe(2); // it reached the second
+
+      // T0+200: the second candidate fails request Q; the third serves Q and
+      // the preference MOVES to the third. Its period runs to T0+200+P.
+      glmUp = false;
+      now = T0 + 200;
+      const rQ = await app.request("/x", { method: "POST" });
+      expect(await rQ.text()).toContain("from-third");
+      expect(third.calls).toBe(1);
+    } finally {
+      // The second candidate fails R too — after the move.
+      second.open();
+    }
+
+    // T0+300: R advances and the third candidate serves it. R found the
+    // preference on the second; the stored one is the third: a REFUSED write.
+    now = T0 + 300;
+    const rR = await reqR;
+    expect(await rR.text()).toContain("from-third");
+
+    // THE PIN: refused means NOTHING written — the period is not re-anchored
+    // at R's success either. One millisecond short of T0+200+P the first
+    // candidate is still not asked...
+    now = T0 + 200 + P - 1;
+    const rBefore = await app.request("/x", { method: "POST" });
+    expect(await rBefore.text()).toContain("from-third");
+    expect(first.calls).toBe(1);
+
+    // ...and at T0+200+P it is: the period counted from the MOVE is over.
+    // (Re-anchored at T0+300, it would end 100 ms later and this request
+    // would start at the third candidate.)
+    now += 1;
+    const rProbe = await app.request("/x", { method: "POST" });
+    expect(await rProbe.text()).toContain("from-third");
+    expect(first.calls).toBe(2); // local, glm, deepseek: the probe's whole walk
+    expect(second.calls).toBe(4); // r1, R (held), Q, the probe
+    expect(third.calls).toBe(4); // Q, R, the request before the probe, the probe
+  }, 10_000);
+
+  test("N2: `busyAdvanced` is read before the first-candidate exception — a FIRST candidate that serves after a busy advance does not take the preference back", async () => {
+    const T0 = 1_000_000;
+    const P = ROUTE_PRIMARY_RETRY_DEFAULT_MS;
+    let now = T0;
+    let localUp = false;
+    let glmFull = false;
+    const first = candidate(() => (localUp ? okResponse("from-first") : retryableFailure()));
+    const second = candidate(() => (glmFull ? busyExpiry("glm") : okResponse("from-second")));
+    const app = bench(first, second, () => now);
+
+    // T0: local fails, glm serves and is preferred.
+    const r1 = await app.request("/x", { method: "POST" });
+    expect(await r1.text()).toContain("from-second");
+
+    // Local is back and glm is full. A request starts at glm (the
+    // preference), its bounded wait expires there (#1973), and the walk
+    // reaches the FIRST candidate — the request's last attempt — which serves.
+    localUp = true;
+    glmFull = true;
+    const rBusy = await app.request("/x", { method: "POST" });
+    expect(rBusy.status).toBe(200);
+    expect(await rBusy.text()).toContain("from-first");
+    expect(readStepSkip(rBusy)).toBeNull();
+    expect(first.calls).toBe(2);
+    expect(second.calls).toBe(2);
+
+    // THE PIN: that success did not put the preference back on the first
+    // candidate. `!busyAdvanced` is read first and the exception for the
+    // first candidate (`idx === 0`) second — pinned as it is. The next request
+    // starts at glm again; the probe returns the route to the first candidate
+    // when the period ends. (With `!busyAdvanced` moved inside the second
+    // disjunct, the next request starts at the first.)
+    glmFull = false;
+    const rNext = await app.request("/x", { method: "POST" });
+    expect(await rNext.text()).toContain("from-second");
+    expect(first.calls).toBe(2);
+    expect(second.calls).toBe(3);
+
+    // The period, anchored at T0, ends: the probe asks the first candidate.
+    now = T0 + P;
+    const rProbe = await app.request("/x", { method: "POST" });
+    expect(await rProbe.text()).toContain("from-first");
+    expect(first.calls).toBe(3);
+    expect(second.calls).toBe(3);
+  }, 10_000);
 });

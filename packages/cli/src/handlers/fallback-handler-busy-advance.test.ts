@@ -162,6 +162,21 @@ function limitedCandidate(opts: {
   return { handler, release: () => releaseHold?.() };
 }
 
+/**
+ * Rejects after `ms` with a message naming `what` — the guard a wait that must
+ * not reach the test timeout races against. The timer is unref'd: a guard the
+ * request has beaten must not hold the process open.
+ */
+function within(ms: number, what: string): Promise<never> {
+  return new Promise((_, reject) => {
+    const timer = setTimeout(
+      () => reject(new Error(`${what} was not answered within ${ms}ms`)),
+      ms
+    );
+    (timer as { unref?: () => void }).unref?.();
+  });
+}
+
 function stderrSpy(): { lines: string[]; restore: () => void } {
   const lines: string[] = [];
   const realWrite = process.stderr.write.bind(process.stderr);
@@ -204,29 +219,33 @@ describe("#1973 — the plain route bounds a non-last candidate's busy wait", ()
     const app = new Hono();
     app.post("/x", (c) => fh.handle(c, PAYLOAD));
 
-    // Call 1 takes the local engine's only slot and holds it.
+    // Call 1 takes the local engine's only slot and holds it — until this
+    // test releases it, in its `finally`. NOT by a release timer: one would be
+    // registered BEFORE the bounded wait's own 50 ms timer, and the test would
+    // then rest on a stalled loop running two expired timers in deadline order.
     const holdPromise = app.request("/x", { method: "POST" });
-    await new Promise((r) => setTimeout(r, 60));
-    expect(held).toBe(1);
-    // Free the holder at 300 ms — long past the 50 ms bound. WITHOUT the
-    // change, call 2 waits for THIS release (unbounded FIFO), then the local
-    // engine serves: the assertions below fail (wrong server, too slow).
-    // WITH the change, call 2 advances at the bound, well before the release.
-    setTimeout(() => first.release(), 300);
+    try {
+      await new Promise((r) => setTimeout(r, 60));
+      expect(held).toBe(1);
 
-    // Call 2 finds the local engine full: bounded wait, then the successor.
-    const t0 = Date.now();
-    const r2 = await app.request("/x", { method: "POST" });
-    const waited = Date.now() - t0;
-    expect(r2.status).toBe(200);
-    expect(await r2.text()).toContain("from-glm");
-    expect(secondCalls).toBe(1);
-    expect(waited).toBeLessThan(300); // the 50 ms bound, never the holder's 300 ms lease
-    // THE WIRE PIN: the client never sees the busy answer nor its header.
-    expect(r2.headers.get(STEP_SKIP_HEADER)).toBeNull();
-    expect(readStepSkip(r2)).toBeNull();
-
-    await holdPromise;
+      // Call 2 finds the local engine full: bounded wait, then the successor.
+      // WITHOUT the advance it waits for the holder, which is not released
+      // while the test runs: the guard answers in its place (a clean red,
+      // never a hang to the test timeout).
+      const r2 = await Promise.race([
+        app.request("/x", { method: "POST" }),
+        within(3_000, "call 2"),
+      ]);
+      expect(r2.status).toBe(200);
+      expect(await r2.text()).toContain("from-glm");
+      expect(secondCalls).toBe(1);
+      // THE WIRE PIN: the client never sees the busy answer nor its header.
+      expect(r2.headers.get(STEP_SKIP_HEADER)).toBeNull();
+      expect(readStepSkip(r2)).toBeNull();
+    } finally {
+      first.release();
+      await holdPromise;
+    }
   }, 10_000);
 
   test("P2: a slot frees BEFORE the bound → the FIRST candidate serves (the bound is a ceiling, never a demotion)", async () => {
@@ -425,34 +444,48 @@ describe("#1973 — the plain route bounds a non-last candidate's busy wait", ()
 
   test("one countable console line per advance, naming the endpoint and the waited time", async () => {
     const spy = stderrSpy();
-    try {
-      let held = 0;
-      const first = limitedCandidate({
-        label: "local",
-        serveText: "from-local",
-        onHold: () => {
-          held += 1;
-        },
-      });
-      const second: ModelHandler = {
-        handle: async () => okResponse("from-glm"),
-        shutdown: async () => {},
-      };
-      const fh = new FallbackHandler([
-        { name: "local", handler: first.handler },
-        { name: "glm", handler: second },
-      ]);
-      const app = new Hono();
-      app.post("/x", (c) => fh.handle(c, PAYLOAD));
+    let held = 0;
+    const first = limitedCandidate({
+      label: "local",
+      serveText: "from-local",
+      onHold: () => {
+        held += 1;
+      },
+    });
+    const second: ModelHandler = {
+      handle: async () => okResponse("from-glm"),
+      shutdown: async () => {},
+    };
+    const fh = new FallbackHandler([
+      { name: "local", handler: first.handler },
+      { name: "glm", handler: second },
+    ]);
+    const app = new Hono();
+    app.post("/x", (c) => fh.handle(c, PAYLOAD));
 
-      const holdPromise = app.request("/x", { method: "POST" });
+    // Call 1 takes the local engine's only slot and holds it — until the
+    // `finally` releases it.
+    //
+    // This test used to free the holder with a 300 ms timer, as P1 did, and
+    // was reported unstable on another seat (2 reds in ~30 passes, bun 1.4.x;
+    // not reproduced here in 40). A release timer is registered BEFORE the
+    // bounded wait's own 50 ms timer: the test rested on a stalled loop
+    // running two expired timers in deadline order, and a loop stalled past
+    // both deadlines that ran the release first freed the slot to call 2 —
+    // no busy answer, no advance line. The holder is now released by the test
+    // itself, so no order of timers can change the outcome.
+    const holdPromise = app.request("/x", { method: "POST" });
+    try {
       await new Promise((r) => setTimeout(r, 60));
       expect(held).toBe(1);
-      // Same anti-deadlock release as P1: WITHOUT the advance, call 2 waits
-      // for the holder and the local engine serves (no busy advance line →
-      // red). WITH the advance, the line is emitted at the bound.
-      setTimeout(() => first.release(), 300);
-      const r2 = await app.request("/x", { method: "POST" });
+      // Call 2 finds the local engine full and advances at the bound: the
+      // line is emitted there. WITHOUT the advance call 2 waits for the
+      // holder, which is not released while the test runs: the guard answers
+      // in its place (a clean red).
+      const r2 = await Promise.race([
+        app.request("/x", { method: "POST" }),
+        within(3_000, "call 2"),
+      ]);
       expect(r2.status).toBe(200);
 
       const advances = spy.lines.filter(
@@ -460,8 +493,9 @@ describe("#1973 — the plain route bounds a non-last candidate's busy wait", ()
       );
       expect(advances.length).toBe(1);
       expect(advances[0]).toContain("wait="); // the waited time, from the skip detail
-      await holdPromise;
     } finally {
+      first.release();
+      await holdPromise;
       spy.restore();
     }
   }, 10_000);

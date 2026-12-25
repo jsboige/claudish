@@ -20,6 +20,7 @@ import { abortedResponse, callAborted } from "./shared/call-context.js";
 import { isClientGoneResponse } from "./shared/client-gone.js";
 import { decideHopFailure } from "./shared/hop-decision.js";
 import { hasQuotaExhaustionWording } from "./shared/quota-exhaustion.js";
+import { isClaudishConnectionVerdict } from "./shared/recovery-marker.js";
 import { isSubscriptionProvider } from "./shared/remote-provider-types.js";
 import {
   cascadeStepBusyWaitMs,
@@ -80,6 +81,14 @@ export class FallbackHandler implements ModelHandler {
     // below writes the preference only while that is still the stored one.
     const prefAtStart = this.lastSuccessIndex;
     const startIndex = this.resolveStartIndex();
+    // #1984 — THE PROBE (#1982): this request found the preference on another
+    // candidate and the period over, so it starts at the first one.
+    const probing = startIndex === 0 && prefAtStart !== 0;
+    // The candidates this request asks, in order: the chain from `startIndex`,
+    // around once. A probe that resumes (below) has its order replaced.
+    let order = walkOrder(startIndex, this.candidates.length);
+    // The candidate a probe resumed at, when it did. Its success writes nothing.
+    let resumedAt: number | undefined;
     // The first candidate whose credential was rejected. The chain moves past
     // it like any retryable failure; this is kept because its message (log in
     // again, renew the key) is the one a user can act on, so an exhausted chain
@@ -118,7 +127,7 @@ export class FallbackHandler implements ModelHandler {
 
     try {
       for (let attempt = 0; attempt < this.candidates.length; attempt++) {
-        const idx = (startIndex + attempt) % this.candidates.length;
+        const idx = order[attempt];
         const { name, handler, provider } = this.candidates[idx];
         const isLast = attempt === this.candidates.length - 1;
         // An internal call whose deadline passed (call-context.ts) never reaches
@@ -198,7 +207,15 @@ export class FallbackHandler implements ModelHandler {
             // the request still holds the preference it found on arrival.
             // ONE exception — the FIRST candidate served: that is the latest
             // news about the candidate the route wants, whoever asks next.
-            if (!busyAdvanced && (idx === 0 || prefAtStart === this.lastSuccessIndex)) {
+            // #1984 — nor by a probe RESUMED at the preferred candidate (see
+            // the resume below): it is there only because the first candidate
+            // cannot be reached, which is no news. The preference stays and the
+            // period, restarted at the take, is not re-anchored.
+            if (
+              !busyAdvanced &&
+              idx !== resumedAt &&
+              (idx === 0 || prefAtStart === this.lastSuccessIndex)
+            ) {
               // #1982 — the period is anchored when the preference is TAKEN (or
               // moves to another candidate), never renewed by every later success
               // on the already-preferred candidate: under steady traffic that
@@ -215,6 +232,36 @@ export class FallbackHandler implements ModelHandler {
               }
             }
             return response;
+          }
+
+          // #1984 — the probe met claudish's own verdict that the FIRST candidate
+          // cannot be reached (`isClaudishConnectionVerdict`: the 503 hold or
+          // the 400 `connection_error`). That verdict never advances a chain — a
+          // network fault must not walk a subscription user onto metered billing
+          // (`recovery-marker.ts`) — so `decideHopFailure` stops every request
+          // there, and stopped this one too: once per period a client received
+          // a terminal answer while the preferred candidate was serving.
+          //
+          // The probe has its answer — the first candidate is still down — and
+          // the request resumes at the PREFERRED candidate. It was already
+          // elected: every other request of the period starts there, so no
+          // provider is engaged that the period had not engaged already. From
+          // there the walk is the usual one, minus the first candidate, which
+          // this request has just judged. Nothing is pushed to `errors`: the
+          // verdict is not folded into a combined answer
+          // (`exhaustedChainStatus`); it is said once, here.
+          if (probing && idx === 0 && isClaudishConnectionVerdict(response.headers)) {
+            const preferredName = this.candidates[prefAtStart]?.name ?? `#${prefAtStart}`;
+            logStderr(
+              `[Fallback] ${name} cannot be reached — resuming at ${preferredName}, ` +
+                "the preference stays (#1982)"
+            );
+            order = [
+              idx,
+              ...walkOrder(prefAtStart, this.candidates.length).filter((i) => i !== idx),
+            ];
+            resumedAt = prefAtStart;
+            continue;
           }
 
           // Clone before reading body so we can still return the original if needed.
@@ -297,7 +344,7 @@ export class FallbackHandler implements ModelHandler {
               errors.push({ provider: name, status: response.status, message: errorBody });
               if (!firstRejection) firstRejection = { name, response, body: errorBody };
               if (!isLast) {
-                const next = this.candidates[(idx + 1) % this.candidates.length];
+                const next = this.candidates[order[attempt + 1]];
                 announceCredentialRejection({ name, provider }, response.status, errorBody, next);
               }
               continue;
@@ -332,7 +379,7 @@ export class FallbackHandler implements ModelHandler {
             // retryability check: by here a terminal 429 has been remapped to 400,
             // so a status-gated test would advance SILENTLY and lose the notice.
             if (hasQuotaExhaustionWording(errorBody)) {
-              const next = this.candidates[(idx + 1) % this.candidates.length];
+              const next = this.candidates[order[attempt + 1]];
               announceSpentAllowance({ name, provider }, response.status, errorBody, next);
             } else {
               logStderr(
@@ -379,19 +426,26 @@ export class FallbackHandler implements ModelHandler {
    * A preference for a candidate other than the first is a detour taken after
    * a failure, not a new route: it expires `CLAUDISH_ROUTE_PRIMARY_RETRY_MS`
    * after it was taken, and the request that finds it expired starts at the
-   * FIRST candidate again. If that one fails, `handle()` advances as usual and
-   * the successor's success takes a fresh preference for one more period.
+   * FIRST candidate again. When that one fails with a failure the chain
+   * advances on, `handle()` advances as usual and the successor's success
+   * takes a fresh preference for one more period. ONE failure does not advance
+   * on this base: claudish's own verdict that the first candidate cannot be
+   * reached (`isClaudishConnectionVerdict`). The probe request then resumes at
+   * the preferred candidate and writes nothing (`handle()`, #1984).
    * `0` keeps today's behaviour: the preference never expires.
    *
    * That return is a PROBE, taken by ONE request per period. The stored
    * preference is left where it is and the period restarts here, so a request
    * arriving while the probe is in flight starts at the preferred candidate
    * instead of paying, with every other request, a first candidate that is
-   * full or hangs. Only the probe's own outcome moves the preference: the
-   * first candidate serving puts it back on the first; a busy first candidate
-   * (#1973) leaves it as it was for the restarted period. A request already
-   * in flight when the probe is won does not move it back (#1989 — see the
-   * success block).
+   * full or hangs. What the probe's own outcome moves is its WIN: the first
+   * candidate serving puts the preference back on the first. A probe the first
+   * candidate does not win leaves the preference where it is — a full first
+   * candidate (#1973) and an unreachable one (#1984) write nothing at all, and
+   * a first candidate that failed leaves the rest of the walk to move it, like
+   * any request's. Other requests keep moving the preference while a probe is
+   * in flight, and the win still wins over them (#1989 — see the success
+   * block).
    */
   private resolveStartIndex(): number {
     const preferred = this.lastSuccessIndex;
@@ -676,6 +730,16 @@ function parseErrorMessage(body: string): string {
 function queueExpiryWaitText(detail: string | undefined): string | null {
   const match = detail ? /\bwait=(\d+)ms\b/.exec(detail) : null;
   return match ? `${match[1]}ms` : null;
+}
+
+/**
+ * The order a request asks the candidates in: from `start` to the end of the
+ * chain, then around from the first — each candidate once (#1984).
+ */
+function walkOrder(start: number, count: number): number[] {
+  const order: number[] = [];
+  for (let attempt = 0; attempt < count; attempt++) order.push((start + attempt) % count);
+  return order;
 }
 
 export const ROUTE_PRIMARY_RETRY_DEFAULT_MS = 600_000;

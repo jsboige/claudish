@@ -1435,9 +1435,13 @@ success block:
   the stored preference stays where it is and the period restarts at the take,
   so a request arriving while the probe is in flight starts at the preferred
   candidate instead of paying, with every other request, a first candidate that
-  is full or hangs. Only the probe's own outcome moves the preference — the
-  first candidate serving puts it back on the first; a full first candidate
-  (#1973) leaves it as it was for the restarted period.
+  is full or hangs. What the probe's own outcome moves is its WIN: the first
+  candidate serving puts the preference back on the first. A probe the first
+  candidate does not win leaves the preference where it is — a full first
+  candidate (#1973) and an unreachable one (#1984, below) write nothing at
+  all; a first candidate that FAILED leaves the rest of the walk to move it,
+  like any request's. Other requests keep moving the preference while a probe
+  is in flight, and the win still wins over them (#1989, next).
 - **#1989 — the preference is a compare-and-set.** A success writes the
   preference only while the request still holds the preference it found on
   arrival. A request already in flight when the probe was won — one that
@@ -1447,12 +1451,24 @@ success block:
   first candidate serving always puts the preference back on the first, even
   when another request moved it while the probe was in flight — the latest
   news about the candidate the route wants.
+- **#1984 — the probe resumes at the preferred candidate when the first cannot
+  be reached.** On this base a chain never advances on claudish's own verdict
+  that a host cannot be reached (`isClaudishConnectionVerdict`, the 400
+  `connection_error` and the 503 recovery hold — `recovery-marker.ts`), so the
+  probe stopped there too: once per period a client received a terminal 400
+  (or the hold) while the preferred candidate was serving. The probe request —
+  the one that found the preference on another candidate and the period over —
+  now resumes at the PREFERRED candidate and writes nothing: not the
+  preference, and not the period, which stays anchored at the take. That
+  candidate was already elected, so no provider is engaged that the period had
+  not engaged. From there the walk is the usual one, minus the first
+  candidate. Every other request still gets the verdict as it is.
 
-
-One countable line names the return, per probe:
+One countable line each, per probe:
 
 ```sh
 docker logs claudish-proxy --since 24h 2>&1 | grep -F 'returning to'   # … (#1982)
+docker logs claudish-proxy --since 24h 2>&1 | grep -F 'cannot be reached — resuming at'   # … (#1984)
 ```
 
 Pins: `packages/cli/src/handlers/fallback-handler-busy-advance.test.ts`
@@ -1460,4 +1476,6 @@ Pins: `packages/cli/src/handlers/fallback-handler-busy-advance.test.ts`
 it has no 1302 patience to pin) and
 `packages/cli/src/handlers/fallback-handler-primary-retry.test.ts` (pins 1–5,
 X1 = the cross of both grains, X2 = one probe per period, X3/X4 = an in-flight
-request does not undo the return, X5 = the probe's win wins — #1989).
+request does not undo the return, X5 = the probe's win wins — #1989;
+C1–C6 = the #1984 resume, S1/N1/N2 = the sequential move, the refused write
+and the busy advance over the first-candidate exception).
