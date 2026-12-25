@@ -15,7 +15,11 @@
  *     the #1405 refusal, the #1963 503 and the wire label below all read the
  *     same table, so two labels of one answer cannot drift apart.
  *   - `RELAY_LOCAL_HEADER` — the label: `x-claudish-relay-local: <mode>` rides
- *     every ERROR answer (status >= 400) a relay seat rendered locally.
+ *     the ERROR answers (status >= 400) of the LOCAL SERVING PIPELINE. An
+ *     answer returned before any routing decision (bad-JSON 400, drain freeze,
+ *     lane stop) names no skipped route and stays unlabelled; the missing-model
+ *     400 of /v1/messages, above the relay branch, is labelled by its own
+ *     guard only when a loop-back or a dead relay skipped the forward.
  *   - `markRelayLocalAnswer(c, mode)` / `relayLocalAnswerMode(c) /
  *     `isRelayLocalAnswer` — per request: did it enter the local serving
  *     pipeline (i.e. no forward answered it), and WHY, as decided at routing.

@@ -974,8 +974,8 @@ The usage ledger (#1697) now tells the truth about who answered: the hop's 401 i
 (`status:"refused_local"`). Before, the 401 attempt *was* the final line, and a reader concluded the
 caller got it.
 
-**Every error answer a relay seat rendered locally names its route (#1963 B).** An answer the seat
-produced itself while in relay mode carries **`x-claudish-relay-local: autonomous |
+**An error answer of the local serving pipeline names its route (#1963 B).** An answer the seat
+produced itself after the routing decision carries **`x-claudish-relay-local: autonomous |
 forward-fell-through | loop-back`** — one vocabulary shared with the #1405 message, so a header and
 a sentence never disagree. Only answers with status ≥ 400: a healthy locally-served 200 is NOT
 labelled, deliberately — that label would mean rebuilding a live SSE stream on the path that runs
@@ -984,6 +984,14 @@ mark is set right after the relay branch decides not to forward, and the label i
 middleware (Hono: a middleware must assign `c.res`, not return a response, when the route has already
 finalised). A forward that the hub answered — including the hub's own 401 — carries no label: the hub
 is the route, and it is not local.
+
+Stated coverage (review 25/12): the answers returned **before** the routing decision carry no label
+— the bad-JSON 400, the drain-freeze 503 and the lane-stop refusal return above the relay branch,
+and no route was skipped for them. The one guard above the branch that DOES label is the
+`missing required field: model` 400 of `/v1/messages`: it is labelled only when a loop-back or a
+dead relay really skipped the forward (`loop-back` / `autonomous`), and a NOMINAL seat's 400 carries
+no label — nothing was forwarded, and `forward-fell-through` would name a route the request never
+took.
 
 **The mode is the one DECIDED AT ROUTING, not the relay state at the answer (review 24/12).** The
 route reads `relay.alive` once, before its relay branch, and stores the resulting mode with the mark
@@ -996,16 +1004,21 @@ seat: the route was a fall-through, and the seat's liveness is already false whe
 
 Two consequences, both pinned: the local 400 `missing required field: model` of `/v1/messages`
 returns BEFORE the relay branch (it must — a NOMINAL forward of `{}` made the hub pay a 500, #1422),
-so it carries no routing mark and is labelled **in the guard**, with the relay state read there — the
-guard IS the routing moment for that answer (on `/v1/chat/completions` the same guard sits after the
-branch and the mark, so the middleware labels it); and the #1405 missing-credential refusal is raised
-by a routing read (`requestBucketOf`) that this fix leaves untouched — the mark is set before that
-read, so the refusal's sentence is built from the stored mode and from nothing else: no stored mode,
-no refusal.
+so it carries no routing mark and is labelled **in the guard**, and only when the seat really
+skipped a forward: a loop-back (`requestLoopedBack(c)`, the own id in the hop list) or a dead relay
+(`!relay.alive`) — `loop-back` / `autonomous`. On a NOMINAL seat the same 400 carries **no** label:
+the guard ran before any forward, no route was skipped, and `forward-fell-through` would name a
+route the request never took (review 25/12). On `/v1/chat/completions` the same guard sits after the
+branch and the mark, so the middleware labels it with the stored mode. And the #1405
+missing-credential refusal is raised by a routing read (`requestBucketOf`) that this fix leaves
+untouched — the mark is set before that read, so the refusal's sentence is built from the stored
+mode and from nothing else: no stored mode, no refusal.
 
 Not covered, stated: the native lane's own 401s (#296 is a 403, the OAuth-refresh 401 is built
 elsewhere) are not marked, so they are not converted; the marker is per-process, so it does not
-survive a hub hop — which is exactly what the NOMINAL-forward rule needs.
+survive a hub hop — which is exactly what the NOMINAL-forward rule needs. And when two credentialed
+hops both answer 401, the fallback handler returns its own 502 `all_providers_failed` (built without
+the upstream-auth marker), so (A) does not apply there: no conversion, no `retry-after`.
 
 ### The stored-key startup probe (C) — opt-in, an observation, never an actuator
 

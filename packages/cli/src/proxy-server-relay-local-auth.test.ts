@@ -290,8 +290,18 @@ async function ledgerLines(n: number): Promise<Record<string, unknown>[]> {
 /** The vocabulary a relayed 5xx must never speak: it would read as a wall somewhere up the chain. */
 const QUOTA_WORDS = ["quota", "rate limit", "exhausted", "credit", "billing", "plan"];
 
-beforeEach(() => {
+beforeEach(async () => {
   __resetUsageLedger();
+  // #1971 family (review 25/12): a previous test's ledger append may still be
+  // in flight when the reset bumps its epoch — abandoned by the drain, but the
+  // append that already started still settles on the disk. Wiping the directory
+  // before it lands lets that line reappear in THIS test's fresh directory
+  // (measured: `req_n: 5, relay: "hub"` beside the request under test's
+  // `req_n: 6`). Wait — bounded — for the drain to settle, then wipe.
+  const until = Date.now() + 2000;
+  while (!__usageLedgerIdle() && Date.now() < until) {
+    await new Promise((r) => setTimeout(r, 5));
+  }
   __resetCaptureDirMemo();
   // The relay mailbox is process-wide. No relay state machine runs in this
   // harness (the seat is handed to createProxyServer pre-built), so the plane
@@ -721,11 +731,11 @@ describe("#1963 (B): an error answer a relay seat rendered locally names why", (
     expect(headers.get("x-claudish-upstream-auth")).toBeNull();
   });
 
-  test("the local 400 'missing model' — answered BEFORE the relay branch — is labelled too (review 24/12)", async () => {
+  test("the local 400 'missing model' — answered BEFORE the relay branch — is labelled autonomous on a dead relay (review 24/12)", async () => {
     // The guard must stay before any forward (#1422): the request is malformed,
-    // so it is refused locally even on a LIVE relay. That early return carries no
-    // routing mark; without the in-guard label it would be the one local error
-    // the seat produced without naming its route.
+    // so it is refused locally. That early return carries no routing mark; the
+    // guard labels it itself — here on an AUTONOMOUS seat, where the forward
+    // really was skipped.
     const port = await spinRelay(false);
     const res = await nativeFetch(`http://127.0.0.1:${port}/v1/messages`, {
       method: "POST",
@@ -737,6 +747,43 @@ describe("#1963 (B): an error answer a relay seat rendered locally names why", (
     expect(res.headers.get("x-claudish-relay-local")).toBe("autonomous");
     // No upstream was paid, and nothing was forwarded.
     expect(hopAuth).toHaveLength(0);
+    expect(forwards).toHaveLength(0);
+  });
+
+  test("the same 400 on a NOMINAL seat carries NO label — no forward was tried, so there is no route to name (review 25/12)", async () => {
+    // The guard sits BEFORE the relay branch: on a live hub nothing was
+    // forwarded and nothing fell through. Labelling `forward-fell-through`
+    // would name a route the request never took (review 25/12).
+    const port = await spinRelay(true);
+    const res = await nativeFetch(`http://127.0.0.1:${port}/v1/messages`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", connection: "close" },
+      body: JSON.stringify({ max_tokens: 16, messages: [{ role: "user", content: "hi" }] }),
+    });
+    expect(res.status).toBe(400);
+    expect(await res.text()).toContain("missing required field: model");
+    expect(res.headers.get("x-claudish-relay-local")).toBeNull();
+    expect(hopAuth).toHaveLength(0);
+    expect(forwards).toHaveLength(0);
+  });
+
+  test("the same 400 on a LOOP-BACK request is labelled loop-back — the other arm of the guard's condition", async () => {
+    // A forward coming back to this seat with its own id in the hop list is not
+    // sent to the hub: this local answer did skip a forward, and its label names
+    // which route was skipped.
+    const port = await spinRelay(true);
+    const res = await nativeFetch(`http://127.0.0.1:${port}/v1/messages`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        connection: "close",
+        [HOPS_HEADER]: getInstanceId(),
+      },
+      body: JSON.stringify({ max_tokens: 16, messages: [{ role: "user", content: "hi" }] }),
+    });
+    expect(res.status).toBe(400);
+    expect(await res.text()).toContain("missing required field: model");
+    expect(res.headers.get("x-claudish-relay-local")).toBe("loop-back");
     expect(forwards).toHaveLength(0);
   });
 
@@ -811,5 +858,53 @@ describe("#1963 (review 24/12): the label names the route the request actually t
     );
     expect(result.raw?.error?.message).not.toContain("fell through");
     expect(authRefusalLine(lines)).toContain(`"${MODEL}" (autonomous)`);
+  });
+});
+
+// ---- the OpenAI ingress reads the SAME routing-time mode (review 25/12) -------
+
+describe("#1963 (review 25/12): the OpenAI ingress reads the same routing-time mode", () => {
+  // The two mutants that survived the 24/12 bench, both on /v1/chat/completions:
+  // a late read at the #1405 site (a re-read of `relay.alive` at the throw) and
+  // a mark that stores a fixed mode. Each pin below is red on its mutant.
+  const BARE = "totally-unknown-model-xyz-1963";
+  const relayOnlyRouting = { routing: { [BARE]: ["google@gemini-2.0-flash"] } };
+
+  test("the #1405 refusal on /v1/chat/completions reads the stored mode, not the state at the throw — the seat flips mid-forward", async () => {
+    // No credential for BARE on this seat → #1405's missing-credential refusal.
+    // The forward was ATTEMPTED on a live relay and THIS attempt's failure flips
+    // the seat (consecutiveFail=2): `alive` is false when the refusal is built.
+    // A late read would label `autonomous`; the routing-time mode is a
+    // fall-through — a forward that was tried.
+    writeConfig(relayOnlyRouting);
+    const port = await spinRelay(true, undefined, 2);
+    const { status, raw, headers } = await ask(port, {
+      route: "/v1/chat/completions",
+      model: BARE,
+    });
+
+    expect(status).toBe(503);
+    expect(forwards.length).toBeGreaterThan(0); // a forward WAS attempted
+    expect(activeRelay?.alive).toBe(false); // …and its failure flipped the seat
+    expect(headers.get("retry-after")).toBe("30");
+    expect(raw?.error?.message).toContain("the forward to the hub fell through");
+    expect(raw?.error?.message).not.toContain("AUTONOMOUS");
+    expect(headers.get("x-claudish-relay-local")).toBe("forward-fell-through");
+  });
+
+  test("the /v1/chat/completions mark stores the routing mode — a live relay whose forward falls through names forward-fell-through, never a fixed mode", async () => {
+    // Same dead stored OpenRouter key as the (A) pins, on a NOMINAL seat whose
+    // forward falls through: the OpenRouter hop answers 401 → the seat's 503.
+    // The mode was decided at routing (forward-fell-through); a mark that stores
+    // a fixed mode would name `autonomous` in both the header and the sentence.
+    const port = await spinRelay(true);
+    const { status, raw, headers } = await ask(port, { route: "/v1/chat/completions" });
+
+    expect(forwards).toHaveLength(2); // the attempt + its absorbed retry (#80)
+    expect(status).toBe(503);
+    expect(raw?.error?.message).toContain("the forward to the hub fell through");
+    expect(raw?.error?.message).not.toContain("AUTONOMOUS");
+    expect(headers.get("retry-after")).toBe("30");
+    expect(headers.get("x-claudish-relay-local")).toBe("forward-fell-through");
   });
 });

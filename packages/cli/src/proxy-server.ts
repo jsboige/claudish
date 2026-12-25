@@ -420,8 +420,10 @@ function relayLocalAuthRefusal(
   response: Response
 ): { message: string; model: string; mode: string; hop: string; retryAfterSec: number } | null {
   const mode = relayLocalAnswerMode(c);
-  // `!mode` is implied by `!relay?.upstream` (a configured relay always marks
-  // before either call site); kept as the guard — an equivalent mutant (review 24/12).
+  // On a configured relay `mode` is always set before either call site (both
+  // sit after the mark), so `!mode` can only be reached with `!relay?.upstream`;
+  // dropping the conjunct is an equivalent mutant (review 24/12). Kept as the
+  // function's contract — no mark, no refusal.
   if (!relay?.upstream || !relayLocalRefusalEnabled() || !mode) return null;
   if (!isUpstreamAuthRefusal(response)) return null;
   const hop = upstreamAuthRefusalHop(c);
@@ -4661,13 +4663,16 @@ export async function createProxyServer(
     );
   };
 
-  // #1963 (B) — every ERROR answer a relay seat rendered locally names why
-  // (`x-claudish-relay-local: autonomous|forward-fell-through|loop-back`). The
-  // route marks the request the moment it enters the local serving pipeline
-  // (after the relay branch); this wrapper labels whatever it returned. A plain
-  // seat — and every NOMINAL forward, which returns above the mark — is never
-  // marked: untouched. A healthy answer is never rebuilt (relay-local-answer.ts
-  // states why).
+  // #1963 (B) — an ERROR answer of a relay seat's LOCAL SERVING PIPELINE names
+  // why (`x-claudish-relay-local: autonomous|forward-fell-through|loop-back`).
+  // The route marks the request the moment it enters the local serving pipeline
+  // (after the relay branch); this wrapper labels whatever it returned. Answers
+  // returned BEFORE the routing decision (bad-JSON 400, drain freeze, lane stop)
+  // name no skipped route and stay unlabelled; the missing-model 400 of
+  // /v1/messages is labelled in its own guard, and only for a loop-back or a
+  // dead relay (review 25/12). A plain seat — and every NOMINAL forward, which
+  // returns above the mark — is never marked: untouched. A healthy answer is
+  // never rebuilt (relay-local-answer.ts states why).
   const labelRelayLocalErrorAnswer = async (
     c: Context,
     next: () => Promise<void>
@@ -4729,21 +4734,23 @@ export async function createProxyServer(
       // point, so there is nothing to close: the client gets the ordinary
       // error envelope, not a half-open stream.
       if (typeof body.model !== "string" || body.model.length === 0) {
-        // #1963 (review 24/12) — this 400 returns BEFORE the relay branch, so it
-        // carries no routing mark and the (B) middleware would label nothing.
-        // It is a LOCAL answer all the same (no forward was attempted): the
-        // label is applied here rather than by moving the guard, which MUST stay
-        // before any forward (#1422 — a NOMINAL forward of `{}` made the hub
-        // pay a 500). The relay state is read here, at routing.
+        // #1963 (review 24/12, corrected by the review of 25/12) — this 400
+        // returns BEFORE the relay branch, so it carries no routing mark and the
+        // (B) middleware would label nothing. The label may name a skipped route
+        // ONLY when the seat really skipped one: a loop-back (own id in the hop
+        // list) or a dead relay (AUTONOMOUS). On a NOMINAL relay the guard sits
+        // before the forward and NO forward was attempted — `relayLocalMode`
+        // would say `forward-fell-through`, a route this request never took — so
+        // that 400 carries no label: it is the client's error, not the relay's
+        // state. The guard MUST stay before any forward (#1422 — a NOMINAL
+        // forward of `{}` made the hub pay a 500).
         const refusal = c.json(
           wrapAnthropicError(400, "missing required field: model", "invalid_request_error"),
           400
         );
-        return options.relay?.upstream
-          ? labelRelayLocalError(
-              refusal,
-              relayLocalMode(options.relay, requestLoopedBack(c))
-            )
+        const loopedBack = options.relay?.upstream ? requestLoopedBack(c) : false;
+        return options.relay?.upstream && (loopedBack || !options.relay.alive)
+          ? labelRelayLocalError(refusal, relayLocalMode(options.relay, loopedBack))
           : refusal;
       }
 
