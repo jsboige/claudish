@@ -215,6 +215,10 @@ import {
 } from "./shared/format/identity-filter.js";
 import { inlineSystemAsUserText } from "./shared/format/inline-system.js";
 import { stripReasoningContent } from "./shared/format/openai-messages.js";
+import {
+  CLIENT_RESPONSE_FORMAT_CONTEXT_KEY,
+  responseFormatNotSentLine,
+} from "./shared/format/openai-request-to-anthropic.js";
 import { removeProviderRefusedText } from "./shared/format/provider-refused-text.js";
 import { aliasToolsForProvider } from "./shared/format/tool-name-alias.js";
 import { toolReferencesAsText } from "./shared/format/tool-reference-text.js";
@@ -632,6 +636,15 @@ export interface ComposedHandlerOptions {
    * `DEFAULT_CODE_MODE_SETTING` (`auto`). Read only on the `openai-codex` request path.
    */
   codeMode?: CodeModeSetting;
+  /**
+   * #1993 — this lane takes the client's `response_format` (step 5a-quater).
+   * The custom-endpoint loader sets it on the OpenAI-wire transports only
+   * (simple `openai`, complex `openai` and `litellm`); no built-in provider
+   * receives it, although a built-in provider speaks `openai-sse` too. On
+   * `main` the marker is the presence of #1872's `reasoningEffortKnob`, which
+   * this branch does not carry yet.
+   */
+  forwardsResponseFormat?: boolean;
   /**
    * Test seam for the session-event registry. Defaults to the process-wide
    * singleton. Only tests should pass this.
@@ -2354,6 +2367,25 @@ export class ComposedHandler implements ModelHandler {
     // Model adapter may also need to post-process (e.g., strip unsupported thinking params)
     if (this.modelAdapter && this.modelAdapter !== adapter) {
       this.modelAdapter.prepareRequest(requestPayload, claudeRequest);
+    }
+
+    // 5a-quater. #1993 — the client's `response_format`: the /v1/chat/completions
+    // route puts it in the Context, and it is written here verbatim on the
+    // OpenAI wire of a custom endpoint (`forwardsResponseFormat`). Any other
+    // lane does not receive it and says so on the console: a dropped format
+    // answers free text with a 200, which the client cannot tell from
+    // disobedience. Judged per handler, so a cascade step onto another wire
+    // carries nothing.
+    const clientResponseFormat = (c as { get?: (key: string) => unknown })?.get?.(
+      CLIENT_RESPONSE_FORMAT_CONTEXT_KEY
+    );
+    if (clientResponseFormat !== undefined) {
+      const wire = this.resolveStreamFormat();
+      if (this.options.forwardsResponseFormat === true && wire === "openai-sse") {
+        (requestPayload as { response_format?: unknown }).response_format = clientResponseFormat;
+      } else {
+        log(responseFormatNotSentLine(this.provider.displayName, wire), true);
+      }
     }
     const toolNameMap = adapter.getToolNameMap();
 

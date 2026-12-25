@@ -19,6 +19,8 @@
  * body rather than killing the request (never-hang priority).
  */
 
+import { log } from "../../../logger.js";
+
 /** Anthropic image source. */
 function imageSourceFromImageUrl(url: string): any {
   // data:[<mediatype>][;base64],<data>
@@ -124,6 +126,55 @@ function mapTools(tools: any[] | undefined): any[] | undefined {
     out.push(tool);
   }
   return out.length ? out : undefined;
+}
+
+/**
+ * #1993 — the client's `response_format` (OpenAI structured outputs). The
+ * Anthropic request shape has no such field, so the converter below writes
+ * nothing of it; the route puts it in the Hono Context under this key and
+ * ComposedHandler writes it back verbatim, on the OpenAI wire of a custom
+ * endpoint only (composed-handler.ts, step 5a-quater). The converted body
+ * keeps today's shape and bytes, for every lane.
+ */
+export const CLIENT_RESPONSE_FORMAT_CONTEXT_KEY = "claudishClientResponseFormat";
+
+const CLIENT_RESPONSE_FORMAT_TYPES: ReadonlySet<string> = new Set([
+  "text",
+  "json_object",
+  "json_schema",
+]);
+
+/**
+ * #1993 — the line a serving lane writes when it was asked for a
+ * `response_format` and does not send it. One wording for every lane.
+ */
+export function responseFormatNotSentLine(provider: string, wire: string): string {
+  return `[ResponseFormat] response_format not sent to ${provider} (wire ${wire}; only a custom endpoint on the OpenAI wire takes it) — the answer is unconstrained (#1993)`;
+}
+
+/**
+ * #1993 — read the client's `response_format` off the ORIGINAL OpenAI body.
+ * Returns the object to write, or `undefined` when there is nothing to carry
+ * (absent, `null`, or not one of the three OpenAI shapes — the last is logged).
+ * Only the `type` is checked: the schema inside is the engine's to judge.
+ */
+export function readClientResponseFormat(openai: {
+  response_format?: unknown;
+  [key: string]: unknown;
+}): Record<string, unknown> | undefined {
+  const raw = openai?.response_format;
+  if (raw === undefined || raw === null) return undefined;
+  const type = (raw as { type?: unknown }).type;
+  if (typeof type === "string" && CLIENT_RESPONSE_FORMAT_TYPES.has(type)) {
+    return raw as Record<string, unknown>;
+  }
+  // The schema may carry the client's own data: name the offending type (or the
+  // bare value when there is no type), truncated, never the whole object.
+  log(
+    `[ResponseFormat] response_format dropped at the OpenAI ingress — not an object of type text, json_object or json_schema (got ${JSON.stringify(type ?? raw)?.slice(0, 64)}) — serving without it (#1993)`,
+    true
+  );
+  return undefined;
 }
 
 /**
