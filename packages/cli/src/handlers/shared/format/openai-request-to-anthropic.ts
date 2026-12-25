@@ -208,9 +208,10 @@ const CLIENT_RESPONSE_FORMAT_TYPES: ReadonlySet<string> = new Set([
 /**
  * #1993 — the line a serving lane writes when it was asked for a
  * `response_format` and does not send it. One wording for every lane.
+ * It speaks of THIS attempt (#1999): a later cascade step may carry the field.
  */
 export function responseFormatNotSentLine(provider: string, wire: string): string {
-  return `[ResponseFormat] response_format not sent to ${provider} (wire ${wire}; only a custom endpoint on the OpenAI wire takes it) — the answer is unconstrained (#1993)`;
+  return `[ResponseFormat] response_format not sent to ${provider} (wire ${wire}; only a custom endpoint on the OpenAI wire takes it) — this attempt goes without it (#1993)`;
 }
 
 /**
@@ -229,10 +230,10 @@ export function readClientResponseFormat(openai: {
   if (typeof type === "string" && CLIENT_RESPONSE_FORMAT_TYPES.has(type)) {
     return raw as Record<string, unknown>;
   }
-  // The schema may carry the client's own data: name the offending type (or the
-  // bare value when there is no type), truncated, never the whole object.
+  // The value is the client's own data: the line names its JS type, never its
+  // content (#1999).
   log(
-    `[ResponseFormat] response_format dropped at the OpenAI ingress — not an object of type text, json_object or json_schema (got ${JSON.stringify(type ?? raw)?.slice(0, 64)}) — serving without it (#1993)`,
+    `[ResponseFormat] response_format dropped at the OpenAI ingress — not an object of type text, json_object or json_schema (got ${typeof raw}) — serving without it (#1993)`,
     true
   );
   return undefined;
