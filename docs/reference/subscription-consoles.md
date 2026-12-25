@@ -117,6 +117,14 @@ What it does not see: Qwen and Mistral; OpenAI's five-hour window, and Anthropic
 carry it (23/12: they did not). The consoles below remain the reference for those, and for the other
 balances.
 
+**One plan week, replayable** (#1726): `python scripts/plan-week-snapshot.py --out <file.json>`, on the hub seat,
+gives for each plan the last week closed (its own reset) `machine:workspace` × role × payer from the usage store,
+beside the percents this history recorded, each with its time. `--session-map <map>` names the lanes as the hub's
+export does, `--at <time>` picks an older week, `--replay <file.json>` computes the same weeks again and says what
+differs. It asks no provider, so an old snapshot is never a fresh measurement. Read its `Flags` before a figure:
+a week the store or the history does not cover, a silent hour, a machine with no line and a moved reset are named
+there, and what never crossed the hub is unknown, not zero.
+
 ## The console profile
 
 All consoles are read through the **playwright MCP's persistent browser profile**.
