@@ -440,6 +440,60 @@ Describe 'Windows-only test manifest - markers and group liveness (#1918)' {
         }
     }
 
+    It 'does not report a ternary that skips nothing' {
+        # Review of #1975 (25/12): the branch that could not parse a
+        # right-hand side reported EVERY ternary that named the platform,
+        # `.skip` or not. A ternary with no `.skip` on either arm runs
+        # everywhere - it is not a gate - and main's line net never
+        # reported it: the head was red where main was green, on a shape
+        # with no remedy on the code.
+        $notGates = @(
+            'const p = process.platform === "win32" ? winPath : join(home, name);',
+            'const p = process.platform === "win32" ? winPath : otherPath;',
+            'const p = (process.platform === "win32" ? winPath : join(home, name));'
+        )
+        foreach ($text in $notGates) {
+            (& $script:HitsMarker 'bun' $text) | Should -BeFalse -Because ('a ternary that skips nothing is not a gate - ' + $text)
+        }
+        # The control: the same shape WITH a `.skip` is a gate, and stays a
+        # candidate. And a gate the reader cannot parse is surfaced, never
+        # live - the two sides of the same branch.
+        $gates = @(
+            'const p = process.platform === "win32" ? it : it.skip;',
+            'const p = process.platform === "win32" ? it : it.skip as typeof it;'
+        )
+        foreach ($text in $gates) {
+            (& $script:HitsMarker 'bun' $text) | Should -BeTrue -Because ('a gate is a candidate - ' + $text)
+        }
+        (Test-ClaudishBunTernary -Text $gates[0] -Name 'p') | Should -BeTrue -Because $gates[0]
+        (Test-ClaudishBunTernary -Text $gates[1] -Name 'p') | Should -BeFalse -Because ('a gate that is not parsed is never live - ' + $gates[1])
+    }
+
+    It 'reads a flag through its first declaration, even a commented-out one' {
+        # The limit is written next to the reader, and pinned here so it
+        # cannot change silently: a flag is looked up by NAME, and the first
+        # text that reads as its declaration is the one read - a
+        # commented-out line included. Measured 25/12 on both interpreters:
+        # a gate behind such a flag is reported by NEITHER the scan nor the
+        # liveness of a manifest entry.
+        $commented = '// const isWindows = false;' + "`n" +
+            'const isWindows = process.platform === "win32";' + "`n" +
+            'const check = isWindows ? it : it.skip;'
+        (& $script:HitsMarker 'bun' $commented) | Should -BeFalse -Because 'a commented-out declaration shadows the flag'
+        (Test-ClaudishBunTernary -Text $commented -Name 'check') | Should -BeFalse -Because 'and the gate behind it is not live'
+        # The same shadow, not commented out: the first declaration wins.
+        $twice = 'const isWindows = false;' + "`n" +
+            'const isWindows = process.platform === "win32";' + "`n" +
+            'const check = isWindows ? it : it.skip;'
+        (& $script:HitsMarker 'bun' $twice) | Should -BeFalse -Because 'the first declaration of the name is the one read'
+        # The control: without the shadow, the same gate is a Windows-only
+        # gate - reported and live.
+        $clean = 'const isWindows = process.platform === "win32";' + "`n" +
+            'const check = isWindows ? it : it.skip;'
+        (& $script:HitsMarker 'bun' $clean) | Should -BeTrue -Because 'the same gate, no shadow'
+        (Test-ClaudishBunTernary -Text $clean -Name 'check') | Should -BeTrue -Because 'the same gate, no shadow'
+    }
+
     It 'names Windows by its tokens, not by the letters it contains' {
         # The surfacing rule is "the text names Windows". The line net only
         # ever required `win`, so "darwin" - another platform - was taken for

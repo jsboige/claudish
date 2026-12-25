@@ -282,12 +282,15 @@ function Test-ClaudishNamesWindows {
 # an unresolved flag is not guessed - `isWindows ? it.skip : it` is surfaced
 # with the others, because a name is not a declaration.
 #
-# A name is looked up by NAME, and the FIRST declaration of that name is the
-# one read: an earlier (or commented out) `const isWindows = ...` shadows the
-# real one, and a gate that names such a flag is then read on the wrong
-# text. The scan does not suffer from it - it reads each ternary
-# DECLARATION on its own text - but the LIVENESS of a manifest entry does.
-# The remedy is local and behaviour-preserving: declare the flag once.
+# The FLAG a gate names is looked up by NAME, and the first text that reads
+# as its declaration is the one read - a commented-out one included. An
+# earlier or a `// const isWindows = false;` then shadows the real
+# declaration, and the gate is read on the wrong text. Reading each ternary
+# DECLARATION on its own text protects the GATE ALIAS from that shadow, not
+# the flag: measured 25/12 on both interpreters, a gate behind such a flag
+# is reported by NEITHER the scan nor the liveness of a manifest entry - not
+# even surfaced. The remedy is local and behaviour-preserving: declare the
+# flag once, and delete a stale declaration instead of commenting it out.
 function Read-ClaudishBunTernary {
     param([string]$Text, [string]$Name, [string]$Rhs)
     $none = [pscustomobject]@{ WindowsOnly = $false; Unlisted = $null }
@@ -330,7 +333,15 @@ function Read-ClaudishBunTernary {
         # stands for it: a text that names no Windows is not a Windows
         # candidate at all (the real tree is full of `typeof input ===
         # "string" ? input : String(input.url)`, none of them a gate).
+        # A GATE is what the line must show: one arm carries `.skip`. A
+        # ternary with no `.skip` on either arm is not a gate - it runs
+        # everywhere - so it is not a candidate at all, and a line that
+        # merely names the platform (`process.platform === "win32" ?
+        # winPath : join(home, name)`) must not be reported (review of
+        # #1975, 25/12: the branch reported every such line, and no
+        # remedy exists for a shape main never reported).
         if ($line -match ('\?\s*' + $id + '(?:\.skip)?\s*:\s*' + $id + '(?:\.skip)?\b') -and
+            ($line -match '\.skip\b') -and
             (Test-ClaudishNamesWindows -Text $line)) {
             return [pscustomobject]@{ WindowsOnly = $false; Unlisted = "right-hand side not parsed: $line" }
         }
