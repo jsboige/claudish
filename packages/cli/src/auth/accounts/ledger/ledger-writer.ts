@@ -46,6 +46,7 @@ import { log } from "../../../logger.js";
 import { atomicWriteFileSync } from "../atomic-write.js";
 import { FileLockUnavailableError, acquireFileLockSync } from "../file-lock.js";
 import {
+  accountsDir,
   usageCompactLockPath,
   usageHourlyDir,
   usageHourlyPath,
@@ -112,7 +113,12 @@ export function ledgerEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
 interface Queued {
   line: string;
   day: string;
-  env: NodeJS.ProcessEnv;
+  /**
+   * The accounts directory, resolved at enqueue (#1971). Never the caller's env
+   * object: it is usually `process.env` itself, which can be repointed before
+   * the drain runs, and the row would follow it to another ledger.
+   */
+  dir: string;
 }
 
 const queue: Queued[] = [];
@@ -163,7 +169,7 @@ export function appendUsageRow(row: LedgerRow, env: NodeJS.ProcessEnv = process.
       safeLog("[ledger] row over 4 KB dropped");
       return;
     }
-    queue.push({ line, day: utcDay(ledgerRowTime(row)), env });
+    queue.push({ line, day: utcDay(ledgerRowTime(row)), dir: accountsDir(env) });
     while (queue.length > LEDGER_QUEUE_MAX) {
       queue.shift();
       dropped++;
@@ -209,7 +215,7 @@ async function drain(): Promise<void> {
   const batch = queue.splice(0, queue.length);
   const groups = new Map<string, Queued[]>();
   for (const item of batch) {
-    const key = `${item.day}\u0000${item.env.CLAUDISH_ACCOUNTS_DIR ?? ""}\u0000${item.env.HOME ?? ""}`;
+    const key = `${item.day}\u0000${item.dir}`;
     const group = groups.get(key);
     if (group) group.push(item);
     else groups.set(key, [item]);
@@ -217,8 +223,9 @@ async function drain(): Promise<void> {
   for (const group of groups.values()) {
     const first = group[0];
     if (!first) continue;
-    await appendToSegment(first.day, first.env, group);
-    maybeCompact(first.env);
+    const env: NodeJS.ProcessEnv = { CLAUDISH_ACCOUNTS_DIR: first.dir };
+    await appendToSegment(first.day, env, group);
+    maybeCompact(env);
   }
 }
 
