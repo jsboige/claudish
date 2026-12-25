@@ -90,10 +90,35 @@ Describe 'Windows-only test manifest - markers and group liveness (#1918)' {
         @{ Text = 'const itWin32 = process.platform === "win32" ? it : it.skip;' }
         @{ Text = 'const testWin32 = process.platform === "win32" ? test : test.skip;' }
         @{ Text = 'const describeWin32 = process.platform === "win32" ? describe : describe.skip;' }
+        # The two spellings of a LOCAL flag. The first row is the pin as it
+        # stands on main: isWindows is NOT declared in the text, so the flag
+        # is unresolvable and the scanner fails closed on it (review of
+        # #1975, 24/12: declaring it here in the same commit masked a
+        # regression - the scanner had gone quiet on this exact row).
         @{ Text = 'const itWin32 = isWindows ? it : it.skip;' }
+        @{ Text = 'const isWindows = process.platform === "win32"; const itWin32 = isWindows ? it : it.skip;' }
         @{ Text = 'const localIt = it; const itWin32 = process.platform === "win32" ? localIt : localIt.skip;' }
         @{ Text = 'const flag = process.platform === "win32"; const itWin32 = flag ? it : it.skip;' }
         @{ Text = 'const flag = process.platform === "win32"; const localIt = it; const itWin32 = flag ? localIt : localIt.skip;' }
+        # The .skip on the YES arm: Windows-only when the condition is NOT
+        # Windows (blind until the review of #1949, 24/12).
+        @{ Text = 'const itWin32 = process.platform !== "win32" ? it.skip : it;' }
+        @{ Text = 'const testWin32 = process.platform != "win32" ? test.skip : test;' }
+        @{ Text = 'const notWin32 = process.platform !== "win32"; const itWin32 = notWin32 ? it.skip : it;' }
+        @{ Text = 'const localIt = it; const notWin32 = process.platform !== "win32"; const itWin32 = notWin32 ? localIt.skip : localIt;' }
+        # The review of #1975 (25/12): a NAME declared twice, in two describes
+        # with opposite conditions. The second declaration is a Windows-only
+        # gate and the file must say so - the reader used to be given the
+        # name and read the FIRST declaration twice.
+        @{ Text = 'describe("a", () => { const maybe = process.platform !== "win32" ? it : it.skip; }); describe("b", () => { const maybe = process.platform === "win32" ? it : it.skip; });' }
+        # A ternary the reader cannot PARSE is surfaced, not dropped: the
+        # right-hand side matched the net, and main's line net reported it.
+        @{ Text = 'const maybe = process.platform === "win32" ? it : it.skip as typeof it;' }
+        @{ Text = 'const maybe = (process.platform === "win32" ? it : it.skip);' }
+        # A NEGATED flag, declared in the file: the flag's own text says what
+        # it means, and the `!` in front of it is the opposite sense.
+        @{ Text = 'const isWindows = process.platform === "win32"; const itWin32 = !isWindows ? it.skip : it;' }
+        @{ Text = 'const isPosix = process.platform !== "win32"; const itWin32 = !isPosix ? it : it.skip;' }
     ) {
         (& $script:HitsMarker 'bun' $Text) | Should -BeTrue
     }
@@ -106,6 +131,27 @@ Describe 'Windows-only test manifest - markers and group liveness (#1918)' {
         @{ Text = 'const posixOnly = process.platform !== "win32" ? it : it.skip;' }
         @{ Text = 'const posixOnly = process.platform === "win32" ? it.skip : it;' }
         @{ Text = 'const unrelated = isEnabled ? it : it.skip;' }
+        # The same reversed spelling, read the other way round: a POSITIVE
+        # condition on the YES arm's .skip skips ON Windows.
+        @{ Text = 'const isWin32 = process.platform === "win32"; const posixOnly = isWin32 ? it.skip : it;' }
+        # NOT here: `process.platform !== "win32" ? it.skip : test` runs on
+        # Windows and skips everywhere else - its .skip arm is the one taken
+        # OFF Windows. Two different callees, so it is never one live group,
+        # but nothing withdraws it: see 'reads the direction before judging
+        # the arm names', where this exact row is pinned as surfaced.
+        @{ Text = 'const linuxOnly = process.platform !== "linux" ? it.skip : it;' }
+        # A NEGATED flag, declared in the file: this one is skipped ON Windows
+        # (the `!` in front of the flag is the opposite sense), so it is
+        # withdrawn - main withdrew it too, by not reading the flag at all.
+        @{ Text = 'const isWindows = process.platform === "win32"; const posixOnly = !isWindows ? it : it.skip;' }
+        # Another platform is not Windows: "win" matched INSIDE "darwin"
+        # (review of #1975, 25/12), and a gate skipped on macOS was surfaced
+        # as a Windows gate main never reported.
+        @{ Text = 'const macOnly = process.platform === "darwin" ? it.skip : it;' }
+        @{ Text = 'const macOnly = process.platform !== "darwin" ? it : it.skip;' }
+        @{ Text = 'const isDarwin = process.platform === "darwin"; const itWin32 = isDarwin ? it : it.skip;' }
+        @{ Text = 'const IS_DARWIN = process.platform === "darwin"; const itWin32 = IS_DARWIN ? it : it.skip;' }
+        @{ Text = 'const cygwin = process.platform === "cygwin"; const itWin32 = cygwin ? it : it.skip;' }
     ) {
         (& $script:HitsMarker 'bun' $Text) | Should -BeFalse
     }
@@ -151,6 +197,393 @@ Describe 'Windows-only test manifest - markers and group liveness (#1918)' {
         foreach ($text in $cases) {
             (Test-ClaudishBunTernary -Text $text -Name 'itWin32') | Should -BeFalse -Because $text
         }
+    }
+
+    It 'fails closed on an unresolvable Windows flag, exactly as the original main pin reads' {
+        # Review of #1949 (24/12): the ORIGINAL fixture of this gate on main is
+        # `const itWin32 = isWindows ? it : it.skip;` with isWindows NOT
+        # declared in the file. An earlier revision added a local
+        # `const isWindows = process.platform === "win32";` in the same commit
+        # and MASKED the regression: an unresolvable identifier made the
+        # scanner go quiet where main's line net reported the marker.
+        # The original pin is restored verbatim below, WITHOUT the local flag.
+        # The SCANNER must find the marker (as main did); the LIVENESS resolver
+        # must stay $false, so the entry reads STALE - the safe, reviewable side.
+        $originalMain = 'const itWin32 = isWindows ? it : it.skip;'
+        (& $script:HitsMarker 'bun' $originalMain) | Should -BeTrue -Because 'the scanner must report it, as main did'
+        (Test-ClaudishBunTernary -Text $originalMain -Name 'itWin32') | Should -BeFalse -Because 'liveness cannot prove an unresolved gate'
+        # An IMPORTED flag is the same case (second row of the review table):
+        # the identifier is named in an import, not declared in the file.
+        $imported = "import { isWindows } from './platform.js'; const itWin32 = isWindows ? it : it.skip;"
+        (& $script:HitsMarker 'bun' $imported) | Should -BeTrue -Because $imported
+        (Test-ClaudishBunTernary -Text $imported -Name 'itWin32') | Should -BeFalse -Because $imported
+        # The RESOLVED alias stays a separate case: here isWindows IS declared,
+        # so both the scanner AND liveness agree it is Windows-only.
+        $resolved = 'const isWindows = process.platform === "win32"; const itWin32 = isWindows ? it : it.skip;'
+        (& $script:HitsMarker 'bun' $resolved) | Should -BeTrue -Because $resolved
+        (Test-ClaudishBunTernary -Text $resolved -Name 'itWin32') | Should -BeTrue -Because $resolved
+        # A non-Windows unresolvable name proves nothing and stays out.
+        $nonWin = 'const itWin32 = isEnabled ? it : it.skip;'
+        (& $script:HitsMarker 'bun' $nonWin) | Should -BeFalse -Because $nonWin
+        # An unresolved win flag with .skip on the YES arm: main's line net
+        # did not see this spelling, and its polarity cannot be established
+        # from an unresolvable name. The polarity is NOT guessed: the gate is
+        # surfaced as unread (UNLISTED, the remedy is to declare the flag),
+        # and liveness stays $false - a surfaced gate is never live.
+        $skipYes = 'const itWin32 = isWindows ? it.skip : it;'
+        (& $script:HitsMarker 'bun' $skipYes) | Should -BeTrue -Because 'an unread polarity is surfaced, never dropped'
+        (Test-ClaudishBunTernary -Text $skipYes -Name 'itWin32') | Should -BeFalse -Because $skipYes
+    }
+
+    It 'surfaces what the file cannot read instead of dropping it' {
+        # The general rule behind the pins above: a reader withdraws a
+        # candidate only on a READ exclusion (two different callees, a
+        # condition that reads "skipped on Windows"). An IMPORTED arm, a
+        # COMPOUND condition, a NEGATED unresolved flag: not read, so
+        # reported, and never live. The differential harness over 1092
+        # candidates is what caught these families - pins hold them here.
+        $cases = @(
+            # An imported CALLEE alias: the arm is not declared in the file.
+            @{ Text = "import { it as itOnly } from 'bun:test'; const itWin32 = isWindows ? itOnly : itOnly.skip;"; Live = $false }
+            # A COMPOUND condition is not parsed, whatever its polarity.
+            @{ Text = 'const itWin32 = isWindows && hasKernel32 ? it : it.skip;'; Live = $false }
+            # A RESOLVED compound condition whose skip arm is taken off
+            # Windows: read, and live. `=== "win32" && hasKernel32` runs the
+            # group on Windows alone, so listing it is right. The part that
+            # is not read is the `&& false` simplification, not the gate.
+            @{ Text = 'const itWin32 = process.platform === "win32" && hasKernel32 ? it : it.skip;'; Live = $true }
+            # A NEGATED unresolved flag: `!isWindows` cannot be read either.
+            @{ Text = 'const itWin32 = !isWindows ? it.skip : it;'; Live = $false }
+            # The false alarm the review accepted, named as such: a compound
+            # condition is not parsed, so `&& false` is not simplified and
+            # this reads Windows-only although `it` always runs. It is even
+            # LIVE here (the condition resolves, is negated, the skip is on
+            # the YES arm). The safe side: a gate to review, not a blind spot.
+            @{ Text = 'const itWin32 = process.platform !== "win32" && false ? it.skip : it;'; Live = $true }
+        )
+        foreach ($case in $cases) {
+            (& $script:HitsMarker 'bun' $case.Text) | Should -BeTrue -Because $case.Text
+            (Test-ClaudishBunTernary -Text $case.Text -Name 'itWin32') | Should -Be $case.Live -Because $case.Text
+        }
+    }
+
+    It 'reads the direction before judging the arm names' {
+        # Second family of the same regression, found by the differential
+        # corpus: the arms are two DIFFERENT callees, so `it : test.skip` is
+        # not one group and can never be live. But its .skip arm is taken OFF
+        # Windows, so main's line net reported it - an exclusion decided on
+        # the arm names alone would silence it, which is what #1975 did on
+        # the unresolved flag. The direction is read first.
+        $cases = @(
+            @{ Name = 'itWin32'; Text = 'const itWin32 = process.platform === "win32" ? it : test.skip;'; Seen = $true }
+            @{ Name = 'itWin32'; Text = 'const itWin32 = isWindows ? it : test.skip;'; Seen = $true }
+            # Read exclusion: this one runs everywhere except Windows.
+            @{ Name = 'posixOnly'; Text = 'const posixOnly = process.platform !== "win32" ? it : test.skip;'; Seen = $false }
+            # The SAME verdict, with the .skip on the YES arm: this row used
+            # to sit in 'ignores a bun group that is skipped ON Windows' and
+            # went red the moment the direction was read before the arm
+            # names. Its .skip is the branch taken OFF Windows, so it is
+            # surfaced - the arm names are what keeps it from being live.
+            @{ Name = 'posixOnly'; Text = 'const posixOnly = process.platform !== "win32" ? it.skip : test;'; Seen = $true }
+            # And the same spelling with one callee in both arms, to show
+            # what changes when the names agree: now it IS Windows-only, and
+            # this is the only row of the table that is live.
+            @{ Name = 'posixOnly'; Text = 'const posixOnly = process.platform !== "win32" ? it.skip : it;'; Seen = $true; Live = $true }
+        )
+        foreach ($case in $cases) {
+            $live = $case.ContainsKey('Live') -and $case.Live
+            (& $script:HitsMarker 'bun' $case.Text) | Should -Be $case.Seen -Because $case.Text
+            (Test-ClaudishBunTernary -Text $case.Text -Name $case.Name) |
+                Should -Be $live -Because 'two different callees are never one live group'
+        }
+    }
+
+    It 'resolves the gated name through a bare alias chain' {
+        # The gated NAME itself can be a local alias: the reader must follow
+        # it before looking at the ternary, not only the condition's aliases.
+        $text = 'const isWindows = process.platform === "win32"; const inner = isWindows ? it : it.skip; const itWin32 = inner;'
+        (& $script:HitsMarker 'bun' $text) | Should -BeTrue -Because $text
+        (Test-ClaudishBunTernary -Text $text -Name 'itWin32') | Should -BeTrue -Because $text
+    }
+
+    It 'requires exactly one arm to carry .skip' {
+        # Review of #1949 (24/12): removing the exactly-one-arm rule left the
+        # suite green (72/72) - the rule had no pin. Two fixtures hold it:
+        # none carries .skip (never skipped), both carry it (always skipped).
+        $noSkip = 'const itWin32 = process.platform === "win32" ? it : it;'
+        (Test-ClaudishBunTernary -Text $noSkip -Name 'itWin32') | Should -BeFalse -Because 'no .skip arm: never skipped'
+        $bothSkip = 'const itWin32 = process.platform === "win32" ? it.skip : it.skip;'
+        (Test-ClaudishBunTernary -Text $bothSkip -Name 'itWin32') | Should -BeFalse -Because 'both .skip arms: always skipped'
+        # The SCANNER side of the same rule (mutant campaign 24/12: removing
+        # the "none carries .skip" half left 79/79 green). Liveness alone did
+        # not pin it. The line net never proposes a gate without a .skip arm;
+        # what reaches the reader without it is the file-wide scan, which
+        # reads every ternary. The half acts where the CONDITION is not read:
+        # an unresolved flag naming win is surfaced when exactly one arm
+        # carries .skip, and must not be when no arm is ever skipped - the
+        # group runs everywhere, there is no gate to list.
+        $noSkipCases = @(
+            # RESOLVED conditions: the control. The direction rule withdraws
+            # these on its own, with or without the half - skip on NO under a
+            # positive flag, or on YES under a negated one, is skipped ON
+            # Windows; neither arm is skipped off Windows.
+            @{ Text = 'const itWin32 = process.platform === "win32" ? it : it;' }
+            @{ Text = 'const itWin32 = process.platform !== "win32" ? it : it;' }
+            @{ Text = 'const isWindows = process.platform === "win32"; const itWin32 = isWindows ? it : it;' }
+            @{ Text = 'const notWin32 = process.platform !== "win32"; const itWin32 = notWin32 ? it : it;' }
+            # NOT READ conditions: here the half is the only withdrawal.
+            # Unresolved, declared nowhere; imported; compound.
+            @{ Text = 'const itWin32 = isWindows ? it : it;' }
+            @{ Text = "import { isWindows } from './platform.js'; const itWin32 = isWindows ? it : it;" }
+            @{ Text = 'const itWin32 = isWindows && hasKernel32 ? it : it;' }
+        )
+        foreach ($case in $noSkipCases) {
+            (& $script:HitsMarker 'bun' $case.Text) | Should -BeFalse -Because ('no arm carries .skip: the group runs everywhere, nothing to list - ' + $case.Text)
+            (Test-ClaudishBunTernary -Text $case.Text -Name 'itWin32') | Should -BeFalse -Because $case.Text
+        }
+        # The other half, scanner side too: a gate skipped on both arms is
+        # not a Windows-only gate, whatever the reader makes of its direction.
+        (& $script:HitsMarker 'bun' $bothSkip) | Should -BeFalse -Because 'both .skip arms: always skipped, not a Windows-only gate'
+    }
+
+    It 'surfaces a gate whose arm is not a Bun primitive, and never makes it live' {
+        # Mutant campaign 24/12: two mutants survived 79/79 - dropping an arm
+        # that is not it/test/describe instead of surfacing it, and accepting
+        # ANY arm name as a primitive. Both are the same missing pin: a
+        # RESOLVED condition whose arms are one callee that is not a Bun
+        # primitive. The .skip arm is taken off Windows, so nothing withdraws
+        # the gate: it is surfaced, and a surfaced gate is never live. The
+        # unresolved-flag row of 'refuses an undefined...' only ever pinned
+        # liveness, never the scanner.
+        $cases = @(
+            # The arm is declared nowhere in the file.
+            @{ Text = 'const itWin32 = process.platform === "win32" ? missing : missing.skip;' }
+            # Same, .skip on the YES arm: the direction still reads off Windows.
+            @{ Text = 'const itWin32 = process.platform !== "win32" ? missing.skip : missing;' }
+            # The arm IS declared - as something that is not a Bun primitive.
+            @{ Text = 'const local = foo(); const itWin32 = process.platform === "win32" ? local : local.skip;' }
+            # An IMPORTED callee alias behind a RESOLVED condition: the file
+            # cannot resolve the arm, but the direction is read, so surfaced.
+            @{ Text = "import { it as itOnly } from 'bun:test'; const itWin32 = process.platform === `"win32`" ? itOnly : itOnly.skip;" }
+            # An unresolved flag on top of an unresolvable arm: both unread.
+            @{ Text = "import { it as itOnly } from 'bun:test'; const itWin32 = isWindows ? itOnly : itOnly.skip;" }
+        )
+        foreach ($case in $cases) {
+            (& $script:HitsMarker 'bun' $case.Text) | Should -BeTrue -Because ('a gate the file cannot read is surfaced, not dropped - ' + $case.Text)
+            (Test-ClaudishBunTernary -Text $case.Text -Name 'itWin32') | Should -BeFalse -Because ('an arm that is not it, test or describe is never live - ' + $case.Text)
+        }
+    }
+
+    It 'reads a ternary whose skip arm is the YES arm by its condition, not by its spelling' {
+        # Review of #1949 (24/12): `!== "win32" ? it.skip : it` is Windows-only
+        # and was invisible - the resolver accepted the .skip on the NO arm
+        # only. Windows-only = skipped wherever this is NOT Windows.
+        $cases = @(
+            @{ Name = 'itWin32'; Text = 'const itWin32 = process.platform !== "win32" ? it.skip : it;'; Wanted = $true }
+            @{ Name = 'itWin32'; Text = 'const notWin32 = process.platform !== "win32"; const itWin32 = notWin32 ? it.skip : it;'; Wanted = $true }
+            @{ Name = 'itWin32'; Text = 'const localIt = it; const notWin32 = process.platform !== "win32"; const itWin32 = notWin32 ? localIt.skip : localIt;'; Wanted = $true }
+            @{ Name = 'itWin32'; Text = 'const isWin32 = process.platform === "win32"; const itWin32 = isWin32 ? it.skip : it;'; Wanted = $false }
+            @{ Name = 'itWin32'; Text = 'const itWin32 = process.platform === "win32" ? it.skip : it;'; Wanted = $false }
+        )
+        foreach ($case in $cases) {
+            (Test-ClaudishBunTernary -Text $case.Text -Name $case.Name) | Should -Be $case.Wanted -Because $case.Text
+        }
+    }
+
+    It 'reads each ternary declaration on its own text, not the name it shares' {
+        # Review of #1975 (25/12), hole 1: the scanner passed the NAME to the
+        # reader, and the reader looked the name up and read the FIRST
+        # declaration. A name declared twice with opposite conditions was
+        # then read twice as the first one, and the second - a Windows-only
+        # gate - never reached the scan, where main's line net reported it.
+        $second = 'describe("a", () => { const maybe = process.platform !== "win32" ? it : it.skip; });' +
+            'describe("b", () => { const maybe = process.platform === "win32" ? it : it.skip; });'
+        (& $script:HitsMarker 'bun' $second) | Should -BeTrue -Because 'the second declaration is a Windows-only gate'
+        $first = 'describe("a", () => { const maybe = process.platform === "win32" ? it : it.skip; });' +
+            'describe("b", () => { const maybe = process.platform !== "win32" ? it : it.skip; });'
+        (& $script:HitsMarker 'bun' $first) | Should -BeTrue -Because 'the first declaration is a Windows-only gate'
+        # Neither of the two is a Windows gate: both are skipped ON Windows.
+        $none = 'describe("a", () => { const maybe = process.platform !== "win32" ? it : it.skip; });' +
+            'describe("b", () => { const maybe = process.platform !== "win32" ? it : it.skip; });'
+        (& $script:HitsMarker 'bun' $none) | Should -BeFalse -Because $none
+        # The LIVENESS of a manifest entry reads the FIRST declaration of the
+        # name - the limit is written next to the reader, and pinned here so
+        # it cannot change silently.
+        (Test-ClaudishBunTernary -Text $second -Name 'maybe') | Should -BeFalse -Because 'liveness reads the first declaration of the name'
+        (Test-ClaudishBunTernary -Text $first -Name 'maybe') | Should -BeTrue -Because 'liveness reads the first declaration of the name'
+    }
+
+    It 'surfaces a ternary it cannot parse instead of dropping it' {
+        # Review of #1975 (25/12), hole 2: the right-hand side matched the
+        # ternary net, the reader could not parse it, and it answered "no
+        # gate" - a withdrawal. main's line net reported both spellings, so
+        # the head stayed green where main was red.
+        $cases = @(
+            'const maybe = process.platform === "win32" ? it : it.skip as typeof it;',
+            'const maybe = (process.platform === "win32" ? it : it.skip);'
+        )
+        foreach ($text in $cases) {
+            (& $script:HitsMarker 'bun' $text) | Should -BeTrue -Because ('a gate that is not parsed is surfaced, never dropped - ' + $text)
+            (Test-ClaudishBunTernary -Text $text -Name 'maybe') | Should -BeFalse -Because ('and never live - ' + $text)
+        }
+        # The other side: a ternary that cannot be parsed and names NO
+        # Windows is not a candidate at all. The real tree is full of them
+        # (`typeof input === "string" ? input : String(input.url)`), and the
+        # first revision of this rule reported 51 of them.
+        $others = @(
+            'const url = typeof input === "string" ? input : String(input?.url ?? "");',
+            'const url = input instanceof URL ? input.href : typeof input === "string" ? input : String(input.url);',
+            'const r = typeof raw === "string" ? raw : JSON.stringify(raw);'
+        )
+        foreach ($text in $others) {
+            (& $script:HitsMarker 'bun' $text) | Should -BeFalse -Because ('a ternary that names no Windows is not a candidate - ' + $text)
+        }
+    }
+
+    It 'does not report a ternary that skips nothing' {
+        # Review of #1975 (25/12): the branch that could not parse a
+        # right-hand side reported EVERY ternary that named the platform,
+        # `.skip` or not. A ternary with no `.skip` on either arm runs
+        # everywhere - it is not a gate - and main's line net never
+        # reported it: the head was red where main was green, on a shape
+        # with no remedy on the code.
+        $notGates = @(
+            'const p = process.platform === "win32" ? winPath : join(home, name);',
+            'const p = process.platform === "win32" ? winPath : otherPath;',
+            'const p = (process.platform === "win32" ? winPath : join(home, name));'
+        )
+        foreach ($text in $notGates) {
+            (& $script:HitsMarker 'bun' $text) | Should -BeFalse -Because ('a ternary that skips nothing is not a gate - ' + $text)
+        }
+        # The control: the same shape WITH a `.skip` is a gate, and stays a
+        # candidate. And a gate the reader cannot parse is surfaced, never
+        # live - the two sides of the same branch.
+        $gates = @(
+            'const p = process.platform === "win32" ? it : it.skip;',
+            'const p = process.platform === "win32" ? it : it.skip as typeof it;'
+        )
+        foreach ($text in $gates) {
+            (& $script:HitsMarker 'bun' $text) | Should -BeTrue -Because ('a gate is a candidate - ' + $text)
+        }
+        (Test-ClaudishBunTernary -Text $gates[0] -Name 'p') | Should -BeTrue -Because $gates[0]
+        (Test-ClaudishBunTernary -Text $gates[1] -Name 'p') | Should -BeFalse -Because ('a gate that is not parsed is never live - ' + $gates[1])
+    }
+
+    It 'reads a flag through its first declaration, even a commented-out one' {
+        # The limit is written next to the reader, and pinned here so it
+        # cannot change silently: a flag is looked up by NAME, and the first
+        # text that reads as its declaration is the one read - a
+        # commented-out line included. Measured 25/12 on both interpreters:
+        # a gate behind such a flag is reported by NEITHER the scan nor the
+        # liveness of a manifest entry.
+        $commented = '// const isWindows = false;' + "`n" +
+            'const isWindows = process.platform === "win32";' + "`n" +
+            'const check = isWindows ? it : it.skip;'
+        (& $script:HitsMarker 'bun' $commented) | Should -BeFalse -Because 'a commented-out declaration shadows the flag'
+        (Test-ClaudishBunTernary -Text $commented -Name 'check') | Should -BeFalse -Because 'and the gate behind it is not live'
+        # The same shadow, not commented out: the first declaration wins.
+        $twice = 'const isWindows = false;' + "`n" +
+            'const isWindows = process.platform === "win32";' + "`n" +
+            'const check = isWindows ? it : it.skip;'
+        (& $script:HitsMarker 'bun' $twice) | Should -BeFalse -Because 'the first declaration of the name is the one read'
+        # The control: without the shadow, the same gate is a Windows-only
+        # gate - reported and live.
+        $clean = 'const isWindows = process.platform === "win32";' + "`n" +
+            'const check = isWindows ? it : it.skip;'
+        (& $script:HitsMarker 'bun' $clean) | Should -BeTrue -Because 'the same gate, no shadow'
+        (Test-ClaudishBunTernary -Text $clean -Name 'check') | Should -BeTrue -Because 'the same gate, no shadow'
+    }
+
+    It 'names Windows by its tokens, not by the letters it contains' {
+        # The surfacing rule is "the text names Windows". The line net only
+        # ever required `win`, so "darwin" - another platform - was taken for
+        # Windows (review of #1975, 25/12), and a gate skipped on macOS was
+        # surfaced as a Windows gate main never reported.
+        $notWindows = @(
+            'const macOnly = process.platform === "darwin" ? it.skip : it;',
+            'const isDarwin = process.platform === "darwin"; const itWin32 = isDarwin ? it : it.skip;',
+            'const IS_DARWIN = process.platform === "darwin"; const itWin32 = IS_DARWIN ? it : it.skip;',
+            'const cygwin = process.platform === "cygwin"; const itWin32 = cygwin ? it : it.skip;',
+            'const twin = process.platform === "twin"; const itWin32 = twin ? it : it.skip;'
+        )
+        foreach ($text in $notWindows) {
+            (& $script:HitsMarker 'bun' $text) | Should -BeFalse -Because ('another platform is a read exclusion - ' + $text)
+        }
+        # The other side of the same rule: an unresolved flag whose name says
+        # Windows is SURFACED (fail closed), in every spelling.
+        $windows = @(
+            'const itWin32 = IS_WIN ? it : it.skip;',
+            'const itWin32 = isWin ? it : it.skip;',
+            'const itWin32 = winOnly ? it : it.skip;',
+            'const itWin32 = notWin ? it : it.skip;'
+        )
+        foreach ($text in $windows) {
+            (& $script:HitsMarker 'bun' $text) | Should -BeTrue -Because ('a flag that names Windows is surfaced until it is read - ' + $text)
+            (Test-ClaudishBunTernary -Text $text -Name 'itWin32') | Should -BeFalse -Because ('an unresolved flag is never live - ' + $text)
+        }
+    }
+
+    It 'reads a negated flag through its declaration' {
+        # Review of #1975 (25/12): `!isWindows ? it : it.skip` with the flag
+        # DECLARED in the file was surfaced - the `!` stopped the chain, so
+        # the reader never reached the comparison and took the gate for
+        # unread. The flag's own text says what it means, and the `!` in
+        # front of it is the opposite sense.
+        $onWindows = 'const isWindows = process.platform === "win32"; const posixOnly = !isWindows ? it : it.skip;'
+        (& $script:HitsMarker 'bun' $onWindows) | Should -BeFalse -Because 'skipped ON Windows is not a Windows-only gate'
+        (Test-ClaudishBunTernary -Text $onWindows -Name 'posixOnly') | Should -BeFalse -Because $onWindows
+        # The same flag, .skip on the YES arm: skipped OFF Windows, so live.
+        $offWindows = 'const isWindows = process.platform === "win32"; const itWin32 = !isWindows ? it.skip : it;'
+        (& $script:HitsMarker 'bun' $offWindows) | Should -BeTrue -Because $offWindows
+        (Test-ClaudishBunTernary -Text $offWindows -Name 'itWin32') | Should -BeTrue -Because $offWindows
+        # Two negations: a negated flag behind a `!` is a positive comparison.
+        $twice = 'const isPosix = process.platform !== "win32"; const itWin32 = !isPosix ? it : it.skip;'
+        (& $script:HitsMarker 'bun' $twice) | Should -BeTrue -Because $twice
+        (Test-ClaudishBunTernary -Text $twice -Name 'itWin32') | Should -BeTrue -Because $twice
+    }
+
+    It 'never makes an unresolved flag live, whatever its name' {
+        # Review of #1975 (25/12): the `-not $unresolved` guard of the READ
+        # branch had no pin, and a flag whose NAME contains win32 matches
+        # that branch's comparison test by its name alone. Without the guard
+        # an IMPORTED flag would be read as a resolved comparison and made
+        # live: a gate nobody declared, green in the manifest.
+        $imported = "import { isWin32 } from './platform.js'; const itWin32 = isWin32 ? it : it.skip;"
+        (& $script:HitsMarker 'bun' $imported) | Should -BeTrue -Because 'an unread gate is surfaced'
+        (Test-ClaudishBunTernary -Text $imported -Name 'itWin32') | Should -BeFalse -Because 'an imported flag is never live'
+        $bare = 'const itWin32 = isWin32 ? it : it.skip;'
+        (& $script:HitsMarker 'bun' $bare) | Should -BeTrue -Because $bare
+        (Test-ClaudishBunTernary -Text $bare -Name 'itWin32') | Should -BeFalse -Because $bare
+        # A flag NAMED win32 and declared, on a comparison that is not win32:
+        # it is the DECLARATION that is read, not the name.
+        $misnamed = 'const isWin32 = process.platform === "linux"; const itWin32 = isWin32 ? it : it.skip;'
+        (Test-ClaudishBunTernary -Text $misnamed -Name 'itWin32') | Should -BeFalse -Because $misnamed
+    }
+
+    It 'routes a group declaration by its code, not by a comment on the line' {
+        # Review of #1975 (25/12): `describe.skipIf(process.platform !==
+        # "win32"); // why? kernel32: only there` read STALE - the `?` and the
+        # colon of the COMMENT matched the ternary shape, so the declaration
+        # was handed to the ternary reader instead of the line net.
+        $entry = [pscustomobject]@{ Kind = 'bun'; Group = 'win32Only'; Titles = @('a windows only group') }
+        $call = "`n" + 'win32Only("a windows only group", () => {});'
+        $withComment = 'const win32Only = describe.skipIf(process.platform !== "win32"); // why? kernel32: only there' + $call
+        (Test-ClaudishWindowsOnlyGroup -Entry $entry -Text $withComment) | Should -BeTrue -Because 'a comment does not change what the code says'
+        $without = 'const win32Only = describe.skipIf(process.platform !== "win32");' + $call
+        (Test-ClaudishWindowsOnlyGroup -Entry $entry -Text $without) | Should -BeTrue -Because 'control: the same declaration, no comment'
+        # The comment must not MAKE a gate live either: this one is skipped
+        # ON Windows, and its comment carries the tokens of a Windows gate.
+        $onWindows = 'const win32Only = describe.skipIf(process.platform === "win32"); // why? !== "win32"' + $call
+        (Test-ClaudishWindowsOnlyGroup -Entry $entry -Text $onWindows) | Should -BeFalse -Because $onWindows
+        # A ternary gate with a trailing comment still takes the ternary route.
+        $fileEntry = [pscustomobject]@{ Kind = 'bun'; Group = 'itWin32'; Scope = 'file'; Titles = @('a windows only group') }
+        $gated = 'const itWin32 = process.platform === "win32" ? it : it.skip; // kernel32' + "`n" +
+            'describe("a windows only group", () => { itWin32("a windows only group", () => {}); });'
+        (Test-ClaudishWindowsOnlyGroup -Entry $fileEntry -Text $gated) | Should -BeTrue -Because $gated
+        # And a ternary gate that is skipped ON Windows is not live.
+        $ungated = 'const itWin32 = process.platform !== "win32" ? it : it.skip;' + "`n" +
+            'describe("a windows only group", () => { itWin32("a windows only group", () => {}); });'
+        (Test-ClaudishWindowsOnlyGroup -Entry $fileEntry -Text $ungated) | Should -BeFalse -Because $ungated
     }
 
     It 'refuses a renamed pytest class' {
@@ -444,6 +877,70 @@ Describe 'Windows-only test manifest - the runner, from a child interpreter (#19
         $r = & $script:InvokeRunner $root @('-CheckOnly')
         $r.Code | Should -Be 1 -Because $r.Text
         $r.Text | Should -Match 'STALE entry packages/cli/src/team-failure-details\.test\.ts'
+    }
+
+    It 'goes red on a scratch tree carrying the negated reversed ternary, unlisted <Form>' -TestCases @(
+        @{ Form = 'inline'; Gate = 'const itWin = process.platform !== "win32" ? it.skip : it;' }
+        @{ Form = 'through a local flag'; Gate = 'const notWin32 = process.platform !== "win32"; const itWin = notWin32 ? it.skip : it;' }
+    ) {
+        $root = & $script:NewScratch ('reversed-' + ($Form -replace '[^a-z]', '-'))
+        $f = Join-Path $root 'packages/cli/src/team-reversed-gate.test.ts'
+        # A plain describe around the gated call: the shape a real file has.
+        [System.IO.File]::WriteAllText($f, ("import { describe, it } from 'bun:test';`n" + $Gate + "`n" +
+                "describe(`"a plain describe`", () => {`n  itWin(`"a gated test`", () => {});`n});`n"),
+            [System.Text.UTF8Encoding]::new($false))
+        $r = & $script:InvokeRunner $root @('-CheckOnly')
+        $r.Code | Should -Be 1 -Because $r.Text
+        $r.Text | Should -Match 'UNLISTED Windows-only group in packages/cli/src/team-reversed-gate\.test\.ts'
+    }
+
+    It 'goes red on a scratch tree carrying an unlisted gate whose flag is only imported <Form>' -TestCases @(
+        @{ Form = 'bare flag'; Import = ''; Gate = 'const itWin = isWindows ? it : it.skip;' }
+        @{ Form = 'imported flag'; Import = "import { isWindows } from './platform.js';`n"; Gate = 'const itWin = isWindows ? it : it.skip;' }
+    ) {
+        # The review's blocking regression, as a RUNNER witness (#1949, 24/12):
+        # main's line net reported these; this PR made the scanner defer to the
+        # resolver, which cannot resolve an undeclared flag and went quiet - an
+        # unlisted Windows-only group that no job runs. The scanner now fails
+        # closed on an unresolved win flag with .skip on the NO arm.
+        $root = & $script:NewScratch ('unresolved-' + ($Form -replace '[^a-z]', '-'))
+        $f = Join-Path $root 'packages/cli/src/team-imported-gate.test.ts'
+        [System.IO.File]::WriteAllText($f, ("import { describe, it } from 'bun:test';`n" + $Import + $Gate + "`n" +
+                "describe(`"a plain describe`", () => {`n  itWin(`"a gated test`", () => {});`n});`n"),
+            [System.Text.UTF8Encoding]::new($false))
+        $r = & $script:InvokeRunner $root @('-CheckOnly')
+        $r.Code | Should -Be 1 -Because $r.Text
+        $r.Text | Should -Match 'UNLISTED Windows-only group in packages/cli/src/team-imported-gate\.test\.ts'
+    }
+
+    It 'stays green when the listed ternary group is rewritten to the reversed spelling' {
+        # Seen by the scan is one thing; LIVE under its entry is another: the
+        # entry itWin32 must not turn STALE under `notWin32 ? it.skip : it`.
+        $root = & $script:NewScratch 'reversed-live'
+        $f = Join-Path $root 'packages/cli/src/team-failure-details.test.ts'
+        $before = [System.IO.File]::ReadAllText($f)
+        $text = $before -replace 'const itWin32 = process\.platform === "win32" \? it : it\.skip;',
+            'const notWin32 = process.platform !== "win32"; const itWin32 = notWin32 ? it.skip : it;'
+        $text | Should -Not -Be $before -Because 'the rewrite must really change the gate'
+        [System.IO.File]::WriteAllText($f, $text, [System.Text.UTF8Encoding]::new($false))
+        $r = & $script:InvokeRunner $root @('-CheckOnly')
+        $r.Code | Should -Be 0 -Because $r.Text
+        $r.Text | Should -Match 'WINDOWS-ONLY-GUARD: OK'
+    }
+
+    It 'stays green on a scratch tree carrying a reversed ternary that is skipped ON Windows' {
+        # The control of the two red witnesses above: the same arm order with
+        # a POSITIVE condition is not a Windows-only group.
+        $root = & $script:NewScratch 'reversed-posix'
+        $f = Join-Path $root 'packages/cli/src/team-reversed-posix.test.ts'
+        [System.IO.File]::WriteAllText($f, ("import { describe, it } from 'bun:test';`n" +
+                "const posixOnly = process.platform === `"win32`" ? it.skip : it;`n" +
+                "describe(`"a plain describe`", () => {`n  posixOnly(`"a gated test`", () => {});`n});`n"),
+            [System.Text.UTF8Encoding]::new($false))
+        $r = & $script:InvokeRunner $root @('-CheckOnly')
+        $r.Code | Should -Be 0 -Because $r.Text
+        $r.Text | Should -Match 'WINDOWS-ONLY-GUARD: OK'
+        $r.Text | Should -Match '3 file\(s\) with a Windows-only marker'
     }
 
     It 'goes red on a scratch tree carrying an unlisted Windows-only group, and on nothing else' {
