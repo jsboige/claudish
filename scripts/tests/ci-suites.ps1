@@ -80,6 +80,12 @@ function Get-ClaudishPesterSuites {
             'claudish-watchdog-timeout-returns.Tests.ps1',
             'compress-captures-exit.Tests.ps1',
             'compress-captures-slot.Tests.ps1',
+            # #1987: the 7-Zip WARNING path of the compaction (rc=1), run
+            # end to end against a fake 7z. Measured on this seat, with the
+            # three pins of 25/12: 28.2 s (pwsh 7) / 27.0 s (Windows
+            # PowerShell 5.1) - the CI wall of this leg is to be read from
+            # the run that follows.
+            'compress-captures-warning.Tests.ps1',
             'fleet-matrix.Tests.ps1',
             'hidden-task-launcher-exitcode.Tests.ps1',
             'hidden-task-launcher-policy.Tests.ps1',

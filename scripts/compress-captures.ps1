@@ -317,7 +317,7 @@ function Get-PackProgressDetail([string]$ArchiveCandidate) {
 # process. Exit code flows back from $p.ExitCode; -NoNewWindow keeps the
 # (silent: -bso0 -bsp0) console stream where it was. Elements containing
 # spaces are pre-quoted: PS 5.1's -ArgumentList joins with spaces verbatim.
-function Invoke-SevenZipLogged([string]$Label, [string[]]$Argv) {
+function Invoke-SevenZipLogged([string]$Label, [string[]]$Argv, [switch]$NoEcho) {
   Log ("PROGRESS {0}: 7z {1}" -f $Label, ($Argv -join ' '))
   # The archive this call writes or verifies (every call site passes it), used
   # only to report its size in the heartbeat below.
@@ -339,8 +339,8 @@ function Invoke-SevenZipLogged([string]$Label, [string[]]$Argv) {
   # every shape -- with WaitForExit, with Refresh, measured 21/11: both rc's
   # read blank and a healthy pack was quarantined as a failed night). The raw
   # Process object answers ExitCode correctly under 5.1 and pwsh 7 alike.
-  # UseShellExecute=$false + no redirects: the child inherits our console, so
-  # its output keeps flowing to whatever this run was redirected to.
+  # UseShellExecute=$false + redirects: the child's own words are CAPTURED
+  # (#1987) and re-emitted below, so the console flow is unchanged.
   $psi = New-Object System.Diagnostics.ProcessStartInfo
   $psi.FileName = $exe
   # #1145 review — the list file carries BARE names and the script resolves
@@ -353,12 +353,25 @@ function Invoke-SevenZipLogged([string]$Label, [string[]]$Argv) {
   $psi.Arguments = $argString
   $psi.UseShellExecute = $false
   $psi.CreateNoWindow = $true
+  # #1987: rc=1 is 7-Zip's WARNING code, and the journal used to keep the
+  # return code and drop the MESSAGE: the night of 24/12 wrote "add rc=1
+  # test rc=0" and nothing else, so nobody could tell which path had raised
+  # the warning, and a COMPLETE archive (150 325 entries, verified) was
+  # thrown away with 42.7 GB of loose captures left on D:.
+  # The two streams are read ASYNCHRONOUSLY from the start: a pipe that is
+  # only drained after the child exits deadlocks on a long pack.
+  $psi.RedirectStandardOutput = $true
+  $psi.RedirectStandardError = $true
   # $t0, never the Process's StartTime: under PS 5.1 a Process whose child
   # has died hands back a StartTime that breaks op_Subtraction (measured
   # 21/11 -- the second heartbeat killed the whole run with
   # $ErrorActionPreference = Stop).
   $t0 = Get-Date
   $p = [System.Diagnostics.Process]::Start($psi)
+  # Drain from the start: the child's output must never sit in a full pipe
+  # while the heartbeat loop waits for its exit.
+  $outTask = $p.StandardOutput.ReadToEndAsync()
+  $errTask = $p.StandardError.ReadToEndAsync()
   # #1613: an explicit, bounded class instead of the scheduled task's
   # inherited BelowNormal. Measured 09/12 on the hub: 0.52-0.91 MB/s inherited
   # vs 6.09 MB/s at Normal, same process.
@@ -382,7 +395,109 @@ function Invoke-SevenZipLogged([string]$Label, [string[]]$Argv) {
   # WaitForExit synchronizes the exit code (instant here -- the loop already
   # saw the process gone).
   $p.WaitForExit()
-  return $p.ExitCode
+  # The two streams are now at EOF; the reads finish on their own. The wait
+  # is bounded: a stream that does not close must not hold the night.
+  $stdout = ''
+  $stderr = ''
+  try { if ($outTask.Wait(30000)) { $stdout = [string]$outTask.Result } } catch {}
+  try { if ($errTask.Wait(30000)) { $stderr = [string]$errTask.Result } } catch {}
+  # The console flow is unchanged: the child's text is re-emitted where it
+  # used to land (it inherited our console), so a run redirected to a file
+  # still carries it. -NoEcho is for the calls whose output is DATA (the
+  # listing), never for a call whose output is a message.
+  if (-not $NoEcho) {
+    if ($stdout) { [Console]::Out.Write($stdout) }
+    if ($stderr) { [Console]::Error.Write($stderr) }
+  }
+  return [pscustomobject]@{ ExitCode = $p.ExitCode; StdOut = $stdout; StdErr = $stderr }
+}
+
+# --- #1987: 7-Zip's own words, and a warning code decided on EVIDENCE -------
+# 7-Zip's exit code 1 is a WARNING, not a failure: the archive is written and
+# `7z t` verifies it, but something was skipped - a file that vanished between
+# the enumeration and the pack, or a file held open by another process. The
+# night of 24/12 threw away a COMPLETE archive on that code and kept 42.7 GB
+# of loose captures on D:.
+#
+# The three helpers below are the evidence path:
+#   Get-SevenZipWarningLines  the warnings 7-Zip wrote, bounded (first 5 and
+#                              the count) - the journal keeps them;
+#   Get-SevenZipArchiveIndex  the archive's OWN listing (name -> size), read
+#                              with `7z l -ba`: what the archive really holds,
+#                              as opposed to what we ASKED it to hold;
+#   Test-ClaudishArchiveCoversLoose  the decision: every listed file that is
+#                              still on disk must be in the archive, at the
+#                              same size. A file that is GONE from the disk is
+#                              not a fault (it is logged, bounded); a file
+#                              still on disk that the archive does not hold -
+#                              or holds at another size - IS a fault, and the
+#                              archive is quarantined exactly as before.
+function Get-SevenZipWarningLines {
+    param([string]$Text, [int]$Max = 5)
+    $hits = @()
+    foreach ($raw in ($Text -split "`r?`n")) {
+        $t = $raw.Trim()
+        if (-not $t) { continue }
+        if ($t -match '(?i)\b(warning|error)\b') { $hits += $t }
+    }
+    return @{ Count = $hits.Count; Lines = @($hits | Select-Object -First $Max) }
+}
+
+# The archive's own listing. `-ba` gives one line per entry (date, time,
+# attributes, size, packed size, name) - a listing of 150 325 entries stays a
+# 150 325-line text instead of the 750 000 lines `-slt` would print.
+# A listing that cannot be parsed yields an EMPTY index, and an empty index
+# fails the evidence rule (every listed file is "missing") -> the archive is
+# quarantined: the safe side, and the behaviour of 24/12.
+function Get-SevenZipArchiveIndex {
+    param([string]$ArchivePath)
+    $index = @{}
+    $leaf = Split-Path $ArchivePath -Leaf
+    $r = Invoke-SevenZipLogged -Label ("listing {0}" -f $leaf) -Argv @('l', '-ba', '-bsp0', $ArchivePath) -NoEcho
+    if ($r.ExitCode -ne 0) { Log ("WARN  7z listing {0}: rc={1} - the archive cannot be read, it cannot be accepted" -f $leaf, $r.ExitCode); return $null }
+    foreach ($raw in ($r.StdOut -split "`r?`n")) {
+        # A SOLID archive leaves the "Compressed" column EMPTY from the second
+        # entry on: 7-Zip charges the whole solid block to its first file. A
+        # line that REQUIRES that column therefore reads ONE entry out of five
+        # (measured with the real 7-Zip, 25/12) and the whole day goes to
+        # quarantine.
+        # The packed size is thus OPTIONAL: digits when 7-Zip printed them,
+        # and the name follows either way. The names this script packs are
+        # req-*/resp-* (the enumeration regex near the top of this file), so a
+        # name never starts with a digit: the two readings cannot collide.
+        $m = [regex]::Match($raw, '^\S+\s+\S+\s+\S+\s+(?<size>\d+)\s+(?:\d+\s+)?(?<name>.+)$')
+        if ($m.Success) { $index[$m.Groups['name'].Value.Trim()] = [long]$m.Groups['size'].Value }
+    }
+    Log ("LISTING {0}: {1} entr(y/ies) read from the archive itself" -f $leaf, $index.Count)
+    return $index
+}
+
+# The decision. $Index is the archive's own listing (name -> size),
+# $ListedNames the names 7-Zip was given (the list file), $CaptureDir where
+# the loose files live.
+function Test-ClaudishArchiveCoversLoose {
+    param([hashtable]$Index, [string[]]$ListedNames, [string]$CaptureDir)
+    $vanished = @()
+    $missing = @()
+    $sizeMismatch = @()
+    foreach ($name in $ListedNames) {
+        $path = Join-Path $CaptureDir $name
+        # ONE stat per file: the loose set can hold 150 000 files, and a
+        # second stat per file doubles the night's I/O for nothing.
+        $item = $null
+        try { $item = Get-Item -LiteralPath $path -ErrorAction Stop } catch { $item = $null }
+        if (-not $item) { $vanished += $name; continue }
+        $onDisk = [long]$item.Length
+        if (-not $Index.ContainsKey($name)) { $missing += $name; continue }
+        if ([long]$Index[$name] -ne $onDisk) { $sizeMismatch += $name }
+    }
+    return [pscustomobject]@{
+        Accept      = ($missing.Count -eq 0 -and $sizeMismatch.Count -eq 0)
+        Checked     = @($ListedNames).Count
+        Vanished    = @($vanished)
+        Missing     = @($missing)
+        SizeMismatch = @($sizeMismatch)
+    }
 }
 
 # --- #1337: lane-series ingestion, NEVER counted in $errors -----------------
@@ -746,7 +861,7 @@ foreach ($day in $daysToArchive) {
     # `a` on a VALID canonical is a legitimate incremental update (measured
     # 35:1 on a re-run), so this acts only when the probe is RED.
     if (Test-Path -LiteralPath $archivePath) {
-      $preRc = Invoke-SevenZipLogged -Label ("probe {0}" -f $day) -Argv @('t', '-bso0', '-bsp0', $archivePath)
+      $preRc = (Invoke-SevenZipLogged -Label ("probe {0}" -f $day) -Argv @('t', '-bso0', '-bsp0', $archivePath)).ExitCode
       if ($preRc -ne 0) {
         $q = Invoke-ArchiveQuarantine -Path $archivePath
         if ($q.Ok) {
@@ -800,14 +915,65 @@ foreach ($day in $daysToArchive) {
       # @list arg are both safe (no leading `-`), so `--` is unnecessary.
       $packPreset = Get-CapturePackPreset -RawBytes $rawBytes -SmallSetMaxMB $SmallSetMaxMB -DayThreads $DayPackThreads
       Log ("PRESET {0}: {1} (raw {2:N1} MB, small-set ceiling {3} MB) day-threads {4}" -f $day, $packPreset.Name, ($rawBytes/1MB), $SmallSetMaxMB, $DayPackThreads)
-      $addRc  = Invoke-SevenZipLogged -Label ("pack {0}" -f $day) -Argv (@('a', '-t7z') + $packPreset.Switches + @('-bso0', '-bsp0', $archivePath, "@$listFile"))
-      $testRc = Invoke-SevenZipLogged -Label ("verify {0}" -f $day) -Argv @('t', '-bso0', '-bsp0', $archivePath)
+      $addRun  = Invoke-SevenZipLogged -Label ("pack {0}" -f $day) -Argv (@('a', '-t7z') + $packPreset.Switches + @('-bso0', '-bsp0', $archivePath, "@$listFile"))
+      $testRun = Invoke-SevenZipLogged -Label ("verify {0}" -f $day) -Argv @('t', '-bso0', '-bsp0', $archivePath)
+      $addRc  = $addRun.ExitCode
+      $testRc = $testRun.ExitCode
+      # #1987: the list file is what 7-Zip was actually given. It is read
+      # HERE, before the finally removes it: the evidence rule compares the
+      # archive's OWN listing against it.
+      $listedNames = @()
+      try { $listedNames = @([System.IO.File]::ReadAllLines($listFile)) } catch { $listedNames = @() }
     } finally {
       Pop-Location
       Remove-Item -LiteralPath $listFile -Force -ErrorAction SilentlyContinue
     }
 
-    if ($addRc -eq 0 -and $testRc -eq 0 -and (Test-Path -LiteralPath $archivePath)) {
+    # #1987: 7-Zip's rc=1 is a WARNING, not a failure. The archive is accepted
+    # only on EVIDENCE: every listed file that is STILL on disk must be in the
+    # archive, at the same size. A file that is gone from the disk is not a
+    # fault (it is logged, bounded); a file still on disk that the archive does
+    # not hold - or holds at another size - IS a fault, and the archive is
+    # quarantined exactly as before. rc >= 2 stays fatal, unchanged.
+    $packAccepted = ($addRc -eq 0 -and $testRc -eq 0 -and (Test-Path -LiteralPath $archivePath))
+    $archiveIndex = $null
+    if ($addRc -ne 0) {
+      # The warnings 7-Zip wrote are KEPT in the journal: the night of 24/12
+      # recorded the return code and nothing else, and no one could tell
+      # which path had raised the warning.
+      $warn = Get-SevenZipWarningLines -Text ("{0}`n{1}" -f $addRun.StdOut, $addRun.StdErr)
+      $warnText = ''
+      if (@($warn.Lines).Count -gt 0) { $warnText = (" - first {0}: {1}" -f @($warn.Lines).Count, (@($warn.Lines) -join ' | ')) }
+      Log ("WARN  7z pack {0}: rc={1}, {2} warning line(s) from 7z{3}" -f $day, $addRc, $warn.Count, $(if ($warnText) { $warnText } else { ' (none captured)' }))
+    }
+    if (-not $packAccepted -and $addRc -eq 1 -and $testRc -eq 0 -and (Test-Path -LiteralPath $archivePath)) {
+      $archiveIndex = Get-SevenZipArchiveIndex -ArchivePath $archivePath
+      if ($archiveIndex) {
+        $evidence = Test-ClaudishArchiveCoversLoose -Index $archiveIndex -ListedNames $listedNames -CaptureDir $CaptureDir
+        if ($evidence.Accept) {
+          $packAccepted = $true
+          Log ("ACCEPT {0}: 7z add rc=1 (warning), 7z t rc=0, and the archive holds every listed file still on disk ({1} checked, {2} already gone from the disk) - the archive is KEPT and the loose files are reclaimed from the archive's own listing" -f $day, $evidence.Checked, @($evidence.Vanished).Count)
+          if (@($evidence.Vanished).Count -gt 0) {
+            $v = @($evidence.Vanished | Select-Object -First 5)
+            $more = ''
+            if (@($evidence.Vanished).Count -gt 5) { $more = ', ...' }
+            Log ("WARN  {0}: {1} listed file(s) were gone from the disk before 7z packed them: {2}{3}" -f $day, @($evidence.Vanished).Count, ($v -join ', '), $more)
+          }
+        } else {
+          # The FAULT is named, and the two faults are counted apart: a file
+          # the archive does not hold (7z could not read it) is a different
+          # remedy from a file it holds at another size (it changed).
+          $missNames = @($evidence.Missing | Select-Object -First 5)
+          $sizeNames = @($evidence.SizeMismatch | Select-Object -First 5)
+          Log ("REFUSE {0}: 7z add rc=1 (warning), 7z t rc=0, but the archive does NOT hold every listed file still on disk ({1} missing, {2} held at another size) - quarantined; missing: {3}; at another size: {4}" -f $day, @($evidence.Missing).Count, @($evidence.SizeMismatch).Count, ($missNames -join ', '), ($sizeNames -join ', '))
+          $archiveIndex = $null
+        }
+      } else {
+        Log ("REFUSE {0}: 7z add rc=1 (warning), 7z t rc=0, but the archive's own listing could not be read - quarantined" -f $day)
+      }
+    }
+
+    if ($packAccepted) {
       $archBytes = (Get-Item -LiteralPath $archivePath).Length
       $ratio = if ($archBytes -gt 0) { [Math]::Round($rawBytes / $archBytes, 1) } else { 0 }
       # NB: the loose originals are NOT deleted here any more (#741). They are
@@ -934,13 +1100,27 @@ foreach ($day in $daysToArchive) {
       # deferred case (Drive not configured or not mounted) keeps its
       # long-standing meaning: the local archive is the day's home and the
       # re-upload pass will ship it, so the loose files are still reclaimed.
+      # #1987: on the ACCEPTED path the deletion works from the archive's OWN
+      # listing, never from the list file: only a file the archive holds, at
+      # the size it holds it, is deleted. On the rc=0 path nothing changes.
+      $purgeFiles = $files
+      if ($archiveIndex) {
+        $purgeFiles = New-Object System.Collections.ArrayList
+        foreach ($f in $files) {
+          if (-not $archiveIndex.ContainsKey($f.Name)) { continue }
+          $size = -1L
+          try { $size = [long](Get-Item -LiteralPath $f.FullName -ErrorAction Stop).Length } catch { continue }
+          if ($size -eq [long]$archiveIndex[$f.Name]) { [void]$purgeFiles.Add($f) }
+        }
+        Log ("LOOSE {0}: {1} of {2} loose file(s) are held by the archive at the same size - only those are deleted" -f $day, $purgeFiles.Count, @($files).Count)
+      }
       if ($offsiteState -eq 'failed') {
         Log ("LOOSE {0}: {1} loose file(s) KEPT - {2}; the archive is verified locally, but its only copy is local, so the purge waits for a confirmed off-site copy (#1355)" -f $day, $files.Count, $offsiteWhy)
       } else {
         $looseHeld = 0
         $purgeDone = 0
-        $purgeTotal = @($files).Count
-        foreach ($f in $files) {
+        $purgeTotal = $purgeFiles.Count
+        foreach ($f in $purgeFiles) {
           try { Remove-Item -LiteralPath $f.FullName -Force -ErrorAction Stop }
           catch { $looseHeld++ }
           # #1613 (2): the purge is a second long phase (57 min for 109 k files,
@@ -957,7 +1137,7 @@ foreach ($day in $daysToArchive) {
           $label = 'no off-site configured'
           if ($offsiteState -eq 'confirmed') { $label = 'off-site copy confirmed' }
           elseif ($offsiteState -eq 'deferred') { $label = "off-site DEFERRED, local archive is the day's home until the re-upload pass ships it" }
-          Log ("LOOSE {0}: {1} file(s) deleted (archive verified, {2})" -f $day, $files.Count, $label)
+          Log ("LOOSE {0}: {1} file(s) deleted (archive verified, {2})" -f $day, $purgeFiles.Count, $label)
         }
       }
     } else {
@@ -1061,7 +1241,7 @@ if ($GDriveDir -and (Test-Path -LiteralPath $ArchiveDir) -and (Test-Path -Litera
     # for an OLD day the loose originals are long gone, so renaming its only
     # copy on a possibly-transient test failure would hide the day from every
     # reader without helping anyone — the log line is the escalation.
-    $gateRc = Invoke-SevenZipLogged -Label ("verify {0}" -f $arch.BaseName) -Argv @('t', '-bso0', '-bsp0', $arch.FullName)
+    $gateRc = (Invoke-SevenZipLogged -Label ("verify {0}" -f $arch.BaseName) -Argv @('t', '-bso0', '-bsp0', $arch.FullName)).ExitCode
     if ($gateRc -ne 0) {
       $errors++
       Log ("REFUSE {0}: local archive fails 7z t (rc={1}) -> NOT uploaded, kept local for review" -f $arch.BaseName, $gateRc)
