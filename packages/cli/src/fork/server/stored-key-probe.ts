@@ -184,7 +184,8 @@ export async function probeStoredKey(
 
 /**
  * Where the armed probe stands — `keys: []` alone does not say (review 25/12):
- * `probing` (a pass is in flight, or armed and not started yet), `done` (a pass
+ * `probing` (a pass is in flight — before the first call the /health field is
+ * ABSENT, not `probing`), `done` (a pass
  * settled: `keys` holds its rows), `nothing-to-probe` (armed, but no probeable
  * stored key is present — `keys` stays empty FOR GOOD, it is not an in-flight
  * pass). Without the third value an operator read `keys: []` as "still

@@ -380,6 +380,29 @@ describe("#1963 (C) — the start hook and the /health field", () => {
     expect(settled.storedKeyProbe?.keys[0]?.verdict).toBe("refused");
   });
 
+  test("before the first call the field is ABSENT — `probing` never means 'armed and not started' (review 25/12, nit)", () => {
+    // The switch AND a probeable key are in the environment; the probe has not
+    // been started. The /health field must be absent — not `probing`, and not an
+    // empty `keys` that reads "a pass is in flight". Only the start may publish
+    // the field; a reader that consulted the environment directly would say
+    // `probing` here.
+    const saved = {
+      switch: process.env.CLAUDISH_STORED_KEY_PROBE,
+      key: process.env.OPENROUTER_API_KEY,
+    };
+    process.env.CLAUDISH_STORED_KEY_PROBE = "1";
+    process.env.OPENROUTER_API_KEY = DEAD;
+    try {
+      expect(storedKeyProbeHealth()).toEqual({});
+      expect(storedKeyProbeHealth().storedKeyProbe).toBeUndefined();
+    } finally {
+      if (saved.switch === undefined) delete process.env.CLAUDISH_STORED_KEY_PROBE;
+      else process.env.CLAUDISH_STORED_KEY_PROBE = saved.switch;
+      if (saved.key === undefined) delete process.env.OPENROUTER_API_KEY;
+      else process.env.OPENROUTER_API_KEY = saved.key;
+    }
+  });
+
   test("an issuer that throws inside the probe never takes the start down", async () => {
     const { fetchImpl } = fakeFetch(() => {
       throw new Error("socket exploded");
