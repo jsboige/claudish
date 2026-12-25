@@ -908,3 +908,54 @@ describe("#1963 (review 25/12): the OpenAI ingress reads the same routing-time m
     expect(headers.get("x-claudish-relay-local")).toBe("forward-fell-through");
   });
 });
+
+// ---- the OpenAI ingress: the hub's answer is the hub's, the ledger is ours ---
+
+describe("#1963 (review 25/12): the OpenAI ingress — a hub answer stays the hub's, and the ledger still writes", () => {
+  // Two gaps the review of 25/12 named, both on /v1/chat/completions, both
+  // invisible to the suite until they were pinned:
+  //  - the mark sits AFTER the forward branch, so a forward that ANSWERED
+  //    returns above it: a hub error must carry no label. Moving the mark above
+  //    the forward would label the hub's own error as a local answer — the
+  //    label would name a route the request never took;
+  //  - the OpenAI translation REBUILDS the response (#1213), so the ledger must
+  //    learn which response answered BEFORE the rebuild: it joins by response
+  //    identity, and a rebuilt response is an object the ledger never saw.
+  test("a hub error answer on a NOMINAL forward carries NO label — the hub answered, this seat did not", async () => {
+    hubAnswer = () =>
+      new Response(
+        JSON.stringify({ error: { message: "hub refused the request", type: "invalid_request_error" } }),
+        { status: 400, headers: { "content-type": "application/json" } }
+      );
+    const port = await spinRelay(true);
+    const { status, headers, text } = await ask(port, { route: "/v1/chat/completions" });
+
+    expect(forwards).toHaveLength(1); // the forward was attempted and ANSWERED
+    expect(status).toBe(400);
+    expect(text).toContain("hub refused the request"); // the hub's own body, untouched
+    // No label: this seat skipped no route — the forward carried the request.
+    expect(headers.get("x-claudish-relay-local")).toBeNull();
+  });
+
+  test("the usage ledger writes the OpenAI ingress's own answer — one line, final (review 25/12)", async () => {
+    // The seat answers locally (AUTONOMOUS): the local hop serves. The OpenAI
+    // translation then rebuilds the response from scratch, so the ledger only
+    // gets the line if the answer was recorded BEFORE the rebuild — otherwise
+    // the request is invisible in the usage ledger.
+    setRelayModeSnapshot({ mode: "autonomous", downTrigger: "forward-connect" });
+    hopAnswer = healthySSE;
+    const port = await spinRelay(false);
+    const { status } = await ask(port, { route: "/v1/chat/completions" });
+
+    expect(status).toBe(200);
+    const lines = await ledgerLines(1);
+    expect(lines).toHaveLength(1);
+    expect(lines[0]).toMatchObject({
+      final: true,
+      status: "ok",
+      http: 200,
+      model_req: MODEL,
+      relay: "autonomous",
+    });
+  });
+});

@@ -2543,8 +2543,14 @@ export class ComposedHandler implements ModelHandler {
         // presented, never the client's. Typed on our own Response, so the
         // route can tell it from the seat's own 401s (the #412 keyless refusal
         // is about the CALLER's request) and a relay seat that answered locally
-        // can say so. The auth-retry 401 above is a different fact — no hop
-        // answered — and stays unmarked.
+        // can say so. The auth-retry 401 above is NOT marked — and the reason
+        // is NOT "no hop answered" (the review of 25/12 corrected that: the
+        // provider DID answer there, twice — the refreshed credential was
+        // refused as well). The reason is the site: the marker is written
+        // HERE, on the main non-ok answer, and the auth-retry path builds its
+        // own response object. So that 401 is neither typed nor converted
+        // (#1963's (A) does not apply) — stated in the doc's "Not covered",
+        // not hidden.
         if (response.status === 401) {
           markUpstreamAuthRefusal(c, enveloped, this.provider.name);
         }
