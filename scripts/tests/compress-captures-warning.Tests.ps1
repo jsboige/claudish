@@ -24,7 +24,17 @@
       3. a LOCKED file (on disk)  - refused: the archive is quarantined, the
                                     loose files are kept;
       4. the same name, ANOTHER size - refused, the same way;
-      5. rc=2                     - refused, the pre-existing behaviour.
+      5. rc=2                     - refused, the pre-existing behaviour, and
+                                    never decided on the evidence rule;
+      6. a SOLID listing          - accepted: the "Compressed" column is
+                                    blank from the second entry on, and every
+                                    entry is read all the same;
+      7. rc=1 and `7z t` FAILING  - refused: nothing is decided on the
+                                    evidence rule, the loose files are kept;
+      8. rc=0 and `7z t` FAILING  - refused, the same way.
+
+The fake answers `l -ba` in the shape of a SOLID archive (point 6): the first
+entry carries a packed size, the next ones leave that column EMPTY.
 
     The two guards of the evidence rule are pinned separately (the issue's
     "one mutation per guard"): removing the presence comparison and removing
@@ -60,6 +70,9 @@ if ($Rest.Count -gt 0) { $mode = $Rest[0].ToLower() }
 $variant = $env:FAKE7Z_VARIANT
 $here = (Get-Location).ProviderPath
 if ($mode -eq 't') {
+  # #1987: the verification is part of the acceptance. The variants that
+  # fail it answer 2 here, whatever the archive holds on disk.
+  if ($variant -like '*testfail*') { exit 2 }
   if ($target -and (Test-Path -LiteralPath $target)) { exit 0 }
   exit 2
 }
@@ -67,11 +80,21 @@ if ($mode -eq 'l') {
   $idx = "$target.idx"
   if (-not (Test-Path -LiteralPath $idx)) { exit 2 }
   $now = Get-Date
+  $n = 0
   foreach ($line in [System.IO.File]::ReadAllLines($idx)) {
     $parts = $line -split "`t"
     if ($parts.Count -lt 2) { continue }
     $size = [long]$parts[1]
-    Write-Output ("{0} {1} ....A          {2}            {3}  {4}" -f $now.ToString('yyyy-MM-dd'), $now.ToString('HH:mm:ss'), $size, [long][Math]::Floor($size / 2), $parts[0])
+    # A SOLID archive leaves the "Compressed" column EMPTY from the second
+    # entry on: 7-Zip charges the whole block to its first file. The fake
+    # writes that shape, so the parser is read against the listing a real
+    # solid archive produces and not against one that never happens.
+    if ($n -eq 0) {
+      Write-Output ("{0} {1} ....A          {2}            {3}  {4}" -f $now.ToString('yyyy-MM-dd'), $now.ToString('HH:mm:ss'), $size, [long][Math]::Floor($size / 2), $parts[0])
+    } else {
+      Write-Output ("{0} {1} ....A          {2}                {3}" -f $now.ToString('yyyy-MM-dd'), $now.ToString('HH:mm:ss'), $size, $parts[0])
+    }
+    $n++
   }
   exit 0
 }
@@ -105,7 +128,7 @@ if ($variant -eq 'vanish') {
   # The file is gone from the disk BEFORE 7z would have packed it.
   Remove-Item -LiteralPath (Join-Path $here $skip) -Force -ErrorAction SilentlyContinue
 }
-if ($variant -eq 'vanish' -or $variant -eq 'locked' -or $variant -eq 'sizediff') {
+if ($variant -eq 'vanish' -or $variant -eq 'locked' -or $variant -eq 'sizediff' -or $variant -eq 'rc1-testfail') {
   [Console]::Error.WriteLine('WARNING: The system cannot find the file specified.')
   exit 1
 }
@@ -256,6 +279,73 @@ Describe 'compress-captures: a 7-Zip warning code (#1987)' {
         $log | Should -Match ([regex]::Escape((Split-Path $a -Leaf)))
     }
 
+    It 'reads every entry of a SOLID archive listing (the compressed column is blank after the first)' {
+        # #1987 (25/12): 7-Zip charges a solid block to its FIRST file, so
+        # the "Compressed" column of the listing is EMPTY from the second
+        # entry on. A parser that requires that column reads ONE entry out of
+        # five (measured with the real 7-Zip) and the day goes to quarantine.
+        # The fake writes the solid shape: the second entry carries NO packed
+        # size at all.
+        $a = New-CaptureFixture -Dir $script:Cap -Ts $script:Ts -Tag 'a'
+        $b = New-CaptureFixture -Dir $script:Cap -Ts $script:Ts -Tag 'b' -Body '{"other":true}'
+        $c = New-CaptureFixture -Dir $script:Cap -Ts $script:Ts -Tag 'c' -Body '{"third":true}'
+
+        $r = Invoke-Compaction -CapDir $script:Cap -ArchDir $script:Arch -GdDir $script:Gd -SevenZip $script:Fake7zCmd -Variant 'vanish'
+        $r.Code | Should -Be 0 -Because 'the archive holds every file still on disk'
+
+        # BOTH entries were read: the archive holds three files, one of them
+        # vanished from the disk before the pack, so the listing carries two.
+        $log = [System.IO.File]::ReadAllText($script:Log)
+        $log | Should -Match 'LISTING .*: 2 entr'
+        $log | Should -Match 'ACCEPT '
+        # And only the files the archive holds are reclaimed: the vanished one
+        # is gone already, the other two are deleted.
+        (Test-Path -LiteralPath $a) | Should -BeFalse
+        (Test-Path -LiteralPath $b) | Should -BeFalse
+        $log | Should -Match '2 of 3 loose file\(s\) are held by the archive at the same size'
+    }
+
+    It 'REFUSES a warning when 7z t fails (an unverified archive is never accepted)' {
+        # The verification is part of the acceptance: 7-Zip wrote the archive
+        # and `7z t` says it does not hold. Nothing is decided on the
+        # evidence rule - the archive is quarantined and the loose files are
+        # KEPT. A reader that accepts it deletes the only copy of a capture.
+        $a = New-CaptureFixture -Dir $script:Cap -Ts $script:Ts
+        $b = New-CaptureFixture -Dir $script:Cap -Ts $script:Ts -Tag 'b' -Body '{"other":true}'
+
+        $r = Invoke-Compaction -CapDir $script:Cap -ArchDir $script:Arch -GdDir $script:Gd -SevenZip $script:Fake7zCmd -Variant 'rc1-testfail'
+        $r.Code | Should -BeGreaterThan 0 -Because 'an unverified archive is an error'
+
+        @(Get-ChildItem -LiteralPath $script:Arch -Filter "captures-$($script:Day)*.7z" -File).Count | Should -Be 0
+        @(Get-ChildItem -LiteralPath $script:Arch -Filter '*.partial-*' -File).Count | Should -Be 1
+        (Test-Path -LiteralPath $a) | Should -BeTrue
+        (Test-Path -LiteralPath $b) | Should -BeTrue
+        $log = [System.IO.File]::ReadAllText($script:Log)
+        $log | Should -Match 'KEEPING loose files'
+        # The warning is still in the journal (the night of 24/12 lost the
+        # message), but nothing is accepted and nothing is decided on the
+        # evidence rule.
+        $log | Should -Match 'warning line\(s\) from 7z'
+        $log | Should -Not -Match 'ACCEPT '
+        $log | Should -Not -Match 'REFUSE '
+    }
+
+    It 'REFUSES a healthy pack when 7z t fails (the verification is part of the acceptance)' {
+        # The same, on the rc=0 path: a pack 7-Zip called successful, an
+        # archive `7z t` does not confirm. The loose files stay on disk.
+        $a = New-CaptureFixture -Dir $script:Cap -Ts $script:Ts
+
+        $r = Invoke-Compaction -CapDir $script:Cap -ArchDir $script:Arch -GdDir $script:Gd -SevenZip $script:Fake7zCmd -Variant 'rc0-testfail'
+        $r.Code | Should -BeGreaterThan 0 -Because 'an unverified archive is an error'
+
+        @(Get-ChildItem -LiteralPath $script:Arch -Filter "captures-$($script:Day)*.7z" -File).Count | Should -Be 0
+        @(Get-ChildItem -LiteralPath $script:Arch -Filter '*.partial-*' -File).Count | Should -Be 1
+        (Test-Path -LiteralPath $a) | Should -BeTrue
+        $log = [System.IO.File]::ReadAllText($script:Log)
+        $log | Should -Match 'KEEPING loose files'
+        $log | Should -Not -Match 'ACCEPT '
+    }
+
     It 'REFUSES rc=2 exactly as before (the fatal code is unchanged)' {
         $a = New-CaptureFixture -Dir $script:Cap -Ts $script:Ts
 
@@ -268,6 +358,10 @@ Describe 'compress-captures: a 7-Zip warning code (#1987)' {
         $log = [System.IO.File]::ReadAllText($script:Log)
         $log | Should -Match 'KEEPING loose files'
         # A fatal code is never decided on evidence: no ACCEPT, no REFUSE.
+        # The REFUSE is the evidence rule's own wording - a reader that lets
+        # rc>=2 through it would decide a fatal pack on the listing, and the
+        # loose files of that day would be reclaimed on the strength of it.
         $log | Should -Not -Match 'ACCEPT '
+        $log | Should -Not -Match 'REFUSE '
     }
 }

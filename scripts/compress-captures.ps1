@@ -456,7 +456,16 @@ function Get-SevenZipArchiveIndex {
     $r = Invoke-SevenZipLogged -Label ("listing {0}" -f $leaf) -Argv @('l', '-ba', '-bsp0', $ArchivePath) -NoEcho
     if ($r.ExitCode -ne 0) { Log ("WARN  7z listing {0}: rc={1} - the archive cannot be read, it cannot be accepted" -f $leaf, $r.ExitCode); return $null }
     foreach ($raw in ($r.StdOut -split "`r?`n")) {
-        $m = [regex]::Match($raw, '^\S+\s+\S+\s+\S+\s+(?<size>\d+)\s+\d+\s+(?<name>.+)$')
+        # A SOLID archive leaves the "Compressed" column EMPTY from the second
+        # entry on: 7-Zip charges the whole solid block to its first file. A
+        # line that REQUIRES that column therefore reads ONE entry out of five
+        # (measured with the real 7-Zip, 25/12) and the whole day goes to
+        # quarantine.
+        # The packed size is thus OPTIONAL: digits when 7-Zip printed them,
+        # and the name follows either way. The names this script packs are
+        # req-*/resp-* (the enumeration regex near the top of this file), so a
+        # name never starts with a digit: the two readings cannot collide.
+        $m = [regex]::Match($raw, '^\S+\s+\S+\s+\S+\s+(?<size>\d+)\s+(?:\d+\s+)?(?<name>.+)$')
         if ($m.Success) { $index[$m.Groups['name'].Value.Trim()] = [long]$m.Groups['size'].Value }
     }
     Log ("LISTING {0}: {1} entr(y/ies) read from the archive itself" -f $leaf, $index.Count)
