@@ -625,6 +625,36 @@ describe("#1963 (A) — the conversion is the relay seat's alone", () => {
     expect(headers.get("x-claudish-upstream-auth")).toBeNull();
     expect(headers.get("x-claudish-relay-local")).toBe("autonomous");
   });
+
+  test("a 401 about the MODEL — 'Model … is not supported' (Zen Go) — leaves unmarked: the hop's answer, never #1405's 503 (#2019 review)", async () => {
+    // `isCredentialRejection()` excludes this 401: the credential was accepted
+    // and the provider does not carry the model. Marking it would turn the
+    // answer into #1405's 503 claiming this seat's credential was refused —
+    // false — and the client would retry something that can never succeed.
+    hopAnswer = () =>
+      new Response(JSON.stringify({ error: { message: `Model ${MODEL} is not supported` } }), {
+        status: 401,
+        headers: { "content-type": "application/json" },
+      });
+    const port = await spinRelay(false);
+    const { result, lines } = await withJournal(() => ask(port));
+    const { status, raw, headers } = result;
+
+    // The mechanism is reproduced, not assumed: the hop WAS asked, on the
+    // seat's own credential, and said 401 in its own words.
+    expect(hopAuth).toEqual([`Bearer ${DEAD_KEY}`]);
+    expect(lines.some((l) => l.includes("Error [OpenRouter]: HTTP 401"))).toBe(true);
+
+    expect(status).toBe(400); // the hop's answer — this base's terminal 400 remap
+    expect(raw?.error?.type).toBe("invalid_request_error");
+    expect(raw?.error?.message).toContain("Model not supported by this provider");
+    expect(raw?.error?.message).not.toContain("refused this seat's own credential");
+    expect(headers.get("x-claudish-upstream-auth")).toBeNull();
+    expect(headers.get("retry-after")).toBeNull();
+    expect(authRefusalLine(lines)).toBeUndefined();
+    // It is still a local answer on a relay seat: the (B) label rides it.
+    expect(headers.get("x-claudish-relay-local")).toBe("autonomous");
+  });
 });
 
 // ---- (B) the label ------------------------------------------------------------
