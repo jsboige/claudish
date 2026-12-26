@@ -182,7 +182,8 @@ async function takeDetour(lanes: Lane[], post: (signal?: AbortSignal) => Promise
 async function waitFor(condition: () => boolean, what: string, boundMs: number): Promise<void> {
   const started = performance.now();
   while (!condition()) {
-    if (performance.now() - started > boundMs) throw new Error(`not reached within ${boundMs}ms: ${what}`);
+    if (performance.now() - started > boundMs)
+      throw new Error(`not reached within ${boundMs}ms: ${what}`);
     await new Promise((r) => setTimeout(r, 10));
   }
 }
@@ -326,7 +327,7 @@ describe("#1984 — the probe's resume and the tier-1 ladder (a candidate that H
       // replays it: this file is its instrument.
       console.log(
         `[measure] #1984 probe resumed in ${elapsedMs.toFixed(0)} ms on the real clock ` +
-          `(first candidate = a refused loopback port, ladder on, default delays)`
+          "(first candidate = a refused loopback port, ladder on, default delays)"
       );
       expect(elapsedMs).toBeLessThan(1_000);
       expect(response.status).toBe(200);
@@ -429,10 +430,12 @@ describe("#1984 — the probe's resume and the tier-1 ladder (a candidate that H
     const ac = new AbortController();
     const pending = post(ac.signal);
     const startedAt = clock.now();
-    const response = await advanceUntilSettled(clock, pending, 400_000).catch(async (err: unknown) => {
-      await release(pending, ac);
-      throw err;
-    });
+    const response = await advanceUntilSettled(clock, pending, 400_000).catch(
+      async (err: unknown) => {
+        await release(pending, ac);
+        throw err;
+      }
+    );
 
     // THE PIN: the whole default ladder ran — seven attempts, 225 s of the
     // clock this test owns — before the verdict. No gate let it through.
@@ -574,7 +577,10 @@ describe("#1984 — the probe's resume and the tier-1 ladder (a candidate that H
       // last line is the note. It is the line a log is grepped for.
       const combined = spy.chunks.filter((chunk) => chunk.includes("All 1 provider(s) failed"));
       expect(combined.length).toBe(1);
-      const operatorLines = combined[0].split("\n").map((l) => l.trim()).filter(Boolean);
+      const operatorLines = combined[0]
+        .split("\n")
+        .map((l) => l.trim())
+        .filter(Boolean);
       expect(operatorLines.map((l) => l.replace(/^\[claudish\] /, ""))).toEqual([
         "[Fallback] All 1 provider(s) failed for local-model:",
         "glm: HTTP 429 — rate limited",
@@ -591,9 +597,10 @@ describe("#1984 — the probe's resume and the tier-1 ladder (a candidate that H
 // ───────────────────────────────────────────────────────────────────────────
 
 /** A Hono-shaped Context over a REAL `Request`, so `c.req.raw.signal` is real. */
-function contextFor(
-  req: Request
-): { c: Context; captured: { status?: number; body?: { error?: { type?: string } } } } {
+function contextFor(req: Request): {
+  c: Context;
+  captured: { status?: number; body?: { error?: { type?: string } } };
+} {
   const captured: { status?: number; body?: { error?: { type?: string } } } = {};
   const c = {
     req: {
@@ -633,7 +640,9 @@ async function skipReasons(): Promise<string[]> {
 describe("shouldSkipTier1 — the fifth gate is a MARK, read after the header gates and the switch", () => {
   test("G1: a marked Context is answered at once — skipped (elected-alternative), no episode", async () => {
     const handler = bareHandler();
-    const { c, captured } = contextFor(new Request("http://127.0.0.1:8080/v1/messages", { method: "POST" }));
+    const { c, captured } = contextFor(
+      new Request("http://127.0.0.1:8080/v1/messages", { method: "POST" })
+    );
     markElectedAlternative(c);
 
     const started = performance.now();
@@ -674,7 +683,9 @@ describe("shouldSkipTier1 — the fifth gate is a MARK, read after the header ga
     // The master switch: a disabled ladder needs no second reason.
     setRecoveryFlagOverrides({ recovery: false });
     const off = bareHandler();
-    const switched = contextFor(new Request("http://127.0.0.1:8080/v1/messages", { method: "POST" }));
+    const switched = contextFor(
+      new Request("http://127.0.0.1:8080/v1/messages", { method: "POST" })
+    );
     markElectedAlternative(switched.c);
     await off.handle(switched.c, PAYLOAD);
     expect(await skipReasons()).toEqual(["probe", "advisor", "recovery-disabled"]);

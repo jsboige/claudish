@@ -18,10 +18,7 @@ import { extractUpstreamStatus } from "./shared/anthropic-error.js";
 import { authVerdict } from "./shared/auth-failure.js";
 import { abortedResponse, callAborted } from "./shared/call-context.js";
 import { isClientGoneResponse } from "./shared/client-gone.js";
-import {
-  clearElectedAlternative,
-  markElectedAlternative,
-} from "./shared/elected-alternative.js";
+import { clearElectedAlternative, markElectedAlternative } from "./shared/elected-alternative.js";
 import { decideHopFailure } from "./shared/hop-decision.js";
 import { hasQuotaExhaustionWording } from "./shared/quota-exhaustion.js";
 import { isClaudishConnectionVerdict } from "./shared/recovery-marker.js";

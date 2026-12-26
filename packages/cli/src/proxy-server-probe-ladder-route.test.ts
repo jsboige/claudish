@@ -27,7 +27,7 @@
 
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { createServer, type Server } from "node:http";
+import { type Server, createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { getConfigFileOverride, setConfigFileOverride } from "./config-override.js";
@@ -267,7 +267,9 @@ afterEach(async () => {
 });
 
 for (const stream of [false, true]) {
-  const label = stream ? "E2: stream:true — the probe's first BYTE arrives in under a second" : "E1: stream:false — the probe's request is served in under a second";
+  const label = stream
+    ? "E2: stream:true — the probe's first BYTE arrives in under a second"
+    : "E1: stream:false — the probe's request is served in under a second";
   test(`${label}`, async () => {
     const a = await startStub("lane-a");
     const b = await startStub("lane-b");
@@ -317,7 +319,7 @@ for (const stream of [false, true]) {
       console.log(
         `[measure] #1984 probe through the real proxy server, stream:${stream} — ` +
           `headers after ${probe.headersMs.toFixed(0)} ms, whole answer after ${probe.totalMs.toFixed(0)} ms ` +
-          `(real clock; first candidate = a stopped node:http server, ladder on, default delays)`
+          "(real clock; first candidate = a stopped node:http server, ladder on, default delays)"
       );
       expect(outcome).toBe("answered");
       expect(probe.headersMs).toBeLessThan(1_000);

@@ -1486,9 +1486,9 @@ success block:
   candidate it resumed past — `(unreachable: <name> — cannot be reached;
   the route resumed past it, #1984)`. Measured on this seat (po-2026,
   2026-12-26; real clock, ladder on, default delays, first candidate = a
-  stopped loopback server): the resume in 17–22 ms at the handler level
-  (L1, three runs); the whole answer in 7–12 ms and the first headers in
-  6–9 ms through the real `createProxyServer` (E1/E2, four runs).
+  stopped loopback server): the resume in 16–22 ms at the handler level
+  (L1); the whole answer in 7–12 ms and the first headers in 6–9 ms
+  through the real `createProxyServer` (E1/E2).
 
 One countable line each, per probe:
 
