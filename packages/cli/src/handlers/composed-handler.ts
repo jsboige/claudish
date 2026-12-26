@@ -323,6 +323,7 @@ import {
   tier1DeadlineAt,
   withConnectionRetry,
 } from "./shared/transient-retry.js";
+import { markUpstreamAuthRefusal } from "./shared/upstream-auth-refusal.js";
 // #909: request-body gzip toward providers whose transport declares the
 // capability — never the SSE response, and never a transport-serialized body.
 import { compressUpstreamRequestBody } from "./shared/upstream-compression.js";
@@ -4408,6 +4409,17 @@ export class ComposedHandler implements ModelHandler {
                 400 as any,
                 verdictHeaders
               );
+              // #1963 (v15 port) — a 401 is the hop's verdict on the credential
+              // THIS seat presented, never the client's. This base remaps a
+              // terminal 401 to a 400 envelope (`isTerminalError`, above), so
+              // the typed fact is written on the envelope that leaves: the
+              // route can then tell it from the seat's own 401s (the #412
+              // keyless refusal is about the CALLER's request) and a relay seat
+              // that answered locally can say so. The auth-retry 401 above is
+              // a different fact and stays unmarked.
+              if (response.status === 401) {
+                markUpstreamAuthRefusal(c, terminalOut, this.provider.name);
+              }
               // A provider-declared terminal 429 plus a 1302 body would be
               // contradictory, but if one ever arrives the skip signal still rides.
               if (concurrencyRefusal) {
