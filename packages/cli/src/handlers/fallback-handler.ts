@@ -240,11 +240,13 @@ export class FallbackHandler implements ModelHandler {
    * preference is left where it is and the period restarts here, so a request
    * arriving while the probe is in flight starts at the preferred candidate
    * instead of paying, with every other request, a first candidate that is
-   * full or hangs. Only the probe's own outcome moves the preference: the
-   * first candidate serving puts it back on the first; a busy first candidate
-   * (#1973) leaves it as it was for the restarted period. A request already
-   * in flight when the probe is won does not move it back (#1989 — see the
-   * success block).
+   * full or hangs. What the probe's own outcome moves is its WIN: the first
+   * candidate serving puts it back on the first. A probe the first candidate
+   * does not win leaves the preference where it is by that outcome — a busy
+   * first candidate (#1973) leaves it for the restarted period, and a first
+   * candidate that failed leaves the rest of the walk to move it, like any
+   * request's. A request already in flight when the probe is won does not
+   * move it back (#1989 — see the success block).
    */
   private resolveStartIndex(): number {
     const preferred = this.lastSuccessIndex;

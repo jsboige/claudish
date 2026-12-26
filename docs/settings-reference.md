@@ -123,7 +123,7 @@ Claudish automatically loads `.env` from the current working directory at startu
 | `CLAUDISH_LOCAL_QUEUE_ENABLED` | Enable/disable local model request queue (`false` or `0` to disable) | `true` |
 | `CLAUDISH_LOCAL_MAX_PARALLEL` | Max concurrent local model requests (integer 1–8; values above 8 are capped) | `1` |
 | `CLAUDISH_QWEN_NO_THINK` | Prepend `/no_think` to system prompt for Qwen local models (set to `"1"`) | none |
-| `CLAUDISH_ROUTE_PRIMARY_RETRY_MS` | Plain route (`FallbackHandler`): how long a preference for a candidate other than the first survives (ms) before the first candidate is probed again — one request per period takes that probe, only its own outcome moves the preference, and a request already in flight when the probe is won does not move it back (#1989); `0` = today's permanent preference. Read per request (#1982) | `600000` |
+| `CLAUDISH_ROUTE_PRIMARY_RETRY_MS` | Plain route (`FallbackHandler`): how long a preference for a candidate other than the first survives (ms) before the first candidate is probed again — one request per period takes that probe: its win puts the preference back on the first, a probe the first candidate does not win leaves the preference where it is by that outcome (the rest of its walk, and other requests, still move it), and a request already in flight when the probe is won does not move it back (#1989); `0` = today's permanent preference. Read per request (#1982) | `600000` |
 
 ### 3.2 Claude Code Compatibility Variables
 

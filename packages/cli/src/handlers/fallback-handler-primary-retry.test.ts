@@ -42,6 +42,13 @@
  *       preference back on the first even when, while the probe was in
  *       flight, another request had moved it to a third candidate.
  *
+ * #1996 follow-ups — the pins that review asked for:
+ *
+ *   S1  sequential: preference on the 2nd, probe, the 1st and the 2nd both
+ *       fail, the 3rd serves → the preference moves to the 3rd;
+ *   N1  a refused write does not re-anchor the period;
+ *   N2  `busyAdvanced` is read before the first-candidate exception.
+ *
  * The clock is injected (`FallbackHandler` `{ now }` option) — no real sleep.
  */
 
@@ -719,4 +726,150 @@ describe("#1982 — a plain route's preference for its second candidate expires"
       readRoutePrimaryRetryMs({ CLAUDISH_ROUTE_PRIMARY_RETRY_MS: "0" } as NodeJS.ProcessEnv)
     ).toBe(0);
   });
+});
+
+describe("#1996 follow-ups — the pins the review asked for", () => {
+  test("S1 (sequential): preference on the 2nd, probe, the 1st AND the 2nd fail, the 3rd serves → the preference moves to the 3rd", async () => {
+    const T0 = 1_000_000;
+    let now = T0;
+    let glmUp = true;
+    const first = candidate(() => overloaded());
+    const second = candidate(() => (glmUp ? okResponse("from-second") : overloaded()));
+    const third = candidate(() => okResponse("from-third"));
+    const app = bench(first, second, () => now, third);
+
+    // T0: local fails, glm serves and is preferred.
+    const r1 = await app.request("/x", { method: "POST" });
+    expect(await r1.text()).toContain("from-second");
+
+    // T0+P: the probe. The first candidate fails again — a failure the chain
+    // advances on — and so does the second; the third serves.
+    glmUp = false;
+    now = T0 + ROUTE_PRIMARY_RETRY_DEFAULT_MS;
+    const rProbe = await app.request("/x", { method: "POST" });
+    expect(await rProbe.text()).toContain("from-third");
+    expect(first.calls).toBe(2);
+    expect(second.calls).toBe(2);
+    expect(third.calls).toBe(1);
+
+    // THE PIN: the preference MOVED to the third candidate. The probe's
+    // request STARTED at the first (`startIndex` 0) but FOUND the preference
+    // on the second (`prefAtStart` 1), which is still the stored one — so the
+    // compare-and-set is written. The next request is served by the third
+    // candidate, asked first. With `startIndex` in that condition the write
+    // is refused, and that request starts at glm again.
+    now = T0 + ROUTE_PRIMARY_RETRY_DEFAULT_MS + 1_000;
+    const rNext = await app.request("/x", { method: "POST" });
+    expect(await rNext.text()).toContain("from-third");
+    expect(first.calls).toBe(2);
+    expect(second.calls).toBe(2);
+    expect(third.calls).toBe(2);
+  }, 10_000);
+
+  test("N1: a refused write does not re-anchor the period", async () => {
+    const T0 = 1_000_000;
+    const P = ROUTE_PRIMARY_RETRY_DEFAULT_MS;
+    let now = T0;
+    let glmUp = true;
+    const first = candidate(() => overloaded());
+    const second = holdable(() => (glmUp ? okResponse("from-second") : overloaded()));
+    const third = candidate(() => okResponse("from-third"));
+    const app = bench(first, second, () => now, third);
+
+    // T0: the first candidate fails once, the second serves and is preferred.
+    const r1 = await app.request("/x", { method: "POST" });
+    expect(await r1.text()).toContain("from-second");
+
+    // T0+100: request R starts on the preferred second candidate — and is
+    // held there.
+    const rEntered = second.arm();
+    now = T0 + 100;
+    const reqR = app.request("/x", { method: "POST" });
+    try {
+      await Promise.race([rEntered, afterMs(2_000)]);
+      expect(first.calls).toBe(1); // R did not start at the first candidate
+      expect(second.calls).toBe(2); // it reached the second
+
+      // T0+200: the second candidate fails request Q; the third serves Q and
+      // the preference MOVES to the third. Its period runs to T0+200+P.
+      glmUp = false;
+      now = T0 + 200;
+      const rQ = await app.request("/x", { method: "POST" });
+      expect(await rQ.text()).toContain("from-third");
+      expect(third.calls).toBe(1);
+    } finally {
+      // The second candidate fails R too — after the move.
+      second.open();
+    }
+
+    // T0+300: R advances and the third candidate serves it. R found the
+    // preference on the second; the stored one is the third: a REFUSED write.
+    now = T0 + 300;
+    const rR = await reqR;
+    expect(await rR.text()).toContain("from-third");
+
+    // THE PIN: refused means NOTHING written — the period is not re-anchored
+    // at R's success either. One millisecond short of T0+200+P the first
+    // candidate is still not asked...
+    now = T0 + 200 + P - 1;
+    const rBefore = await app.request("/x", { method: "POST" });
+    expect(await rBefore.text()).toContain("from-third");
+    expect(first.calls).toBe(1);
+
+    // ...and at T0+200+P it is: the period counted from the MOVE is over.
+    // (Re-anchored at T0+300, it would end 100 ms later and this request
+    // would start at the third candidate.)
+    now += 1;
+    const rProbe = await app.request("/x", { method: "POST" });
+    expect(await rProbe.text()).toContain("from-third");
+    expect(first.calls).toBe(2); // local, glm, deepseek: the probe's whole walk
+    expect(second.calls).toBe(4); // r1, R (held), Q, the probe
+    expect(third.calls).toBe(4); // Q, R, the request before the probe, the probe
+  }, 10_000);
+
+  test("N2: `busyAdvanced` is read before the first-candidate exception — a FIRST candidate that serves after a busy advance does not take the preference back", async () => {
+    const T0 = 1_000_000;
+    const P = ROUTE_PRIMARY_RETRY_DEFAULT_MS;
+    let now = T0;
+    let localUp = false;
+    let glmFull = false;
+    const first = candidate(() => (localUp ? okResponse("from-first") : overloaded()));
+    const second = candidate(() => (glmFull ? busyExpiry("glm") : okResponse("from-second")));
+    const app = bench(first, second, () => now);
+
+    // T0: local fails, glm serves and is preferred.
+    const r1 = await app.request("/x", { method: "POST" });
+    expect(await r1.text()).toContain("from-second");
+
+    // Local is back and glm is full. A request starts at glm (the
+    // preference), its bounded wait expires there (#1973), and the walk
+    // reaches the FIRST candidate — the request's last attempt — which serves.
+    localUp = true;
+    glmFull = true;
+    const rBusy = await app.request("/x", { method: "POST" });
+    expect(rBusy.status).toBe(200);
+    expect(await rBusy.text()).toContain("from-first");
+    expect(readStepSkip(rBusy)).toBeNull();
+    expect(first.calls).toBe(2);
+    expect(second.calls).toBe(2);
+
+    // THE PIN: that success did not put the preference back on the first
+    // candidate. `!busyAdvanced` is read first and the exception for the
+    // first candidate (`idx === 0`) second — pinned as it is. The next request
+    // starts at glm again; the probe returns the route to the first candidate
+    // when the period ends. (With `!busyAdvanced` moved inside the second
+    // disjunct, the next request starts at the first.)
+    glmFull = false;
+    const rNext = await app.request("/x", { method: "POST" });
+    expect(await rNext.text()).toContain("from-second");
+    expect(first.calls).toBe(2);
+    expect(second.calls).toBe(3);
+
+    // The period, anchored at T0, ends: the probe asks the first candidate.
+    now = T0 + P;
+    const rProbe = await app.request("/x", { method: "POST" });
+    expect(await rProbe.text()).toContain("from-first");
+    expect(first.calls).toBe(3);
+    expect(second.calls).toBe(3);
+  }, 10_000);
 });
