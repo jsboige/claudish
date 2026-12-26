@@ -407,6 +407,8 @@ describe("#1490 — the override machine's sonnet: own nominal → fleet nominal
 
   test("N4: the override's bucket walled → the FLEET nominal serves, announced; both walled → the cascade", async () => {
     await spin({ ...OWN_OVERRIDE, CLAUDISH_FAILOVER_ARM_AFTER: "1" });
+    // #2004: the request-side note is OPT-IN — this pin reads it upstream.
+    process.env.CLAUDISH_FAILOVER_REQUEST_NOTE = "1";
     expect(armFailover("sonnet", "HTTP 402", "own-ep")).toBe(true); // walls the override's meter
     const r = await postMessage("m-own", { session: "sess-n4" });
     expect(r.status).toBe(200);

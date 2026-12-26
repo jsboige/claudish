@@ -416,10 +416,12 @@ services:
       # content-moderation refusal marks the step as a non-quota death
       # and advances). Read per request.
       - CLAUDISH_FAILOVER_CONTENT_SKIP=${CLAUDISH_FAILOVER_CONTENT_SKIP:-}
-      # #747 — serving-note kill switches, read per request: "0" on REQUEST_NOTE
-      # drops the system-side substitution note; "0" on NOTICE_STRIP lets
-      # serving banners travel upstream in the history again (today's
-      # pre-#747 behavior). Unset = on.
+      # #747 — serving-note switches, read per request. #2004 — REQUEST_NOTE is
+      # OPT-IN: "1" adds the system-side substitution note; unset or any
+      # other value leaves it off (the default since #2004). "0" on
+      # NOTICE_STRIP lets serving banners and head-of-text _NOTE echoes travel
+      # upstream in the history again (today's pre-#747 behavior). NOTICE_STRIP
+      # unset = strip on.
       - CLAUDISH_FAILOVER_REQUEST_NOTE=${CLAUDISH_FAILOVER_REQUEST_NOTE:-}
       - CLAUDISH_FAILOVER_NOTICE_STRIP=${CLAUDISH_FAILOVER_NOTICE_STRIP:-}
       # #1826 — gap-stamp kill switch, read on every call: "0" restores the

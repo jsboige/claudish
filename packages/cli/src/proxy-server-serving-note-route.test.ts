@@ -257,6 +257,9 @@ async function spin(): Promise<void> {
 describe("#747 (b) — serving note on the request path, banners out of history", () => {
   test("T1: a substitute-served request carries the note in system (exactly once, EVERY request) and forwards history stripped of banners", async () => {
     await spin();
+    // #2004: the request-side note is OPT-IN — `1` brings the pre-#2004
+    // behaviour back. Unset (the default) carries no note at all: T6.
+    process.env.CLAUDISH_FAILOVER_REQUEST_NOTE = "1";
     resetCascade();
 
     // Request 1: nm walls (402 arms the role), s0 serves. The history carries
@@ -328,5 +331,71 @@ describe("#747 (b) — serving note on the request path, banners out of history"
     const t1 = lastBodyText("s0");
     expect(t1).not.toContain("You are serving this session as");
     expect(t1).not.toContain("UNIQUE-PLANTED"); // the strip is INDEPENDENT of the note
+  }, 30_000);
+
+  test("T6: #2004 — the DEFAULT carries no request-side note; the client's banner is unchanged", async () => {
+    await spin();
+    // No env line at all: this is what a seat carries since #2004. The step
+    // carries an operator `_NOTE`, the tail the request-side notice used to ride.
+    const NOTE = "STEP-NOTE-TEXT: extended thinking is disabled on this target.";
+    resetCascade({ CLAUDISH_FAILOVER_SONNET_NOTE: NOTE });
+
+    const r1 = await postMessage({ history: true });
+    expect(r1.status).toBe(200);
+    expect(calls.s0).toBe(1);
+    const t1 = lastBodyText("s0");
+    // The note does NOT ride the request…
+    expect(t1).not.toContain("You are serving this session as");
+    // …and neither does the step's own `_NOTE`: nothing of the notice reaches
+    // the model by default.
+    expect(t1).not.toContain(NOTE);
+    // The human channel is unchanged: the condensation notice still names the
+    // substitute and still carries the operator's note (unchanged by #2004 —
+    // only the REQUEST side was flipped).
+    const answer = await r1.text();
+    expect(answer).toContain("**[claudish] Failover model active.**");
+    expect(answer).toContain("S0 Fake");
+    expect(answer).toContain(NOTE);
+    // The history strip is independent of the gate.
+    expect(t1).not.toContain("UNIQUE-PLANTED");
+  }, 30_000);
+
+  test("T7: #2004 — a bare `_NOTE` echoed at the head of an assistant block never travels upstream", async () => {
+    await spin();
+    const NOTE = "STEP-NOTE-TEXT: extended thinking is disabled on this target.";
+    resetCascade({ CLAUDISH_FAILOVER_SONNET_NOTE: NOTE });
+
+    // The assistant history opens with an echo of the operator's note — what a
+    // small model does when the note rides every request (26/12).
+    const messages = [
+      { role: "user", content: "say hi" },
+      {
+        role: "assistant",
+        content: [
+          { type: "text", text: `${NOTE}\n\nPrior turn.` },
+          { type: "text", text: `The answer mentions ${NOTE} in the middle.` },
+        ],
+      },
+      { role: "user", content: "again" },
+    ];
+    const r1 = await realFetch(`http://127.0.0.1:${PROXY_PORT}/v1/messages`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "anthropic-version": "2023-06-01", "connection": "close" },
+      body: JSON.stringify({
+        model: "claude-sonnet-5",
+        max_tokens: 64,
+        metadata: { user_id: JSON.stringify({ session_id: "sess-note-echo", device_id: "d", account_uuid: "a" }) },
+        messages,
+      }),
+    });
+    expect(r1.status).toBe(200);
+    const t1 = lastBodyText("s0");
+    // The echo at the HEAD is cut: the note survives upstream exactly ONCE —
+    // the mid-text occurrence, which is content, not an echo.
+    expect(occurrences(t1, NOTE)).toBe(1);
+    expect(t1).not.toContain(`${NOTE}\\n\\nPrior turn.`);
+    // The rest of the history does travel.
+    expect(t1).toContain("Prior turn.");
+    expect(t1).toContain("in the middle.");
   }, 30_000);
 });

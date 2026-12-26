@@ -407,6 +407,12 @@ beforeEach(() => {
     savedEnv[k] = process.env[k];
     delete process.env[k];
   }
+  // #2004: the request-side serving note is OPT-IN — this file pins the
+  // COMPOSITION of the two notes (the serving note, then the persistence note),
+  // so it turns the request-side one on explicitly. The DEFAULT (off) is
+  // pinned in proxy-server-serving-note-route.test.ts; the tests that set it
+  // back to "0" below keep their own spelling.
+  process.env.CLAUDISH_FAILOVER_REQUEST_NOTE = "1";
   globalThis.fetch = (async (
     input: Parameters<typeof fetch>[0],
     init?: Parameters<typeof fetch>[1]
@@ -1187,5 +1193,41 @@ describe("#1751 — the note never rides the client's stream; a sub-agent reques
     });
     expect(r.status).toBe(200);
     expect(systemText(lastOf("oa"))).toBe(wireWithNote("You are a search sub-agent."));
+  }, 30_000);
+});
+
+describe("#2004 — a step `_NOTE` that restates the #1751 instruction", () => {
+  test("R17: the request-side note OFF (the default) — the persistence note rides once, and the step's `_NOTE` rides no request", async () => {
+    // The duplication the inventory of #2004 found (issuecomment-8080001802):
+    // a step `_NOTE` that restates the persistence instruction rode the request
+    // BESIDE the persistence note — the serving note ended with the `_NOTE`,
+    // and `appendPersistenceNoteOnce` compares the whole last `system` block,
+    // so it did not see it. Ask 1 (default off) removes the case; this pin
+    // keeps it from coming back.
+    const NOTE = "Operator note: continue working until the task in hand is complete.";
+    Reflect.deleteProperty(process.env, "CLAUDISH_FAILOVER_REQUEST_NOTE"); // the default since #2004
+    await spin(
+      { sonnet: NOMINAL },
+      {
+        CLAUDISH_FAILOVER_SONNET: OPEN_A,
+        CLAUDISH_FAILOVER_SONNET_LABEL: "Open A",
+        CLAUDISH_FAILOVER_SONNET_NOTE: NOTE,
+      }
+    );
+    process.env.CLAUDISH_PERSISTENCE_NOTE_MODELS = GATE;
+    endpointStatus.nm = 402; // the nominal's plan wall arms; the same request walks to step 0
+    const r = await postMessage("claude-sonnet-5", { system: "You are terse." });
+    expect(r.status).toBe(200);
+    expect(calls.oa).toBe(1);
+    const stepRaw = lastOf("oa") ?? "";
+    // No request-side serving note at all…
+    expect(occurrences(stepRaw, SERVING_NOTE_PREFIX)).toBe(0);
+    // …and the step's own `_NOTE` rides no request: the instruction rides ONCE.
+    expect(occurrences(stepRaw, NOTE)).toBe(0);
+    expect(occurrences(stepRaw, PERSISTENCE_NOTE_TEXT)).toBe(1);
+    expect(systemText(stepRaw)).toBe(wireWithNote("You are terse."));
+    // The human channel is unchanged — the notice names the substitute.
+    const text = await r.text();
+    expect(text).toContain("Open A");
   }, 30_000);
 });

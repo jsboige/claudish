@@ -416,6 +416,11 @@ beforeEach(() => {
     savedEnv[k] = process.env[k];
     delete process.env[k];
   }
+  // #2004: the request-side serving note is OPT-IN. W40-W44 pin what the
+  // walk's substitute reads on the request side, so the file turns it on
+  // explicitly; W45 keeps the "0" spelling, and the DEFAULT (off) is pinned in
+  // proxy-server-serving-note-route.test.ts.
+  process.env.CLAUDISH_FAILOVER_REQUEST_NOTE = "1";
   globalThis.fetch = (async (input: any, init: any) => {
     const url = typeof input === "string" ? input : String(input?.url ?? "");
     // The native lane (W8): stubbed so the test NEVER touches the real

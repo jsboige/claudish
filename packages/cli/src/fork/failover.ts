@@ -3358,11 +3358,12 @@ export function configArmHolding(role: FailoverRole, bucket?: string): { machine
  * on the fixed sentences, never on the first `.`. The apostrophe in
  * "nominal's" is matched with `.` — models re-type it as U+2019 when forging.
  *
- * Deliberately NOT covered: the operator `..._NOTE` tail (free-form text, a
- * wrong cut would mangle real content; no fleet step carries one today), the
- * recovery banner ("You are back on the nominal") and the condensation notice
- * (`**[claudish] Failover model active.**`) — different shapes, never the
- * observed imitation source (#747 evidence).
+ * Deliberately NOT covered by this regex: the operator `..._NOTE` tail when it
+ * FOLLOWS a banner (free-form text, a wrong cut would mangle real content —
+ * since #2004 a note at the HEAD of a text is cut by exact match instead, see
+ * `stripLeadingStepNoteEcho`), the recovery banner ("You are back on the
+ * nominal") and the condensation notice (`**[claudish] Failover model active.**`)
+ * — different shapes, never the observed imitation source (#747 evidence).
  */
 const SERVING_NOTICE_SEGMENT = new RegExp(
   `\\[claudish\\] You are serving this session as [^\\n]*?` +
@@ -3388,6 +3389,56 @@ export function stripServingNoticeSegments(text: string): string {
 }
 
 /**
+ * #2004: every operator note CONFIGURED at startup — the free-form
+ * `CLAUDISH_FAILOVER_<ROLE>_NOTE` tails the serving notice used to carry.
+ *
+ * A small model that copies such a note at the head of its answer leaves it in
+ * the assistant history, and every copy is one more example to imitate: on
+ * 26/12 a local haiku lane opened EVERY assistant message with its step's
+ * `_NOTE` (the note was the last sentence of `system`, the most imitable
+ * place there is). The notes are known at startup — they come from the loaded
+ * rules — so the history can be cleaned of the echoes.
+ *
+ * Longest first: a note that is a prefix of another must win the cut.
+ */
+export function configuredStepNotes(): string[] {
+  const out: string[] = [];
+  for (const rule of rules.values()) {
+    for (const step of rule.steps) {
+      if (step.note) out.push(step.note);
+    }
+  }
+  out.sort((a, b) => b.length - a.length);
+  return out;
+}
+
+/**
+ * #2004: remove a LEADING echo of a configured operator note from a text.
+ *
+ * Exact match only: the note must sit at the HEAD of the text (after its
+ * leading whitespace), character for character. A note that merely APPEARS in
+ * the text is left alone — the imitation trigger is the turn-opening pattern,
+ * not the sentence itself. The character right after the note must be the end
+ * of the text or a whitespace: a note that is the prefix of a longer word is
+ * not an echo. The whitespace that separated the note from the rest goes with
+ * it; the text that follows is untouched.
+ *
+ * Never throws (pure string work).
+ */
+export function stripLeadingStepNoteEcho(text: string, notes: string[]): string {
+  if (!text || !Array.isArray(notes) || notes.length === 0) return text;
+  const lead = text.length - text.trimStart().length;
+  const rest = text.slice(lead);
+  for (const note of notes) {
+    if (!note || !rest.startsWith(note)) continue;
+    const after = rest.charAt(note.length);
+    if (after !== "" && !/\s/.test(after)) continue; // a prefix of a longer word
+    return rest.slice(note.length).replace(/^\s+/, "");
+  }
+  return text;
+}
+
+/**
  * #747 (b): strip serving banners from the ASSISTANT history of an
  * Anthropic-shaped request body, in place, before it is forwarded upstream.
  *
@@ -3406,16 +3457,24 @@ export function stripServingNoticeSegments(text: string): string {
  * loses the segment only. If stripping would empty a message entirely (a
  * pathological banner-only turn our injection never produces), the message is
  * left untouched — structure preservation beats completeness. Never throws.
+ *
+ * #2004: a LEADING echo of a configured operator note (`..._NOTE`) is cut the
+ * same way, after the banner pass — a small model copied the note at the head
+ * of every answer and each copy fed the next (see `configuredStepNotes`). Same
+ * switch: this function runs only while `CLAUDISH_FAILOVER_NOTICE_STRIP` is on.
  */
 export function stripServingNoticesFromRequestBody(body: any): void {
   try {
     const messages = body?.messages;
     if (!Array.isArray(messages)) return;
+    const notes = configuredStepNotes();
+    const strip = (text: string): string =>
+      stripLeadingStepNoteEcho(stripServingNoticeSegments(text), notes);
     for (const message of messages) {
       if (!message || message.role !== "assistant") continue;
       const content = message.content;
       if (typeof content === "string") {
-        const stripped = stripServingNoticeSegments(content);
+        const stripped = strip(content);
         if (stripped !== content && stripped.trim() !== "") message.content = stripped;
         continue;
       }
@@ -3424,7 +3483,7 @@ export function stripServingNoticesFromRequestBody(body: any): void {
       const kept: any[] = [];
       for (const block of content) {
         if (block && block.type === "text" && typeof block.text === "string") {
-          const stripped = stripServingNoticeSegments(block.text);
+          const stripped = strip(block.text);
           if (stripped.trim() === "" && stripped !== block.text) {
             changed = true; // banner-only block (the stream notice's own block) — drop it
             continue;
@@ -3445,6 +3504,25 @@ export function stripServingNoticesFromRequestBody(body: any): void {
 }
 
 /**
+ * #2004: is the REQUEST-side serving note armed? OPT-IN — the default is OFF.
+ *
+ * The note used to ride every substitute-served request (unset = on, `0` = off).
+ * A small model that reads it copies it: on 26/12 a local haiku lane opened
+ * EVERY assistant message with the step's `_NOTE`, because the note was the
+ * LAST sentence of `system` — the most imitable place there is — and the copy
+ * in the history became one more example to imitate. The operator's ruling
+ * (26/12): the reminder of which model serves belongs at CONDENSATION only.
+ *
+ * So a seat without the env line now behaves as the hub does since 26/12
+ * 00:16Z (`CLAUDISH_FAILOVER_REQUEST_NOTE=0` there); `1` brings the
+ * pre-#2004 behaviour back for a seat that measured a need for it. Read per
+ * request, like every switch of this family.
+ */
+export function requestServingNoteEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
+  return (env.CLAUDISH_FAILOVER_REQUEST_NOTE || "").trim() === "1";
+}
+
+/**
  * #747 (b): the serving note for the REQUEST side — the same facts the
  * in-content banner states, delivered in the top-level `system` of every
  * request a substitute serves, so the model still knows its capability delta
@@ -3461,6 +3539,40 @@ export function buildServingNoteForRequest(
   machineNominal?: { target: string; label: string }
 ): string {
   return buildStreamNoticeText(role, step, stepIndex, configArmHolding(role, bucket), machineNominal);
+}
+
+/**
+ * #2004: the request-side note of an ARMED cascade serve — the #747 text, or
+ * null when the opt-in is off (the default). One gate for the two request-side
+ * sites of `handleWithCascade` (`proxy-server.ts`): the client-visible banner
+ * and the condensation notice are NOT built here and never depend on the gate.
+ */
+export function buildRequestServingNote(
+  role: FailoverRole,
+  step: FailoverStep,
+  stepIndex: number,
+  bucket?: string,
+  machineNominal?: { target: string; label: string }
+): string | null {
+  if (!requestServingNoteEnabled()) return null;
+  return buildServingNoteForRequest(role, step, stepIndex, bucket, machineNominal);
+}
+
+/**
+ * #2004: the request-side note of a WALK-served turn (#1515) — the walk's own
+ * text, or null when the opt-in is off (the default). The walk's banner,
+ * header and non-streamed append are built by OTHER callers of
+ * `buildWalkNoticeText` and are unchanged by the gate.
+ */
+export function buildRequestWalkNote(
+  role: FailoverRole,
+  step: FailoverStep,
+  stepIndex: number,
+  walk: NonNullable<ServedStepRecord["walk"]>,
+  via?: FailoverRole
+): string | null {
+  if (!requestServingNoteEnabled()) return null;
+  return buildWalkNoticeText(role, step, stepIndex, walk, via);
 }
 
 /**

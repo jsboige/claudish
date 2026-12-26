@@ -232,6 +232,8 @@ async function askMessages(
 describe("#1875 — /v1/messages honours `x-claudish-notice: header`", () => {
   test("streaming with the header: content is the model's own, byte for byte; the notice decodes from the header", async () => {
     await spinArmed();
+    // #2004: the request-side note is OPT-IN — this pin reads it upstream.
+    process.env.CLAUDISH_FAILOVER_REQUEST_NOTE = "1";
 
     // Reference: the same endpoint asked DIRECTLY — roleFromModelName resolves
     // null on `notice-ep@fake-flash`, so no substitution and no notice.
