@@ -249,10 +249,16 @@ describe("C-11 — probes still fail fast against a dead endpoint", () => {
 });
 
 // ───────────────────────────────────────────────────────────────────────────
-// The other two skip gates, and the absence of a fourth
+// The master switch, and the absence of a loopback carve-out
+//
+// `shouldSkipTier1` reads FIVE gates. This file carries the switch (RISK-7)
+// and DEC-1. The two header values are read by the probe and advisor pins,
+// and the fourth — the `elected-alternative` mark of #1984, with the budget
+// guard it is read before — has its own file:
+// `fallback-handler-probe-ladder.test.ts` (G1–G5).
 // ───────────────────────────────────────────────────────────────────────────
 
-describe("shouldSkipTier1 — three gates, and no loopback carve-out", () => {
+describe("shouldSkipTier1 — the master switch, and no loopback carve-out", () => {
   test("the master switch restores today's immediate 400 (RISK-7, the CI escape)", async () => {
     setRecoveryFlagOverrides({ recovery: false });
     const handler = new ComposedHandler(

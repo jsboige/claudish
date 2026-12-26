@@ -1407,3 +1407,120 @@ threshold lowered to 299999 (the parse pin), the bound give-back dropped
 mutant turned out **not** to be one (measured 6 pass / 0 fail): a
 case-insensitive comparison changes nothing on a digit marker — the leaf's
 doc says so. Every file restored from a byte copy, sha256 verified.
+
+# #1973 / #1982 — the plain route: a full candidate is passed, and a detour expires (2026-12-24)
+
+The plain route is the bare-name `FallbackHandler` chain (on the hub:
+`local-agent` = the local engine → GLM → DeepSeek). Two grains share its one
+success block:
+
+- **#1973 — a full candidate is passed, not credited.** A NON-LAST candidate
+  whose endpoint has reached `maxConcurrency` waits at most
+  `CLAUDISH_FAILOVER_STEP_BUSY_WAIT_MS` (the #431 bound, default 2 s) for a
+  slot, then the route tries the next candidate. Only the queue's own expiry
+  advances — a `busy` skip whose detail carries the `wait=<n>ms` token; a z.ai
+  `1302` and the #654 budget synth keep their own path. A success reached after
+  a busy advance does NOT move the preference (`if (!busyAdvanced)`): the route
+  must not leave the local engine for good on an overflow minute. The LAST
+  candidate keeps the unbounded FIFO — under an outer caller's bound when there
+  is one, which the route restores before returning.
+- **#1982 — the preference is a detour with a lifetime.** `lastSuccessIndex`
+  used to move to whichever candidate served last, and nothing brought it back:
+  after ONE failure of the first candidate every later request started at the
+  second. Now a preference for a candidate other than the first expires
+  `CLAUDISH_ROUTE_PRIMARY_RETRY_MS` after it was TAKEN or moved (default
+  600000 ms, `0` = the old permanent preference, read per request). It is never
+  renewed by later successes on the already-preferred candidate.
+- **The cross — one probe per period.** At expiry ONE request takes the probe:
+  the stored preference stays where it is and the period restarts at the take,
+  so a request arriving while the probe is in flight starts at the preferred
+  candidate instead of paying, with every other request, a first candidate that
+  is full or hangs. What the probe's own outcome moves is its WIN: the first
+  candidate serving puts the preference back on the first. A probe the first
+  candidate does not win writes nothing BY THAT OUTCOME: a full first
+  candidate (#1973) and an unreachable one (#1984, below) leave the preference
+  where it is; a first candidate that FAILED leaves the rest of the walk to
+  move it, like any request's — and so does the resumed walk when the
+  preferred candidate then fails (C4). Other requests keep moving the
+  preference while a probe is in flight, and the win still wins over them
+  (#1989, next).
+- **#1989 — the preference is a compare-and-set.** A success writes the
+  preference only while the request still holds the preference it found on
+  arrival. A request already in flight when the probe was won — one that
+  started on the preferred candidate and succeeds there, or that failed there
+  and was served by a third candidate — carries older news: its success lands
+  after the return and used to undo it for one more period. ONE exception: the
+  first candidate serving always puts the preference back on the first, even
+  when another request moved it while the probe was in flight — the latest
+  news about the candidate the route wants.
+- **#1984 — the probe resumes at the preferred candidate when the first cannot
+  be reached.** On this base a chain never advances on claudish's own verdict
+  that a host cannot be reached (`isClaudishConnectionVerdict`, the 400
+  `connection_error` and the 503 recovery hold — `recovery-marker.ts`), so the
+  probe stopped there too: once per period a client received a terminal 400
+  (or the hold) while the preferred candidate was serving. The probe request —
+  the one that found the preference on another candidate and the period over —
+  now resumes at the PREFERRED candidate and writes nothing: not the
+  preference, and not the period, which stays anchored at the take. That
+  candidate was already elected, so no provider is engaged that the period had
+  not engaged. From there the walk is the usual one, minus the first
+  candidate. Every other request still gets the verdict as it is.
+- **#1984, second review — the resume is not held by the connection
+  ladder.** On this base an attempt on a candidate that cannot be reached
+  enters the tier-1 connection recovery first (`recoverConnection` →
+  `withConnectionRetry`: 7 attempts, at 0, 5, 15, 45, 105, 165 and 225 s),
+  and the verdict that resumes the probe comes only when the ladder gives
+  up. The resume was right and useless: measured at `800e08043`, 200 after
+  225.1 s (`stream:false`) and 225.2 s (`stream:true`), for a verdict due
+  under a second. The probe's attempt on the first candidate now carries a
+  request-scoped, attempt-scoped MARK (`handlers/shared/elected-alternative.ts`,
+  a WeakSet keyed by the Hono Context): `shouldSkipTier1` reads it as a
+  fifth gate, `elected-alternative` — after the header gates and the master
+  switch, before the budget — and answers the connection verdict at once.
+  The mark is set only for the probe (`probing`, on the first candidate),
+  taken off at the next loop turn so the resumed candidate keeps its OWN
+  recovery, and cleared when the request ends. A request that is not the
+  probe is never marked and is still held the whole ladder (L3/L4): a route
+  that starts at a dead candidate, and a walk that wraps around to it, are
+  untouched. When the resumed walk fails too, the combined answer names the
+  candidate it resumed past — `(unreachable: <name> — cannot be reached;
+  the route resumed past it, #1984)`. Measured on this seat (po-2026,
+  2026-12-26; real clock, ladder on, default delays, first candidate = a
+  stopped loopback server): the resume in 16–22 ms at the handler level
+  (L1); the whole answer in 7–12 ms and the first headers in 6–9 ms
+  through the real `createProxyServer` (E1/E2).
+
+One countable line each, per probe:
+
+```sh
+docker logs claudish-proxy --since 24h 2>&1 | grep -F 'returning to'   # … (#1982)
+docker logs claudish-proxy --since 24h 2>&1 | grep -F 'cannot be reached — resuming at'   # … (#1984)
+```
+
+Pins: `packages/cli/src/handlers/fallback-handler-busy-advance.test.ts`
+(P1–P6, R1/P5, F1–F3 = the outer bound left in place; this base has no R2 —
+it has no 1302 patience to pin) and
+`packages/cli/src/handlers/fallback-handler-primary-retry.test.ts` (pins 1–5,
+X1 = the cross of both grains, X2 = one probe per period, X3/X4 = an in-flight
+request does not undo the return, X5 = the probe's win wins — #1989;
+C1–C8 = the #1984 resume — C7 = the preferred candidate answers the verdict
+too, C8 = the announced next hop —, S1/N1/N2 = the sequential move, the
+refused write and the busy advance over the first-candidate exception). The
+candidates of both files answer the connection verdict AT ONCE; the meeting
+with the ladder a real one enters first is pinned by
+`packages/cli/src/handlers/fallback-handler-probe-ladder.test.ts` (L1–L6, each
+over a REAL `ComposedHandler` and a refused port — a candidate that HOLDS:
+L1 = the probe's resume on the real clock, L2 = the resumed candidate keeps
+its own ladder, L3/L4 = the controls, a request that is no probe is still
+held — L4 kills the `probing` → `prefAtStart !== 0` mutant that survived C6,
+L5 = the mark leaves with the request, L6 = the unreachable candidate is
+named in a combined answer; G1–G5 = the fifth `shouldSkipTier1` gate — G2 =
+read after the header gates and the switch, G4 = before the budget), and
+`packages/cli/src/proxy-server-probe-ladder-route.test.ts` (E1/E2 = the
+same probe through the REAL `createProxyServer`, an OpenAI-wire route of
+two `node:http` stubs, `stream:false` then `stream:true`; each prints the
+figures it measures). Nine mutants, one named pin each: the mark never set
+(M1), never taken off (M2), never cleared (M3); the gate removed (M4), read
+after the budget (M5 = G4), read before the switch (M9 = G2); `probing` as
+`prefAtStart !== 0` (M6 = L4); a resume granted to any request (M7 = C6 and
+L4); the candidate not named (M8 = L6).
