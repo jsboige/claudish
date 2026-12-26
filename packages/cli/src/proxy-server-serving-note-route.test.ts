@@ -380,11 +380,21 @@ describe("#747 (b) — serving note on the request path, banners out of history"
     ];
     const r1 = await realFetch(`http://127.0.0.1:${PROXY_PORT}/v1/messages`, {
       method: "POST",
-      headers: { "Content-Type": "application/json", "anthropic-version": "2023-06-01", "connection": "close" },
+      headers: {
+        "Content-Type": "application/json",
+        "anthropic-version": "2023-06-01",
+        connection: "close",
+      },
       body: JSON.stringify({
         model: "claude-sonnet-5",
         max_tokens: 64,
-        metadata: { user_id: JSON.stringify({ session_id: "sess-note-echo", device_id: "d", account_uuid: "a" }) },
+        metadata: {
+          user_id: JSON.stringify({
+            session_id: "sess-note-echo",
+            device_id: "d",
+            account_uuid: "a",
+          }),
+        },
         messages,
       }),
     });
@@ -397,5 +407,51 @@ describe("#747 (b) — serving note on the request path, banners out of history"
     // The rest of the history does travel.
     expect(t1).toContain("Prior turn.");
     expect(t1).toContain("in the middle.");
+  }, 30_000);
+
+  test("T8: #2004 — the `_NOTE` echo strip rides the banner strip's switch (NOTICE_STRIP=0 lets it travel)", async () => {
+    await spin();
+    process.env.CLAUDISH_FAILOVER_NOTICE_STRIP = "0"; // read per request off process.env
+    const NOTE = "STEP-NOTE-TEXT: extended thinking is disabled on this target.";
+    resetCascade({ CLAUDISH_FAILOVER_SONNET_NOTE: NOTE });
+
+    const messages = [
+      { role: "user", content: "say hi" },
+      {
+        role: "assistant",
+        content: [
+          { type: "text", text: `${NOTE}\n\nPrior turn.` },
+          { type: "text", text: `The answer mentions ${NOTE} in the middle.` },
+        ],
+      },
+      { role: "user", content: "again" },
+    ];
+    const r1 = await realFetch(`http://127.0.0.1:${PROXY_PORT}/v1/messages`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "anthropic-version": "2023-06-01",
+        connection: "close",
+      },
+      body: JSON.stringify({
+        model: "claude-sonnet-5",
+        max_tokens: 64,
+        metadata: {
+          user_id: JSON.stringify({
+            session_id: "sess-note-echo-strip-off",
+            device_id: "d",
+            account_uuid: "a",
+          }),
+        },
+        messages,
+      }),
+    });
+    expect(r1.status).toBe(200);
+    const t1 = lastBodyText("s0");
+    // One switch for both strips: with it off, the head echo travels again —
+    // the condensation notice on the client side left it in the history.
+    expect(occurrences(t1, NOTE)).toBe(2);
+    expect(t1).toContain(`${NOTE}\\n\\nPrior turn.`);
+    expect(t1).toContain("Prior turn.");
   }, 30_000);
 });
