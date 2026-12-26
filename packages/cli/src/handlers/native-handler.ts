@@ -53,6 +53,10 @@ import {
   mergeSseUsage,
 } from "./shared/claude-api-usage.js";
 import {
+  CLIENT_RESPONSE_FORMAT_CONTEXT_KEY,
+  responseFormatNotSentLine,
+} from "./shared/format/openai-request-to-anthropic.js";
+import {
   type NativeAccountUse,
   bindInboundBearer,
   followClaudeCodeLogin,
@@ -451,6 +455,12 @@ export class NativeHandler implements ModelHandler {
         body,
         label: `Anthropic-native ${String(payload?.model ?? "claude")}`,
       });
+      // #1993 — this lane sends the converted Anthropic body, which has no
+      // `response_format`: say so rather than answer unconstrained in silence.
+      const narrow = c as { get?: (key: string) => unknown };
+      if (narrow.get?.(CLIENT_RESPONSE_FORMAT_CONTEXT_KEY) !== undefined) {
+        log(responseFormatNotSentLine("native Anthropic", "anthropic-sse"), true);
+      }
       // `forward` goes to `send` untouched: `send` and the account-swap helpers
       // read only its headers/url, and the one wire body is `wireBody`, which
       // the `post` closure sends on the first send and on the pool retry alike

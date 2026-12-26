@@ -193,7 +193,11 @@ import {
   carryNoticeHeader,
   noticePolicyForIngress,
 } from "./handlers/shared/failover-stream-notice.js";
-import { convertOpenAIRequestToAnthropic } from "./handlers/shared/format/openai-request-to-anthropic.js";
+import {
+  CLIENT_RESPONSE_FORMAT_CONTEXT_KEY,
+  convertOpenAIRequestToAnthropic,
+  readClientResponseFormat,
+} from "./handlers/shared/format/openai-request-to-anthropic.js";
 import { UNHANDLED_ERROR_HEADER } from "./handlers/shared/hop-decision.js";
 import { resolveInboundKeys } from "./handlers/shared/inbound-keys.js";
 // #412 — the middleware half of the keyless-exempt marker rode in with G3
@@ -4652,6 +4656,16 @@ export async function createProxyServer(
       }
 
       const anthropicBody = convertOpenAIRequestToAnthropic(openaiBody);
+      // #1993 — the converted (Anthropic) body cannot express
+      // `response_format`: it rides the Hono Context and ComposedHandler's
+      // step 5a-quater writes it back.
+      const clientResponseFormat = readClientResponseFormat(openaiBody);
+      if (clientResponseFormat !== undefined) {
+        (c as { set: (key: string, value: unknown) => void }).set(
+          CLIENT_RESPONSE_FORMAT_CONTEXT_KEY,
+          clientResponseFormat
+        );
+      }
       const wantsStream = openaiBody.stream === true;
 
       // #317 option B — same admission as /v1/messages, on the OpenAI wire
