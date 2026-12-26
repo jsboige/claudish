@@ -27,10 +27,15 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { Hono } from "hono";
 import { credentials } from "./auth/credentials/authority.js";
+import { getActiveFailovers, isQuotaExhaustion } from "./fork/failover.js";
 import { HOPS_HEADER } from "./fork/server/relay.js";
 import { wrapAnthropicError } from "./handlers/shared/anthropic-error.js";
 import { getInstanceId } from "./instance-id.js";
 import { _resetCatalogClient } from "./providers/catalog-client.js";
+import {
+  clearEndpointUnavailable,
+  recordEndpointUnavailable,
+} from "./providers/endpoint-diagnostics.js";
 import { parseModelSpec } from "./providers/model-parser.js";
 import { createProxyServer } from "./proxy-server.js";
 import { assertRangeFree } from "./test-support/port-claims.js";
@@ -102,6 +107,11 @@ const PROVIDER_ENV_KEYS = [
   // bare relay seat sandbox needs the same determinism as the credential vars:
   // a host that exports "0" must not silently turn the new tests green).
   "CLAUDISH_RELAY_LOCAL_REFUSAL_503",
+  // The default provider — the fallback hop appended to every bare-name chain.
+  // A host that exports one (or an OPENROUTER_API_KEY, which promotes
+  // openrouter) would FILL the empty chain the #1634-review pin needs to stay
+  // empty, and the pin would measure the host instead of the code.
+  "CLAUDISH_DEFAULT_PROVIDER",
 ];
 const savedEnv: Record<string, string | undefined> = {};
 
@@ -463,17 +473,8 @@ describe("#1405 relay seat: a missing-credential routing failure is a retryable 
     expect(relayRefusalLine(lines)).toContain(`for "${BARE}" (autonomous)`);
   });
 
-  test("an EXPLICIT provider@model with a missing credential stays a terminal 400 even on a relay seat", async () => {
-    // The #1405 class is the chain miss, not the explicit-provider miss: there
-    // an operator named a provider this seat was asked to serve, which is a
-    // wiring fact the actionable 400 should surface.
-    const port = await spinRelay(false);
-    const { status, raw } = await ask(port, "zai@gm-4.6");
-
-    expect(status).toBe(400);
-    expect(raw?.error?.type).toBe("invalid_request_error");
-    expect(raw?.error?.message).toContain("could not be routed");
-  });
+  // #1634 moved the EXPLICIT known-provider variant from "terminal 400 even on
+  // a relay seat" into this 503 class — its pins are in the #1634 block below.
 
   test("the kill switch CLAUDISH_RELAY_LOCAL_REFUSAL_503=0 restores the pre-#1405 terminal 400", async () => {
     process.env.CLAUDISH_RELAY_LOCAL_REFUSAL_503 = "0";
@@ -535,6 +536,380 @@ describe("#1405 relay seat: a missing-credential routing failure is a retryable 
     expect(lines.some((l) => l.includes("request returned via x-claudish-hops"))).toBe(true);
     expect(lines.some((l) => l.includes("[Relay] forward connect failed"))).toBe(false);
     expect(lines.some((l) => l.includes("[Relay] forward failed"))).toBe(false);
+  });
+});
+
+// ---- #1634: the EXPLICIT known-provider variant joins the 503 class ---------
+//
+// #1405 kept the explicit `provider@model` miss terminal on purpose ("an
+// operator named a provider this seat was asked to serve"). On this fleet the
+// premise does not hold: `cx@…` is the documented way for a client seat to
+// reach the codex-lane models (the terra / sol / luna agent definitions pin
+// it) and every relay seat lacks that credential BY CONSTRUCTION — only the
+// hub holds it. Measured 10/12 on myia-ai-01: a request served locally after
+// the forward failed answered `cx@gpt-6.1-terra` with a terminal 400, and no
+// Anthropic SDK retries a 400.
+//
+// The discriminator is TYPED (RoutingError.kind at the throw site), never a
+// prose match — the forged-name pins below are the reason.
+describe("#1634 relay seat: an EXPLICIT known-provider spec with no credential is a retryable 503", () => {
+  // Two shapes of the ONE class, on purpose: one whose hint carries a remedy
+  // sentence, and one known through the registry with no advice at all.
+  // v15 port: on this base `deepseek` carries a key entry (its hint reads
+  // `Set DEEPSEEK_API_KEY …`), so main's second shape is `qwen` here — the
+  // advice-less one (`describeMissingCredential` answers the bare fact).
+  const WITH_KEY_ENTRY = "zai@gm-4.6";
+  const REGISTRY_ONLY = "qwen@qwen3-max";
+
+  test("RED PIN: AUTONOMOUS relay seat → 503 + retry-after naming the spec and the mode, without the env-var advice", async () => {
+    const port = await spinRelay(false);
+    const { result, lines } = await withJournal(() => ask(port, WITH_KEY_ENTRY));
+    const { status, raw, headers } = result;
+
+    expect(status).toBe(503);
+    expect(raw?.type).toBe("error");
+    expect(raw?.error?.type).toBe("overloaded_error");
+    // The VALUE, not its presence (#1421 review 04/12).
+    expect(headers.get("retry-after")).toBe("30");
+    expect(raw?.error?.message).toContain(WITH_KEY_ENTRY);
+    expect(raw?.error?.message).toContain("AUTONOMOUS");
+    // The router's own reason STAYS; its ADVICE does not: "Set ZAI_API_KEY
+    // (env, config, or 1Password import)" is for the machine that owns the
+    // credential, never a seat that was never meant to serve the model.
+    // (v15: this base names the CANONICAL provider in that sentence — the
+    // `zai` shortcut is resolved to `z-ai` before the hint is built.)
+    expect(raw?.error?.message).toContain("its provider has no credential");
+    expect(raw?.error?.message).toContain('No API key for provider "z-ai".');
+    expect(raw?.error?.message).not.toContain("Set ZAI_API_KEY");
+    expect(raw?.error?.message).not.toContain("1Password");
+    expect(raw?.error?.message).not.toContain("claudish login");
+    expect(relayRefusalLine(lines)).toContain(`for "${WITH_KEY_ENTRY}" (autonomous)`);
+  });
+
+  test("a provider known through the registry only (the openai-codex shape) earns the same 503", async () => {
+    const port = await spinRelay(false);
+    const { result, lines } = await withJournal(() => ask(port, REGISTRY_ONLY));
+    const { status, raw, headers } = result;
+
+    expect(status).toBe(503);
+    expect(headers.get("retry-after")).toBe("30");
+    expect(raw?.error?.type).toBe("overloaded_error");
+    expect(raw?.error?.message).toContain(REGISTRY_ONLY);
+    // No key variable → the 400 never carried an advice sentence; the reason
+    // line is the two router sentences, whole.
+    expect(raw?.error?.message).toContain('No API key for provider "qwen".');
+    expect(relayRefusalLine(lines)).toContain(`for "${REGISTRY_ONLY}" (autonomous)`);
+  });
+
+  // The incident's own spec. `openai-codex` has an OAuth-file fallback
+  // (`~/.claudish/codex-oauth.json`): on a machine that holds it the spec
+  // ROUTES, and this pin would describe that machine, not the code. Skipped
+  // there, by name.
+  test.skipIf(existsSync(join(CONFIG_DIR, "codex-oauth.json")))(
+    "the incident's own spec, cx@gpt-6.1-terra, is refused 503 — not the terminal 400",
+    async () => {
+      const port = await spinRelay(false);
+      const { status, raw, headers } = await ask(port, "cx@gpt-6.1-terra");
+
+      expect(status).toBe(503);
+      expect(headers.get("retry-after")).toBe("30");
+      expect(raw?.error?.type).toBe("overloaded_error");
+      expect(raw?.error?.message).toContain("cx@gpt-6.1-terra");
+      expect(raw?.error?.message).not.toContain("unknown provider");
+    }
+  );
+
+  test("a live relay whose forward fails: the explicit class is refused 503 labelled (forward-fell-through)", async () => {
+    // The field shape of the incident — `[Relay] forward failed (…) → this
+    // request served LOCALLY`. The relay is alive, the forward IS attempted
+    // (127.0.0.1:9, #622's dead upstream), and the refusal must name that.
+    const port = await spinRelay(true);
+    const { result, lines } = await withJournal(() => ask(port, WITH_KEY_ENTRY));
+
+    expect(result.status).toBe(503);
+    expect(result.headers.get("retry-after")).toBe("30");
+    expect(result.raw?.error?.message).toContain("the forward to the hub fell through");
+    expect(lines.some((l) => l.includes("[Relay] forward connect failed"))).toBe(true);
+    expect(relayRefusalLine(lines)).toContain(`for "${WITH_KEY_ENTRY}" (forward-fell-through)`);
+  });
+
+  test("a PLAIN seat (no relay) keeps the terminal 400 and its env-var advice", async () => {
+    // The control that proves the relay is the variable: same sandbox, same
+    // spec, no relay → the pre-#1634 answer, byte for byte in its advice.
+    const port = await spin();
+    const keyed = await ask(port, WITH_KEY_ENTRY);
+
+    expect(keyed.status).toBe(400);
+    expect(keyed.headers.get("retry-after")).toBeNull();
+    expect(keyed.raw?.error?.type).toBe("invalid_request_error");
+    expect(keyed.raw?.error?.message).toContain("Set ZAI_API_KEY (env, config, or 1Password import).");
+
+    const registryOnly = await ask(port, REGISTRY_ONLY);
+    expect(registryOnly.status).toBe(400);
+    expect(registryOnly.headers.get("retry-after")).toBeNull();
+    expect(registryOnly.raw?.error?.message).toBe(
+      'Explicit model "qwen@qwen3-max" could not be routed — its provider has no credential. ' +
+        'No API key for provider "qwen".'
+    );
+  });
+
+  test("the OpenAI ingress carries the same 503 + retry-after for the explicit class", async () => {
+    const port = await spinRelay(false);
+    const { status, raw, headers } = await askOpenAI(port, REGISTRY_ONLY);
+
+    expect(status).toBe(503);
+    expect(raw?.error?.type).toBe("overloaded_error");
+    expect(raw?.error?.message).toContain(REGISTRY_ONLY);
+    expect(headers.get("retry-after")).toBe("30");
+  });
+
+  test("the kill switch CLAUDISH_RELAY_LOCAL_REFUSAL_503=0 restores the 400 for the explicit class too", async () => {
+    process.env.CLAUDISH_RELAY_LOCAL_REFUSAL_503 = "0";
+    const port = await spinRelay(false);
+    const { status, raw, headers } = await ask(port, WITH_KEY_ENTRY);
+
+    expect(status).toBe(400);
+    expect(headers.get("retry-after")).toBeNull();
+    expect(raw?.error?.type).toBe("invalid_request_error");
+    expect(raw?.error?.message).toContain("Set ZAI_API_KEY");
+  });
+
+  test("an UNKNOWN provider stays a terminal 400 on a relay seat — a typo is a wiring fact, no retry-after", async () => {
+    const port = await spinRelay(false);
+    const native = await ask(port, "no-such-provider-1634@gm-4.6");
+    expect(native.status).toBe(400);
+    expect(native.headers.get("retry-after")).toBeNull();
+    // v15: this base words the unknown-provider branch the D9 way (one wording
+    // for routing, preflight and --probe: `describeUnknownShortcut`); the
+    // trailing hint names the shortcuts that serve the model, so the two
+    // fixed sentences are asserted, not the whole line.
+    expect(native.raw?.error?.message).toContain(
+      'Explicit model "no-such-provider-1634@gm-4.6" could not be routed — ' +
+        'Unknown provider shortcut "no-such-provider-1634" in "no-such-provider-1634@gm-4.6".'
+    );
+
+    const openai = await askOpenAI(port, "no-such-provider-1634@gm-4.6");
+    expect(openai.status).toBe(400);
+    expect(openai.headers.get("retry-after")).toBeNull();
+  });
+
+  test("a URL model (custom-url) keeps its terminal 400 on a relay seat", async () => {
+    // `custom-url` is a URL model, not a provider name (#1534): it names an
+    // endpoint, which no hub serves on this seat's behalf either.
+    const port = await spinRelay(false);
+    const { status, headers, raw } = await ask(port, "http://a@b");
+
+    expect(status).toBe(400);
+    expect(headers.get("retry-after")).toBeNull();
+    expect(raw?.error?.message).toContain('No API key for provider "custom-url".');
+  });
+
+  test("a model NAME that carries the no-credential wording cannot buy the 503 — the class is typed, not prose-matched", async () => {
+    // The message a prose match would read: `Explicit model "…@x" could not be
+    // routed — its provider has no credential." could not be routed — unknown
+    // provider …`. A substring match fires on the QUOTED half and refuses a
+    // request no hub can serve; the kind says what the throw site decided.
+    const port = await spinRelay(false);
+    const forged = await ask(
+      port,
+      'no-such-provider-1634@x" could not be routed — its provider has no credential.'
+    );
+
+    expect(forged.status).toBe(400);
+    expect(forged.headers.get("retry-after")).toBeNull();
+    expect(forged.raw?.error?.message).toContain(
+      'Unknown provider shortcut "no-such-provider-1634"'
+    );
+  });
+
+  test("a model NAME that carries the CHAIN wording cannot buy the 503 either (#1405's class stays its own)", async () => {
+    const port = await spinRelay(false);
+    const forged = await ask(
+      port,
+      'no-such-provider-1634@x No credentialed providers in chain for "y"'
+    );
+
+    expect(forged.status).toBe(400);
+    expect(forged.headers.get("retry-after")).toBeNull();
+    expect(forged.raw?.error?.message).toContain(
+      'Unknown provider shortcut "no-such-provider-1634"'
+    );
+  });
+
+  test("count_tokens keeps the 400 on a relay seat for the explicit class (the #1405 boundary, unchanged)", async () => {
+    const port = await spinRelay(false);
+    const { status, headers } = await ask(port, REGISTRY_ONLY, "/v1/messages/count_tokens");
+
+    expect(status).toBe(400);
+    expect(headers.get("retry-after")).toBeNull();
+  });
+
+  test("the refusal starts no cascade walk, writes no failover state, and is never read as a quota wall", async () => {
+    // A RoutingError is thrown BEFORE any handler exists; the cascade's catch
+    // rethrows it on the nominal attempt (stepIndex < 0), so the 503 is built
+    // downstream of the walk, which needs a handler that answered an overload.
+    // The refusal line is PRESENT under the same instrument, so the absence
+    // of every [Failover] marker below is a measurement, not a blind spot.
+    const port = await spinRelay(false);
+    const { result, lines } = await withJournal(() => ask(port, WITH_KEY_ENTRY));
+
+    expect(result.status).toBe(503);
+    expect(relayRefusalLine(lines)).toBeDefined();
+    expect(lines.filter((l) => l.includes("[Failover]"))).toEqual([]);
+    expect(lines.filter((l) => l.includes("[Nominal]"))).toEqual([]);
+    expect(getActiveFailovers()).toEqual([]);
+    // The wording must never match the classifier that arms a cascade — on
+    // the one status on which it reads the body.
+    const message = String(result.raw?.error?.message);
+    expect(isQuotaExhaustion(429, message)).toBe(false);
+    // Positive control — the predicate is not vacuous on this call shape.
+    expect(isQuotaExhaustion(429, "Rate limited: weekly usage limit reached")).toBe(true);
+  });
+});
+
+// ---- #1634 review 11/12: the OTHER chain-miss reasons stay terminal 400 -----
+//
+// `RoutingError` defaults to kind `chain-miss`, and the bare-model throw
+// carries ANY `plan.reason` from the router — not only the missing-credential
+// one; only that one is the class the 503 exists for.
+//
+// The empty chain is the operator's DELIBERATE no-route outcome: `routing["*"]
+// = []` plus a present-empty `CLAUDISH_DEFAULT_PROVIDER` (env form only — a
+// config `""` is dropped by a truthiness guard). Retrying it would be the loop
+// #1534 closed for the unknown provider: nothing can serve it, and the same
+// answer comes from the hub.
+describe("#1634 review 11/12: an empty chain is the operator's no-route, not a retryable 503", () => {
+  // The name carries a "/": a bare name WITHOUT one is classified
+  // `native-anthropic` by the parser, and the native-lane credential guard
+  // refuses it (403) BEFORE the router is consulted — the empty chain would
+  // never be reached. A "/" name is classified `unknown`, so it reaches
+  // route() and the empty chain is what answers.
+  const EMPTY_CHAIN_MODEL = "empty-chain-model-1634/v1";
+
+  test("RED PIN: a relay seat + an empty chain → terminal 400, no retry-after, no #1405 message", async () => {
+    // The strict no-fallback shape: an empty catch-all AND a present-empty
+    // default provider, so the chain stays empty (env form — the config `""`
+    // is dropped by a truthiness guard and would fall back to openrouter).
+    writeConfig({ routing: { "*": [] } });
+    process.env.CLAUDISH_DEFAULT_PROVIDER = "";
+    const port = await spinRelay(false);
+    const { result, lines } = await withJournal(() => ask(port, EMPTY_CHAIN_MODEL));
+
+    // The router's reason is the EMPTY CHAIN's, not the missing-credential one.
+    // (v15: this base words the rule-matched-no-provider outcome that way;
+    // main's says `No routing rule matched "…"`.)
+    expect(result.raw?.error?.message).toContain(
+      `A routing rule matched "${EMPTY_CHAIN_MODEL}" and named no provider`
+    );
+    expect(result.raw?.error?.message).not.toContain("No credentialed providers in chain for");
+    // Terminal, exactly like the plain-seat no-route: no Anthropic SDK retries
+    // a 400, and nothing can serve this request.
+    expect(result.status).toBe(400);
+    expect(result.raw?.type).toBe("error");
+    // NOT the #1405 class: no retry-after, and none of its wording.
+    expect(result.headers.get("retry-after")).toBeNull();
+    expect(result.raw?.error?.message).not.toContain("answered");
+    expect(result.raw?.error?.message).not.toContain("holds no credential");
+    expect(result.raw?.error?.message).not.toContain("Retry shortly");
+    // And no refusal line: the relay-local refusal never fired.
+    expect(relayRefusalLine(lines)).toBeUndefined();
+  });
+
+  test("CONTROL: the same empty chain on a PLAIN seat (no relay) is also a terminal 400", async () => {
+    writeConfig({ routing: { "*": [] } });
+    process.env.CLAUDISH_DEFAULT_PROVIDER = "";
+    const port = await spin();
+    const { status, raw, headers } = await ask(port, EMPTY_CHAIN_MODEL);
+
+    // The control that proves the relay is not the variable in the pin above:
+    // same config, no relay → the same terminal 400.
+    expect(status).toBe(400);
+    expect(raw?.error?.message).toContain(
+      `A routing rule matched "${EMPTY_CHAIN_MODEL}" and named no provider`
+    );
+    expect(headers.get("retry-after")).toBeNull();
+  });
+});
+
+// ---- #1634 (v15 port): the shapes this base has and main does not -----------
+//
+// `describeMissingCredential` has a dual-mode shape here that main's hint has
+// not (`openai-codex`: a subscription OR a metered key), and §6b has a
+// RECORDED-reason branch main does not have. The doctrine is the same for
+// each: the FACT sentence stays, the REMEDY is for the machine that owns the
+// credential, and a wiring fact about an endpoint is never the
+// missing-credential class.
+describe("#1634 (v15 port): the dual-mode remedy is advice for the hub; a recorded endpoint reason is its own class", () => {
+  test("v15 port: the loop-back sentence names the loop-back — not a forward that never happened", async () => {
+    // Main's loop-back pin asserts the journal LABEL (the mode); the body's
+    // sentence was unpinned (a mutant that kept `forward-fell-through` as the
+    // why stayed green there). Loop-back = no forward attempted, so the client
+    // must read that route.
+    writeConfig({ routing: { "totally-unknown-model-xyz-9f3a": ["google@gemini-2.0-flash"] } });
+    const port = await spinRelay(true);
+    const { status, raw } = await ask(port, "totally-unknown-model-xyz-9f3a", "/v1/messages", {
+      [HOPS_HEADER]: getInstanceId(),
+    });
+
+    expect(status).toBe(503);
+    expect(raw?.error?.message).toContain("the request looped back through this seat's own relay");
+    expect(raw?.error?.message).not.toContain("the forward to the hub fell through");
+  });
+
+  test("v15 port: the dual-mode hint (sign in with `claudish login …` / or set a metered key) is advice for the hub — the 503 keeps the fact sentence alone", async () => {
+    const port = await spinRelay(false);
+    const { status, raw, headers } = await ask(port, "cx@gpt-6.1-terra");
+
+    expect(status).toBe(503);
+    expect(headers.get("retry-after")).toBe("30");
+    expect(raw?.error?.type).toBe("overloaded_error");
+    expect(raw?.error?.message).toContain('No credential for provider "openai-codex".');
+    for (const remedy of [
+      "Sign in with",
+      "claudish login",
+      "Or set",
+      "OPENAI_CODEX_API_KEY",
+      "metered API key",
+      "1Password",
+    ]) {
+      expect(raw?.error?.message).not.toContain(remedy);
+    }
+  });
+
+  // NOT pinned here, by measurement (26/12): the third shape of this base's
+  // hint — a LOCAL server "not enabled" (`Provider "ollama" is a LOCAL server
+  // and is not enabled. Enable it in …`) — never reaches §6b. Step 5 builds
+  // the local handler whatever the config says (`ollama@llama3.2` went to
+  // http://localhost:11434 and the connect-retry ladder), so that advice is
+  // not an input of the refusal on this base.
+
+  test("v15 port: an explicit spec whose endpoint has a RECORDED reason stays a terminal 400 on a relay seat — a wiring fact, never the missing-credential 503", async () => {
+    // What §6b's own recorder leaves when an endpoint cannot build its
+    // handler for a reason it KNOWS (`recordEndpointUnavailable`, read by
+    // `getEndpointUnavailableReason` right before the credential guess).
+    const name = "recorded-endpoint-1634";
+    writeConfig({
+      customEndpoints: {
+        [name]: { url: "https://example.invalid/v1", apiKey: "${RECORDED_ENDPOINT_1634_KEY}" },
+      },
+    });
+    recordEndpointUnavailable(name, "its base URL override is not a valid http(s) URL");
+    try {
+      const port = await spinRelay(false);
+      const { result, lines } = await withJournal(() => ask(port, `${name}@m`));
+
+      expect(result.status).toBe(400);
+      expect(result.headers.get("retry-after")).toBeNull();
+      expect(result.raw?.error?.type).toBe("invalid_request_error");
+      expect(result.raw?.error?.message).toContain(
+        "could not be routed — its base URL override is not a valid http(s) URL"
+      );
+      expect(result.raw?.error?.message).not.toContain("its provider has no credential");
+      // The relay-local refusal never fired.
+      expect(relayRefusalLine(lines)).toBeUndefined();
+    } finally {
+      clearEndpointUnavailable(name);
+    }
   });
 });
 
