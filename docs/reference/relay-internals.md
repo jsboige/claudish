@@ -889,6 +889,12 @@ this base has no `missing required field: model` guard above the branch (#1422 i
 there is no in-guard label to carry; on `/v1/chat/completions` that guard sits after the branch and
 the mark, so the middleware labels it with the stored mode.
 
+A pin added with #1977's follow-up (review 25/12, #2000): on `/v1/chat/completions` a **hub error
+answer carries no label** — the forward that ANSWERED returns above the mark, so a refactor that
+marked the request BEFORE the forward would label the hub's own error as a local answer. (Main's
+sibling pin — the usage ledger writes the OpenAI ingress's answer before the rebuild — does not
+travel: this base has no usage ledger.)
+
 **The mode is the one DECIDED AT ROUTING, not the relay state at the answer (review 24/12).** The
 route reads `relay.alive` once, before its relay branch, and stores the resulting mode with the mark
 (`markRelayLocalAnswer(c, mode)`); the label, the #1405 sentence and the #1963 (A) conversion all
@@ -897,11 +903,16 @@ routed while AUTONOMOUS whose local serve outlasts the hub's recovery was labell
 `forward-fell-through`, i.e. a forward that never happened. The mirror case: the forward that fails
 and *is* the failure that flips the seat — the route was a fall-through.
 
-Not covered, stated: the native lane's own 401s (#296 is a 403, the OAuth-refresh 401 is built
-elsewhere) are not marked; the marker is per-process, so it does not survive a hub hop — exactly
-what the NOMINAL-forward rule needs; a 403 is terminal on this base too and leaves as the 400
-remap, still unmarked; and when two credentialed hops both answer 401, the fallback handler returns
-its own terminal envelope (built without the upstream-auth marker), so (A) does not apply there.
+Not covered, stated: the native lane's own 401s (#296 is a 403) are not marked; the marker is
+per-process, so it does not survive a hub hop — exactly what the NOMINAL-forward rule needs. The
+OAuth-refresh 401 (the auth-retry path of `composed-handler.ts`) is not marked either — and NOT
+because no hop answered: the provider answered twice and refused the refreshed credential too. The
+reason is the SITE: the marker is written at one place (the main non-ok answer) and that path
+builds its own response object, so that 401 is neither typed nor converted — named here rather than
+hidden. A 403 is terminal on this base too and leaves as the 400 remap, still unmarked. And when a
+multi-hop chain fails entirely — two credentialed hops both answering 401, or any chain whose
+candidates all refuse — what the caller receives is the fallback handler's OWN answer, built
+without the upstream-auth marker, so (A) does not apply there.
 
 
 ---

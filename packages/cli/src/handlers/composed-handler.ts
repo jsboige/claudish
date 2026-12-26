@@ -4416,12 +4416,18 @@ export class ComposedHandler implements ModelHandler {
               // route can then tell it from the seat's own 401s (the #412
               // keyless refusal is about the CALLER's request) and a relay seat
               // that answered locally can say so. The auth-retry 401 above is
-              // a different fact and stays unmarked. Nor is a 401 the provider
-              // raised about the MODEL — Zen Go's "Model <id> is not supported",
-              // the same case `isCredentialRejection` already excludes for
-              // `verdictHeaders` (#2019 review): marking it would turn the
-              // answer into #1405's 503 saying the seat's credential was
-              // refused, which is false.
+              // NOT marked — and the reason is NOT "no hop answered" (the
+              // review of 25/12 corrected that: the provider DID answer there,
+              // twice — the refreshed credential was refused as well). The
+              // reason is the site: the marker is written HERE, on the main
+              // non-ok answer, and the auth-retry path builds its own response
+              // object. So that 401 is neither typed nor converted (#1963's
+              // (A) does not apply) — stated in the doc's "Not covered", not
+              // hidden. Nor is a 401 the provider raised about the MODEL — Zen
+              // Go's "Model <id> is not supported", the same case
+              // `isCredentialRejection` already excludes for `verdictHeaders`
+              // (#2019 review): marking it would turn the answer into #1405's
+              // 503 saying the seat's credential was refused, which is false.
               if (response.status === 401 && isCredentialRejection(response.status, errorText)) {
                 markUpstreamAuthRefusal(c, terminalOut, this.provider.name);
               }
