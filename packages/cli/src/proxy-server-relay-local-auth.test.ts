@@ -819,3 +819,32 @@ describe("#1963 (review 25/12): the OpenAI ingress reads the same routing-time m
     expect(headers.get("x-claudish-relay-local")).toBe("forward-fell-through");
   });
 });
+
+// ---- the OpenAI ingress: the hub's answer is the hub's -----------------------
+
+describe("#1963 (review 25/12): the OpenAI ingress — a hub answer stays the hub's", () => {
+  // The gap the review of 25/12 named, on /v1/chat/completions: the mark sits
+  // AFTER the forward branch, so a forward that ANSWERED returns above it: a
+  // hub error must carry no label. Moving the mark above the forward would
+  // label the hub's own error as a local answer — the label would name a route
+  // the request never took.
+  // v15 port: main's sibling pin ("the usage ledger writes the OpenAI
+  // ingress's own answer") does not travel — this base has no usage ledger.
+  test("a hub error answer on a NOMINAL forward carries NO label — the hub answered, this seat did not", async () => {
+    hubAnswer = () =>
+      new Response(
+        JSON.stringify({
+          error: { message: "hub refused the request", type: "invalid_request_error" },
+        }),
+        { status: 400, headers: { "content-type": "application/json" } }
+      );
+    const port = await spinRelay(true);
+    const { status, headers, text } = await ask(port, { route: "/v1/chat/completions" });
+
+    expect(forwards).toHaveLength(1); // the forward was attempted and ANSWERED
+    expect(status).toBe(400);
+    expect(text).toContain("hub refused the request"); // the hub's own body, untouched
+    // No label: this seat skipped no route — the forward carried the request.
+    expect(headers.get("x-claudish-relay-local")).toBeNull();
+  });
+});
