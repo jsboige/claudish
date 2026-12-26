@@ -1812,6 +1812,12 @@ const dwellYieldTombstones = new Map<FailoverRole, Map<string, number>>();
 const DWELL_PINS_MAX = 512;
 /** Last recovery yield by role/session, capped like dwell pins. */
 const recoveryYields = new Map<FailoverRole, Map<string, number>>();
+/** #1998: the request-scoped `mediaSkips` sets that already logged their
+ * "media skip wrote no pin" line — one walk may be resolved more than once
+ * (the loop, a second resolution of the same request) and span several
+ * attempts. A WeakSet on the Set the loop owns: the entry lapses with the
+ * request, nothing to prune. */
+const mediaSkipLogged = new WeakSet<object>();
 function recoveryYieldAllowed(role: FailoverRole, session: string, now: number): boolean {
   const previous = recoveryYields.get(role)?.get(session);
   return (
@@ -1943,6 +1949,10 @@ function recoveredStepForPin(
  *    conversation kept paying the deeper step's lane. A new mark on the step
  *    voids its stamp, bounding an intermittent step to one switch per mark
  *    cycle.
+ *  - A #431 skip of the PINNED step yields and re-pins at the successor — the
+ *    skipped step cannot take this session's request. EXCEPT a media refusal
+ *    (#1998), which says nothing about the session: the pin is kept untouched,
+ *    and none is written where the walk landed.
  *  - Nominal (stepIndex -1) is never pinned: pinning it would feed a session
  *    into an armed wall when its own refusal just caused the arm.
  */
@@ -1960,7 +1970,25 @@ export function resolveFailoverTargetForSession(
    * resolveFailoverTarget so an alias-only explicit pin is never diverted by a
    * config-arm on this path either (the dwell pins a WALL wrote are legitimate
    * protection and hold unchanged). */
-  requestedModel?: string | null
+  requestedModel?: string | null,
+  /**
+   * #1998: the subset of `skipSteps` the engine refused on the prompt's IMAGE
+   * COUNT (`x-claudish-step-skip: media`, #575). The walk is unchanged — those
+   * indexes sit in `skipSteps` too, so the successor serves THIS request — but
+   * a walk that carries one TOUCHES NO PIN: the image count is a property of
+   * the request, not of the session, and a pin born of it had no exit (a skip
+   * writes no mark, so #619's recovery stamp never post-dates `pinnedAt`;
+   * measured on the hub 25/12, haiku, session …75c8f33b: 968 requests on
+   * `gpt-6-luna` over 9 h 48 after ONE image refused step 0). A live pin on a
+   * media-skipped step is kept as it was, and none is written where the walk
+   * landed — whatever ELSE the walk skipped: a busy or context refusal at a
+   * LATER step does not make the media-skipped step unservable for the
+   * session's image-free requests. Undefined for every caller without such a
+   * skip. v15 port: main carries a `requestOnlySkips` (#1828) parameter before
+   * this one — this base has no content-skip path, so `mediaSkips` is the last
+   * parameter here.
+   */
+  mediaSkips?: ReadonlySet<number>
 ): { step: FailoverStep | null; stepIndex: number } {
   const rule = rules.get(role);
   if (!rule) return { step: null, stepIndex: -1 };
@@ -1983,6 +2011,9 @@ export function resolveFailoverTargetForSession(
   // forfeited below instead of re-pinned at the walk's next step.
   let pinnedDiedNonQuota = false;
   let diedStepIndex = -1;
+  // #1998 — set when a live pin's step is in `mediaSkips`: the pin does not
+  // hold for this resolution but is neither deleted nor moved.
+  let mediaKeptPin = false;
 
   if (pin && pin.until > now) {
     // #431: a pin on a step THIS request just skipped cannot hold — the step
@@ -2000,6 +2031,15 @@ export function resolveFailoverTargetForSession(
       logStderr(
         `[Failover] DWELL ${role} session …${sessionKey.slice(-8)} yielded — step ${pin.stepIndex} excluded for this machine (CLAUDISH_FAILOVER_STEP_EXCLUDE); re-resolving`
       );
+    } else if (mediaSkips?.has(pin.stepIndex)) {
+      // #1998: the pinned step refused THIS request's IMAGES. The refusal is a
+      // property of the request, not of the step or the session: the walk
+      // serves the successor for THIS resolution, and the pin is neither
+      // deleted nor moved nor renewed. Not deleting it is what keeps a WALL's
+      // protection: a pin a quota wall wrote at this step would otherwise be
+      // dropped, and the session's next image-free request would go and probe
+      // the walled step.
+      mediaKeptPin = true;
     } else if (skipSteps?.has(pin.stepIndex)) {
       pins?.delete(sessionKey);
       logStderr(
@@ -2103,6 +2143,19 @@ export function resolveFailoverTargetForSession(
   }
 
   const resolved = resolveFailoverTarget(role, bucket, effSkips, machine, requestedModel);
+  if ((mediaSkips?.size ?? 0) > 0) {
+    // #1998: a walk that skipped a step on the request's image count writes no
+    // pin — not at the walk's step, which is too deep for the session's
+    // image-free requests, nor anywhere else. The marker is per REQUEST, not
+    // per resolution.
+    if (!mediaSkipLogged.has(mediaSkips!)) {
+      mediaSkipLogged.add(mediaSkips!);
+      logStderr(
+        `[Failover] DWELL ${role} session …${sessionKey.slice(-8)} media skip wrote no pin — step(s) ${[...mediaSkips!].join(",")} refused this request's images${mediaKeptPin ? `; pin kept on step ${storedPin?.stepIndex}` : ""} (#1998)`
+      );
+    }
+    return resolved;
+  }
   if (pinnedDiedNonQuota) {
     // #276: yield WITHOUT re-pinning. The tombstone keeps the sibling resolution
     // of this same cascade attempt (the loop resolves twice per attempt) from

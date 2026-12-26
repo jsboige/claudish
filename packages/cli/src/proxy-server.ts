@@ -2603,6 +2603,20 @@ export async function createProxyServer(
     // state — this set is the request's ONLY memory of the skip, and it is
     // request-scoped by construction (the next request may fit).
     const skippedSteps = new Set<number>();
+    // #1998: the subset of `skippedSteps` the engine refused on the prompt's
+    // IMAGE COUNT (#575, `reason=media`). Same walk as #431's (the successor
+    // serves this request), another dwell: an image count is a property of the
+    // REQUEST, not of the session, so a walk that skipped a step on this
+    // request's images writes no pin — the session's next image-free request
+    // resolves the skipped step again (and a pin that already sat there is
+    // kept as it was). Measured on the hub 25/12: one image refused step 0
+    // and the ordinary re-pin held the session on the paid successor for 968
+    // requests (9 h 48). A walk that ALSO skipped a step for another reason
+    // (context, busy) writes no pin either: the media-refused step may still
+    // serve this session's image-free requests. v15 port: no `requestOnlySkips`
+    // (#1828 content skip) on this base — `mediaSkips` is the only request-only
+    // set here.
+    const mediaSkips = new Set<number>();
     // #681: set when a context-skip has JUMPED this request into the sonnet
     // cascade. Single jump per request by construction (the target role is
     // always "sonnet", and the jump predicate excludes an already-sonnet walk),
@@ -2666,7 +2680,12 @@ export async function createProxyServer(
                   // CONFIG ARM — walls still divert it, so the request keys on
                   // its real provider bucket. Undefined for every machine-blind
                   // caller: unchanged behavior.
-                  requestedModel
+                  requestedModel,
+                  // #1998: a walk with a media skip writes no pin — the loop's
+                  // resolution must carry the set (v15 port: this base resolves
+                  // ONCE per attempt, at the loop; main threads it to the
+                  // handler swap too).
+                  mediaSkips
                 )
               : { step: null as FailoverStep | null, stepIndex: -1 };
       const { stepIndex } = resolved;
@@ -3782,6 +3801,8 @@ export async function createProxyServer(
                   true // forceConsole — operational event (#681, countable marker)
                 );
                 skippedSteps.clear(); // origin-role indexes must not filter sonnet's steps
+                // #1998: same for a media skip of the origin role's walk.
+                mediaSkips.clear();
                 role = "sonnet";
                 rule = jump.rule;
                 // #1490: on an override machine the jump lands on THAT machine's
@@ -3815,6 +3836,8 @@ export async function createProxyServer(
               // No sonnet lane here (no rule, no steps, or no mapped nominal):
               // fall through to today's local advance.
             }
+            // #1998: a media skip is about the request's images alone.
+            if (skip.reason === "media") mediaSkips.add(stepIndex);
             skippedSteps.add(stepIndex);
             // Main's label (#641 R3c): the fourth skip site rejoins the
             // `[Failover] SKIP <role>[<step>] reason=…` family its three
