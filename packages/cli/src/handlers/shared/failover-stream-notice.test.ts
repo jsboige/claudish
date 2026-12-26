@@ -21,6 +21,7 @@ import {
   buildRequestServingNote,
   buildRequestWalkNote,
   configuredStepNotes,
+  stripLeadingStepNoteEcho,
   stripServingNoticesFromRequestBody,
 } from "../../fork/failover.js";
 
@@ -1148,6 +1149,9 @@ describe("#2004 — the request-side serving note", () => {
   };
   type TextBlock = { type: string; text: string };
   type EchoBody = { messages: { role: string; content: TextBlock[] }[] };
+  type LooseBody = { messages: { role: string; content: string | TextBlock[] }[] };
+  type BlocksMsg = { role: string; content: TextBlock[] };
+  type StringMsg = { role: string; content: string };
 
   // Before AND after: the pin measures the function's default, not whatever
   // an earlier file left in the process env — CI runs the whole suite in ONE
@@ -1222,11 +1226,15 @@ describe("#2004 — the request-side serving note", () => {
   });
 
   test("a note that is only a PREFIX of a word is not an echo, and the strip never throws", () => {
-    // No trailing period on purpose: `Continue` IS a prefix of `Continued`, so
-    // this note reaches the word-boundary check (a first draft used
+    // No trailing period on purpose: `…do not` IS a prefix of `…do nothing`,
+    // so this note reaches the word-boundary check (a first draft used
     // `Continue.`, which is a prefix of nothing — the pin was green with the
-    // check deleted; caught by the #2004 mutation campaign).
-    const NOTE = "Continue";
+    // check deleted; caught by the #2004 mutation campaign). 32 characters
+    // long on purpose as well: it clears the length floor, so the positive
+    // control below does reach that check (`Continue`, 8 characters, is under
+    // the floor and would cut nothing).
+    const NOTE = "Keep the answer short and do not";
+    expect(NOTE.length).toBe(32);
     resetFailoverForTests({
       CLAUDISH_FAILOVER_SONNET: "ds@deepseek-flash",
       CLAUDISH_FAILOVER_SONNET_NOTE: NOTE,
@@ -1235,7 +1243,7 @@ describe("#2004 — the request-side serving note", () => {
       messages: [
         {
           role: "assistant",
-          content: [{ type: "text", text: "Continued work on the plan." }],
+          content: [{ type: "text", text: "Keep the answer short and do nothing else." }],
         },
         {
           role: "assistant",
@@ -1245,7 +1253,7 @@ describe("#2004 — the request-side serving note", () => {
     };
     stripServingNoticesFromRequestBody(body);
     // Prefix of a longer word: content, not an echo.
-    expect(body.messages[0].content[0].text).toBe("Continued work on the plan.");
+    expect(body.messages[0].content[0].text).toBe("Keep the answer short and do nothing else.");
     // Positive control — the same note followed by a whitespace IS an echo,
     // even behind leading whitespace.
     expect(body.messages[1].content[0].text).toBe("the plan is unchanged.");
@@ -1254,5 +1262,143 @@ describe("#2004 — the request-side serving note", () => {
     const weird = { messages: [{ role: "assistant", content: 42 }] };
     expect(() => stripServingNoticesFromRequestBody(weird)).not.toThrow();
     expect(weird.messages[0].content).toBe(42);
+  });
+
+  test("a note under the length floor cuts nothing — the floor is 24 characters", () => {
+    // Literal lengths on purpose: a fixture built from the constant would stay
+    // green with the constant changed.
+    const TOO_SHORT = "Reasoning is off for it"; // 23
+    const AT_FLOOR = "Reasoning is off for you"; // 24
+    expect(TOO_SHORT.length).toBe(23);
+    expect(AT_FLOOR.length).toBe(24);
+    const withNote = (note: string): void => {
+      resetFailoverForTests({
+        CLAUDISH_FAILOVER_SONNET: "ds@deepseek-flash",
+        CLAUDISH_FAILOVER_SONNET_NOTE: note,
+      });
+    };
+    /** A note echo in every shape the strip touches: head of a block, a block
+     * that is ONLY the note, and head of a string content. */
+    const echoing = (note: string): { messages: [BlocksMsg, StringMsg] } => ({
+      messages: [
+        {
+          role: "assistant",
+          content: [
+            { type: "text", text: `${note}\n\nHere is the answer.` },
+            { type: "text", text: note },
+          ],
+        },
+        { role: "assistant", content: ` ${note} — the answer.` },
+      ],
+    });
+
+    withNote(TOO_SHORT);
+    // Still a configured note — the floor bounds the CUT, never the listing.
+    expect(configuredStepNotes()).toEqual([TOO_SHORT]);
+    const short = echoing(TOO_SHORT);
+    stripServingNoticesFromRequestBody(short);
+    // An exact head echo of a 23-character note travels, in every shape: a
+    // note that short opens real sentences as readily as it opens echoes.
+    expect(short.messages[0].content[0].text).toBe(`${TOO_SHORT}\n\nHere is the answer.`);
+    expect(short.messages[0].content[1].text).toBe(TOO_SHORT);
+    expect(short.messages[1].content).toBe(` ${TOO_SHORT} — the answer.`);
+
+    // Positive control — ONE character more is over the floor and cuts.
+    withNote(AT_FLOOR);
+    expect(configuredStepNotes()).toEqual([AT_FLOOR]);
+    const atFloor = echoing(AT_FLOOR);
+    stripServingNoticesFromRequestBody(atFloor);
+    expect(atFloor.messages[0].content).toEqual([{ type: "text", text: "Here is the answer." }]);
+    expect(atFloor.messages[1].content).toBe("— the answer.");
+
+    // The case the floor exists for: a two-word note at the head of a real
+    // sentence is a sentence, not an echo.
+    expect(stripLeadingStepNoteEcho("Continue working on it.", ["Continue working"])).toBe(
+      "Continue working on it."
+    );
+  });
+
+  test("a `user` message that quotes a `_NOTE` is never modified", () => {
+    const NOTE = "Extended thinking is disabled on this target.";
+    resetFailoverForTests({
+      CLAUDISH_FAILOVER_SONNET: "ds@deepseek-flash",
+      CLAUDISH_FAILOVER_SONNET_NOTE: NOTE,
+    });
+    // Every shape the strip knows how to touch, in USER messages: a string
+    // that opens with the note, a block that IS the note (a shape the strip
+    // drops from an assistant message), a block that opens with it.
+    const userMessages: LooseBody["messages"] = [
+      { role: "user", content: `${NOTE}\n\nWhat does that mean?` },
+      { role: "user", content: [{ type: "text", text: NOTE }] },
+      { role: "user", content: [{ type: "text", text: ` ${NOTE}\nExplain this.` }] },
+    ];
+    const sent = JSON.stringify(userMessages);
+    const body = {
+      messages: [
+        ...userMessages,
+        // Positive controls — the same two cuttable shapes in ASSISTANT
+        // messages: it is the role that protects the user's text.
+        { role: "assistant", content: `${NOTE}\n\nWhat does that mean?` },
+        { role: "assistant", content: [{ type: "text", text: ` ${NOTE}\nExplain this.` }] },
+      ],
+    };
+    stripServingNoticesFromRequestBody(body);
+    // The user's messages travel byte for byte as the client sent them.
+    expect(JSON.stringify(body.messages.slice(0, 3))).toBe(sent);
+    expect(body.messages[3].content).toBe("What does that mean?");
+    expect(body.messages[4].content).toEqual([{ type: "text", text: "Explain this." }]);
+  });
+
+  test("longest first: when one note is the prefix of another, the longer one is what gets cut", () => {
+    // 37 and 45 characters — both clear the length floor, so it is the ORDER
+    // that decides here, not the floor.
+    const SHORT = "Extended thinking is disabled on this";
+    const LONG = "Extended thinking is disabled on this target.";
+    expect(SHORT.length).toBe(37);
+    expect(LONG.length).toBe(45);
+    expect(LONG.startsWith(SHORT)).toBe(true);
+
+    // Two steps of one role (positional notes) and two roles, each in both
+    // orders: which rule or step is read first must not decide.
+    const configs: Record<string, string>[] = [
+      {
+        CLAUDISH_FAILOVER_SONNET: "ds@deepseek-flash>ds@deepseek-v4",
+        CLAUDISH_FAILOVER_SONNET_NOTE: `${SHORT}>${LONG}`,
+      },
+      {
+        CLAUDISH_FAILOVER_SONNET: "ds@deepseek-flash>ds@deepseek-v4",
+        CLAUDISH_FAILOVER_SONNET_NOTE: `${LONG}>${SHORT}`,
+      },
+      {
+        CLAUDISH_FAILOVER_SONNET: "ds@deepseek-flash",
+        CLAUDISH_FAILOVER_SONNET_NOTE: SHORT,
+        CLAUDISH_FAILOVER_HAIKU: "ds@deepseek-flash",
+        CLAUDISH_FAILOVER_HAIKU_NOTE: LONG,
+      },
+      {
+        CLAUDISH_FAILOVER_SONNET: "ds@deepseek-flash",
+        CLAUDISH_FAILOVER_SONNET_NOTE: LONG,
+        CLAUDISH_FAILOVER_HAIKU: "ds@deepseek-flash",
+        CLAUDISH_FAILOVER_HAIKU_NOTE: SHORT,
+      },
+    ];
+    for (const config of configs) {
+      resetFailoverForTests(config);
+      expect(configuredStepNotes()).toEqual([LONG, SHORT]);
+      const body = { messages: [{ role: "assistant", content: `  ${LONG}\nHere is the answer.` }] };
+      stripServingNoticesFromRequestBody(body);
+      // The whole note goes — not `target.\nHere is the answer.`, which is
+      // what the shorter note leaves behind when it is read first.
+      expect(body.messages[0].content).toBe("Here is the answer.");
+    }
+
+    // The cut itself trusts the order it is handed — that is why the listing
+    // sorts: the same two notes, shortest first, leave the long one's tail.
+    expect(stripLeadingStepNoteEcho(`${LONG}\nHere is the answer.`, [SHORT, LONG])).toBe(
+      "target.\nHere is the answer."
+    );
+    expect(stripLeadingStepNoteEcho(`${LONG}\nHere is the answer.`, [LONG, SHORT])).toBe(
+      "Here is the answer."
+    );
   });
 });

@@ -3453,6 +3453,8 @@ export function stripServingNoticeSegments(text: string): string {
  * Longest first: a note that is a prefix of another must win the cut.
  */
 export function configuredStepNotes(): string[] {
+  // Every configured note is listed — the length floor below bounds the CUT,
+  // never the listing.
   const out: string[] = [];
   for (const rule of rules.values()) {
     for (const step of rule.steps) {
@@ -3462,6 +3464,18 @@ export function configuredStepNotes(): string[] {
   out.sort((a, b) => b.length - a.length);
   return out;
 }
+
+/**
+ * #2004 (review follow-up): a configured note shorter than this never cuts.
+ *
+ * The cut is an exact HEAD match, blind to meaning: a two-word note would eat
+ * the opening of any legitimate answer that happens to start with the same two
+ * words. The shortest note in service measures 34 characters (coordinator's
+ * reading of the fleet, 26/12), so the floor changes nothing today — it bounds
+ * what a future short note can do. Counted on the note as configured (it is
+ * trimmed at load), in the units the head match itself uses (`String.length`).
+ */
+const STEP_NOTE_ECHO_MIN_LENGTH = 24;
 
 /**
  * #2004: remove a LEADING echo of a configured operator note from a text.
@@ -3474,6 +3488,15 @@ export function configuredStepNotes(): string[] {
  * not an echo. The whitespace that separated the note from the rest goes with
  * it; the text that follows is untouched.
  *
+ * A note UNDER `STEP_NOTE_ECHO_MIN_LENGTH` cuts nothing, even at the head: an
+ * exact match that short is as likely to be the start of a real sentence as an
+ * echo.
+ *
+ * The order of `notes` is trusted — the first note that matches wins, so the
+ * caller lists them longest first (`configuredStepNotes`): when one note is
+ * the prefix of another, only that order leaves nothing of the longer one
+ * behind.
+ *
  * Never throws (pure string work).
  */
 export function stripLeadingStepNoteEcho(text: string, notes: string[]): string {
@@ -3481,7 +3504,8 @@ export function stripLeadingStepNoteEcho(text: string, notes: string[]): string 
   const lead = text.length - text.trimStart().length;
   const rest = text.slice(lead);
   for (const note of notes) {
-    if (!note || !rest.startsWith(note)) continue;
+    // Too short to cut safely, or not at the head of the text.
+    if (!note || note.length < STEP_NOTE_ECHO_MIN_LENGTH || !rest.startsWith(note)) continue;
     const after = rest.charAt(note.length);
     if (after !== "" && !/\s/.test(after)) continue; // a prefix of a longer word
     return rest.slice(note.length).replace(/^\s+/, "");
