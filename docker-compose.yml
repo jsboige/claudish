@@ -350,6 +350,14 @@ services:
       # only interpolates — a name absent from this list never reaches a
       # container (#310), and it enters at the next recreate, not before.
       - CLAUDISH_RELAY_LOCAL_REFUSAL_503=${CLAUDISH_RELAY_LOCAL_REFUSAL_503:-}
+      # #1963 (C) — the stored-key startup probe (ported 26/12). OFF when
+      # unset/empty (the ${VAR:-} spelling makes "empty" the fleet's default,
+      # which IS off): "1" probes each present, probeable stored key against its
+      # issuer's free read-only auth endpoint, AFTER the server listens, and
+      # says the verdict on one [KeyProbe] line per key and on /health
+      # storedKeyProbe. The second name is the per-key bound in ms (empty = 5000).
+      - CLAUDISH_STORED_KEY_PROBE=${CLAUDISH_STORED_KEY_PROBE:-}
+      - CLAUDISH_STORED_KEY_PROBE_TIMEOUT_MS=${CLAUDISH_STORED_KEY_PROBE_TIMEOUT_MS:-}
       # #431 — step-skip kill switch: "0" restores the pre-#431 behavior (an
       # overflowed/busy cascade step surfaces its recovery turn / waits
       # unbounded instead of skipping forward). Read-per-request.
