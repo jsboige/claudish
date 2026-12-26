@@ -406,6 +406,10 @@ export function transformOpenAIToClaude(claudeRequestInput: any): {
           if (item.type === "text" && item.content) {
             return item.content;
           }
+          // An empty text block is empty, not an unknown shape to serialize.
+          if (item.type === "text") {
+            return "";
+          }
           if (item.text) {
             return item.text;
           }
