@@ -96,6 +96,7 @@ import {
   relayHealthFields,
   requestLoopedBack,
 } from "./fork/server/relay.js";
+import { storedKeyProbeHealth } from "./fork/server/stored-key-probe.js";
 // #641 G2 — fork/server re-attachment (relay shell). The stream registry feeds
 // /health's liveness fields and bounds shutdown by consumable work; relay.ts is
 // the sidecar forward path. Both are fork extensions carried onto the branch
@@ -4161,6 +4162,17 @@ export async function createProxyServer(
         // process has served no native response yet; on a NOMINAL relay seat
         // the reading an operator wants is the HUB's. Additive; nothing gates.
         anthropicUsage: anthropicUsageHealth(),
+        // #1963 (C) — the stored-key startup probe's verdicts, OPT-IN
+        // (CLAUDISH_STORED_KEY_PROBE=1): one entry per probeable variable whose
+        // key is present, with the issuer's status and a 12-hex SHA-256 prefix
+        // an operator compares across seats. ABSENT when the probe was never
+        // armed — "not measured" must not read as "all keys fine". Armed, a
+        // `phase` says where the pass stands (review 25/12): `probing` (in
+        // flight), `done` (keys holds its rows), `nothing-to-probe` (no
+        // probeable stored key present — keys stays empty for good). Never a
+        // key, never a body. v15 port: no usage-ledger sibling field here (#1697
+        // is main-only).
+        ...storedKeyProbeHealth(),
       },
       stalled ? 503 : 200
     );
