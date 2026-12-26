@@ -63,9 +63,10 @@ import { createProxyServer } from "./proxy-server.js";
 import type { ProxyServer } from "./types.js";
 
 // Distinct range from the other in-process route tests (20115 main step-skip,
-// 20125 dwell-pin, 19700+/198xx older ones).
-const PROXY_PORT = 20135;
-const UPSTREAM_PORT = 20235;
+// 20125 dwell-pin, 19700+/198xx older ones). 20135/20235 were
+// proxy-server-neverhang-wire.test.ts's (review 26/12, port-allocation).
+const PROXY_PORT = 20145;
+const UPSTREAM_PORT = 20255;
 const UPSTREAM_BASE = `http://127.0.0.1:${UPSTREAM_PORT}`;
 
 const CONFIG_DIR = join(homedir(), ".claudish");
