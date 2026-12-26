@@ -453,18 +453,15 @@ function relayLocalRefusal(
   if (explicit) {
     model = /Explicit model "([^"]+)"/.exec(err.message)?.[1] ?? "this model";
   } else if (err.kind === "chain-miss" && err.message.includes(MISSING_CREDENTIAL_REASON)) {
-    model = /No credentialed providers in chain for "([^"]+)"/.exec(err.message)?.[1] ?? "this model";
+    model =
+      /No credentialed providers in chain for "([^"]+)"/.exec(err.message)?.[1] ?? "this model";
   } else {
     return null;
   }
   // #279's loop-back path serves locally with NO forward attempt, so it is
   // neither a fall-through nor AUTONOMOUS — its own label, or an operator reads
   // a forward that never happened (review 04/12).
-  const mode = loopedBack
-    ? "loop-back"
-    : relay.alive
-      ? "forward-fell-through"
-      : "autonomous";
+  const mode = loopedBack ? "loop-back" : relay.alive ? "forward-fell-through" : "autonomous";
   const why = loopedBack
     ? "the request looped back through this seat's own relay"
     : relay.alive
@@ -1793,9 +1790,7 @@ export async function createProxyServer(
         // reach it by accident).
         throw new RoutingError(
           `Explicit model "${target}" could not be routed — its provider has no credential. ${hint}`,
-          parsedExplicit.provider === "custom-url"
-            ? "url-model"
-            : "explicit-no-credential"
+          parsedExplicit.provider === "custom-url" ? "url-model" : "explicit-no-credential"
         );
       }
     }
