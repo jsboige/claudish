@@ -555,12 +555,22 @@ know to the request side; strip serving banners from forwarded history.** Three 
    cut rides the same `CLAUDISH_FAILOVER_NOTICE_STRIP` kill switch — it is part of the history
    strip, not a second switch.
 
+   Three bounds (review follow-up of #2004, 26/12). **A note shorter than 24 characters cuts
+   nothing** (`STEP_NOTE_ECHO_MIN_LENGTH`): an exact head match that short eats the opening of an
+   ordinary answer as readily as an echo, and the shortest note in service measures 34 characters,
+   so nothing in service is affected. **The cut is assistant-only**: a `user` message that quotes
+   a note — as a string or as a block — travels byte for byte. And the notes are listed **longest
+   first** (`configuredStepNotes()`): when one note is the prefix of another, the longer one is
+   what the cut consumes — reading the shorter first would leave the longer one's tail behind
+   (`target.` in front of the model's text).
+
 Kill switches (read per request): `CLAUDISH_FAILOVER_REQUEST_NOTE=1` (system note ON — **opt-in**
 since #2004, the default is OFF), `CLAUDISH_FAILOVER_NOTICE_STRIP=0` (banners and `_NOTE` echoes
 travel upstream again) — independent seams. Pins: `serving-notice-strip.test.ts` (unit),
-`proxy-server-serving-note-route.test.ts` (route — the upstream request body is the instrument)
-and the `#2004` block of `handlers/shared/failover-stream-notice.test.ts` (the gate, the echo cut
-and its two negative cases).
+`proxy-server-serving-note-route.test.ts` (route — the upstream request body is the instrument;
+T9 = a user quote untouched, the longest note cut whole, an under-floor note left alone) and the
+`#2004` block of `handlers/shared/failover-stream-notice.test.ts` (the gate, the echo cut, the
+24-character floor with its 23/24 boundary, the `user`-message pin and the longest-first order).
 
 Known residue, accepted: the system note itself contains the banner text, so with the note
 enabled a single occurrence per request remains model-visible — an instruction-shaped line in

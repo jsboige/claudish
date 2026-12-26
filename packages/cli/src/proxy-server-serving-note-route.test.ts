@@ -26,7 +26,11 @@
  *    the upstream body) — or, if the note is applied outside the
  *    handler-call else-branch, T1's "exactly once" count goes red (2+);
  *  - delete the response-side applyFailoverNotices wiring ⇒ T3 goes red;
- *  - flip either kill switch's polarity ⇒ T4/T5 go red.
+ *  - flip either kill switch's polarity ⇒ T4/T5 go red;
+ *  - #2004 follow-up (T9, campaign of 26/12 — 7/7): the 24-character floor
+ *    (guard removed, `<`→`<=`, 24→23, 24→25), the longest-first sort (removed,
+ *    reversed) and the assistant-only role guard each turn T9 red on a NAMED
+ *    expect line; the unit block kills the floor and the order on its own.
  */
 
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
@@ -453,5 +457,126 @@ describe("#747 (b) — serving note on the request path, banners out of history"
     expect(occurrences(t1, NOTE)).toBe(2);
     expect(t1).toContain(`${NOTE}\\n\\nPrior turn.`);
     expect(t1).toContain("Prior turn.");
+  }, 30_000);
+
+  test("T9: #2004 follow-up — user text quoting a `_NOTE` travels untouched, the longest note wins the cut, a short note cuts nothing", async () => {
+    await spin();
+    // Three configured notes on three roles; only the sonnet step serves here.
+    //  * LONG — 45 characters, and SHORT is a PREFIX of it;
+    //  * SHORT — 37 characters: the note of the step that serves;
+    //  * TINY — 11 characters: under the length floor, it never cuts.
+    const TINY = "Think less.";
+    const SHORT = "Extended thinking is disabled on this";
+    const LONG = "Extended thinking is disabled on this target.";
+    expect([TINY.length, SHORT.length, LONG.length]).toEqual([11, 37, 45]);
+    resetCascade({
+      CLAUDISH_FAILOVER_SONNET_NOTE: SHORT,
+      // Rules are read in role order (opus, sonnet, haiku, fable): without the
+      // longest-first sort, TINY and SHORT would both be read before LONG.
+      CLAUDISH_FAILOVER_OPUS: "s0-ep@fake-s0",
+      CLAUDISH_FAILOVER_OPUS_NOTE: TINY,
+      CLAUDISH_FAILOVER_HAIKU: "s0-ep@fake-s0",
+      CLAUDISH_FAILOVER_HAIKU_NOTE: LONG,
+    });
+
+    const messages = [
+      { role: "user", content: `${LONG}\n\nWhat does this mean?` },
+      { role: "assistant", content: [{ type: "text", text: `  ${LONG}\nPrior turn.` }] },
+      {
+        role: "user",
+        content: [
+          { type: "text", text: LONG },
+          { type: "text", text: "Explain the note above." },
+        ],
+      },
+      { role: "assistant", content: [{ type: "text", text: `${SHORT}\nPrior turn two.` }] },
+      { role: "assistant", content: `${TINY}\nPrior turn three.` },
+      { role: "user", content: "again" },
+    ];
+    const post = (): Promise<Response> =>
+      realFetch(`http://127.0.0.1:${PROXY_PORT}/v1/messages`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "anthropic-version": "2023-06-01",
+          connection: "close",
+        },
+        body: JSON.stringify({
+          model: "claude-sonnet-5",
+          max_tokens: 64,
+          metadata: {
+            user_id: JSON.stringify({
+              session_id: "sess-note-followup",
+              device_id: "d",
+              account_uuid: "a",
+            }),
+          },
+          messages,
+        }),
+      });
+
+    // Request 1: the strip is on (the default). nm walls, s0 serves.
+    const r1 = await post();
+    expect(r1.status).toBe(200);
+    expect(calls.s0).toBe(1);
+    const on = bodies.s0[0];
+
+    // Request 2: the SAME history with the strip off — the reference the user
+    // messages are compared against.
+    process.env.CLAUDISH_FAILOVER_NOTICE_STRIP = "0"; // read per request off process.env
+    const r2 = await post();
+    expect(r2.status).toBe(200);
+    expect(calls.s0).toBe(2);
+    const off = bodies.s0[1];
+
+    type UpstreamMessage = { role: string; content: string | { type: string; text: string }[] };
+    /** The upstream messages of one role, in order. */
+    const ofRole = (body: { messages: UpstreamMessage[] }, role: string): UpstreamMessage[] =>
+      body.messages.filter((m) => m.role === role);
+    // A `user` message that quotes a note is never modified: byte for byte
+    // what travels when the strip is off…
+    expect(JSON.stringify(ofRole(on, "user"))).toBe(JSON.stringify(ofRole(off, "user")));
+    // …and the comparison does see a cut: the assistant history is NOT equal.
+    expect(JSON.stringify(ofRole(on, "assistant"))).not.toBe(
+      JSON.stringify(ofRole(off, "assistant"))
+    );
+
+    // What the strip had to work on — the reference run, message for message.
+    expect(ofRole(off, "assistant")).toEqual([
+      { role: "assistant", content: `  ${LONG}\nPrior turn.` },
+      { role: "assistant", content: `${SHORT}\nPrior turn two.` },
+      { role: "assistant", content: `${TINY}\nPrior turn three.` },
+    ]);
+    // The longest note wins: the echo of LONG is cut WHOLE — a shortest-first
+    // read would leave `target.\nPrior turn.` behind. TINY stays: a note under
+    // the length floor cuts nothing.
+    expect(ofRole(on, "assistant")).toEqual([
+      { role: "assistant", content: "Prior turn." },
+      { role: "assistant", content: "Prior turn two." },
+      { role: "assistant", content: `${TINY}\nPrior turn three.` },
+    ]);
+    expect(ofRole(on, "user")).toEqual([
+      { role: "user", content: `${LONG}\n\nWhat does this mean?` },
+      {
+        role: "user",
+        content: [
+          { type: "text", text: LONG },
+          { type: "text", text: "Explain the note above." },
+        ],
+      },
+      { role: "user", content: "again" },
+    ]);
+
+    const tOn = JSON.stringify(on);
+    const tOff = JSON.stringify(off);
+    // Counted over the whole upstream body: LONG (and SHORT, which LONG
+    // contains) survives only in the user's two quotes — against LONG's echo
+    // in the assistant history and SHORT's own with the strip off.
+    expect(occurrences(tOn, LONG)).toBe(2);
+    expect(occurrences(tOn, SHORT)).toBe(2);
+    expect(occurrences(tOff, LONG)).toBe(3);
+    expect(occurrences(tOff, SHORT)).toBe(4);
+    expect(occurrences(tOn, TINY)).toBe(1);
+    expect(occurrences(tOff, TINY)).toBe(1);
   }, 30_000);
 });
