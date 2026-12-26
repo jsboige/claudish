@@ -18,7 +18,12 @@ export function filterIdentity(content: string): string {
       /You are Claude Code, Anthropic's official CLI/gi,
       "This is Claude Code, an AI-powered CLI tool"
     )
-    .replace(/You are powered by the model named [^.]+\./gi, "You are powered by an AI model.")
+    // The full stop that ends the sentence is followed by a blank, a tag or the
+    // end: "Haiku 5.5." stopped at its decimal point left "an AI model.5."
+    .replace(
+      /You are powered by the model named [^\n]{0,300}?\.(?=\s|$|<)/gi,
+      "You are powered by an AI model."
+    )
     .replace(/<claude_background_info>[\s\S]*?<\/claude_background_info>/gi, "")
     .replace(/\n{3,}/g, "\n\n");
 }

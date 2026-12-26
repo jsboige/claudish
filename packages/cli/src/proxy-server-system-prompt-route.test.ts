@@ -289,4 +289,17 @@ describe("#2010 — the system prompt an upstream receives is the client's, with
     expect(filterIdentity(HARNESS)).toBe(HARNESS);
     expect(filterIdentity("")).toBe("");
   });
+
+  test("S7: a dotted model version is rewritten whole, not cut at its decimal point", async () => {
+    const line = (name: string) => `You are powered by ${name}. Assistant knowledge cutoff is June 2026.`;
+    expect(await served("oa-ep@fake-model", line("the model named Haiku 5.5"))).toBe(
+      line("an AI model")
+    );
+    expect(filterIdentity("You are powered by the model named Opus 5.5.</env>")).toBe(
+      "You are powered by an AI model.</env>"
+    );
+    expect(filterIdentity("You are powered by the model named Opus.")).toBe(
+      "You are powered by an AI model."
+    );
+  }, 30_000);
 });
