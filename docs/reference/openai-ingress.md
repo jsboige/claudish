@@ -23,6 +23,7 @@ changing `base_url` alone.
 | function tools | `input_schema` |
 | `tool_choice` | mapped |
 | `enable_thinking` / `chat_template_kwargs.enable_thinking` / `reasoning_effort` | `thinking` object — see #435 below |
+| `response_format` | *(no Anthropic field)* — carried to a custom OpenAI-wire endpoint, see #1993 below |
 | *(absent)* `max_tokens` | defaulted — Anthropic requires it, OpenAI does not |
 
 ## Request-side thinking controls (#435)
@@ -107,6 +108,64 @@ tokens, 131 chars of `reasoning_content`**; `enable_thinking: false` → **3 com
 reasoning absent** — the 37→3 shape of the 2026-08-20 probe of record, end to end through the
 ingress. Pins: `openai-request-to-anthropic.test.ts` (mapping matrix),
 `qwen-model-dialect.test.ts` + `glm-model-dialect.test.ts` (dialect ends).
+
+## Structured outputs: `response_format` (#1993)
+
+Until #1993 the converter never read `response_format`: a `json_schema` ask was answered in free
+text, HTTP 200, with no log line. The Anthropic request shape has no such field, so the route reads
+it off the original OpenAI body, puts it in the Hono Context (`CLIENT_RESPONSE_FORMAT_CONTEXT_KEY`),
+and `ComposedHandler`'s step **5a-quater** writes it back. The converted body is unchanged.
+
+| Lane that serves the attempt | `response_format` |
+|---|---|
+| Custom endpoint on the OpenAI wire (`openai` simple or complex, `litellm`) | written verbatim |
+| Any other wire (Anthropic, native lane included; Codex Responses, Gemini, Ollama) | not sent, one `[ResponseFormat]` console line |
+| Built-in provider on the OpenAI wire (`oai@`, `or@`, `glm@`, `gc@`, `ds@`, …) | not sent, one `[ResponseFormat]` console line |
+
+- **The answer is never refused.** Where the field is not sent, the request is served and the
+  answer is unconstrained; the console line is the only trace of it, and there is no schema
+  emulation on the other wires.
+- **Built-in providers are left out by the lane marker** (`forwardsResponseFormat`, set by the
+  custom-endpoint loader only), although some of them accept the field: sending it to one of them
+  is a separate decision, per provider.
+- **Strict-schema endpoints (`omitReasoningContent`) receive it**: it is a standard OpenAI field,
+  not a house extension like `chat_template_kwargs`.
+- **Shape**: an object whose `type` is `text`, `json_object` or `json_schema`. Anything else is
+  dropped with one console line; absent or `null` is silent. The schema itself is not validated
+  here — the engine judges it.
+- **Cascade and fallback**: judged per attempt, on the handler that serves. A walk from the local
+  engine onto an Anthropic-wire step does not carry the field.
+- **Native lane**: a `claude-*` id served natively goes through `NativeHandler`, not the pipeline;
+  it writes the same console line before the upstream call.
+- **Relay**: a sidecar forwards the raw OpenAI body to the hub's same route, so it needs nothing.
+
+**With `tools`** (#1999; measured 25/12 on the hub at `e498b4cc5`, `swift-1.5-27b`, not streamed
+unless said; the schema was in no prompt):
+
+| Call | n | Result |
+|---|---|---|
+| `response_format` json_schema, no `tools` | 9 | 9 valid against the schema |
+| same, `stream: true` | 1 | reassembled text valid |
+| `tools` + `response_format`, first turn, default tool choice | 1 | `finish_reason: tool_calls`, with free text beside the call |
+| `tools` + `response_format`, turn after the tool result | 3 | 3 valid |
+| `tools` + `tool_choice: "none"` + `response_format` | 3 | 3 free text, `finish_reason: stop`, no tool call |
+
+The last row is not a conversion loss: the proxy puts `tools`, `tool_choice: "none"` and
+`response_format` on the engine wire together (route test in
+`proxy-server-openai-ingress-response-format.test.ts`). It is attributed to the engine by
+elimination — no direct engine call with that body has been read. A caller that needs the schema
+on such a turn omits `tools`. A turn that ends in a tool call is not the final answer, and the
+text beside the call is not held to the schema.
+
+**Thinking and the schema** (measured 25/12 on the local engine behind `swift-1.5-27b`, thinking
+left on, `max_tokens` 4096, one primality question): the schema constrains the answer only.
+`reasoning_content` stays free prose of the same order as without the field, and `content`
+conforms, streamed (reassembled deltas) and not — 4 calls of 4 direct to the engine and 4 of 4
+through this proxy; the same 4 calls through the proxy without the change: 0 of 4. The client's
+value is therefore sent as is, whatever the thinking setting.
+
+Pins: `proxy-server-openai-ingress-response-format.test.ts` (route level: verbatim write, shape,
+each excluded lane, native lane included, cascade walk, relay forward).
 
 ## Response translators
 
