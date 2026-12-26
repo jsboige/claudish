@@ -1668,7 +1668,16 @@ export async function createProxyServer(
      * it differs from `machine`: null for a request that cannot be served by its
      * machine's Anthropic nominal. Never read by the cascade's own resolution.
      */
-    nominalMachine: string | null | undefined = machine
+    nominalMachine: string | null | undefined = machine,
+    /**
+     * #1998: the subset of `skipSteps` the engine refused on the prompt's IMAGE
+     * count (`x-claudish-step-skip: media`, #575) — threaded beside it so the
+     * handler swap and the loop's own bookkeeping resolution agree: a walk that
+     * skipped a step on the request's images writes NO dwell pin and touches no
+     * other (see resolveFailoverTargetForSession). Undefined for every
+     * non-loop caller.
+     */
+    mediaSkips?: ReadonlySet<number>
   ): Promise<ModelHandler> => {
     // 1. Monitor Mode Override
     if (monitorMode) return nativeHandler;
@@ -1748,7 +1757,16 @@ export async function createProxyServer(
       const resolved =
         machineNominal && machineNominalPhaseOf(machineNominal, role, bucket) === "fleet"
           ? { step: fleetNominalStep(machineNominal.fleetTarget), stepIndex: -1 }
-          : resolveFailoverTargetForSession(role, sessionKey, bucket, skipSteps, machine, requestedModel, requestOnlySkips);
+          : resolveFailoverTargetForSession(
+              role,
+              sessionKey,
+              bucket,
+              skipSteps,
+              machine,
+              requestedModel,
+              requestOnlySkips,
+              mediaSkips
+            );
       if (resolved.step && resolved.step.target !== target) {
         log(
           resolved.stepIndex < 0
@@ -2314,6 +2332,18 @@ export async function createProxyServer(
     // that had none. Writes no fleet state either: no markStepFailed, no
     // bucket wall, no arm.
     const requestOnlySkips = new Set<number>();
+    // #1998: the subset of `skippedSteps` the engine refused on the prompt's
+    // IMAGE COUNT (#575, `reason=media`). Same walk as #431's (the successor
+    // serves this request), another dwell: an image count is a property of the
+    // REQUEST, not of the session, so a walk that skipped a step on this
+    // request's images writes no pin — the session's next image-free request
+    // resolves the skipped step again (and a pin that already sat there is
+    // kept as it was). Measured on the hub 25/12: one image refused step 0
+    // and the ordinary re-pin held the session on the paid successor for 968
+    // requests (9 h 48). A walk that ALSO skipped a step for another reason
+    // (context, busy) writes no pin either: the media-refused step may still
+    // serve this session's image-free requests.
+    const mediaSkips = new Set<number>();
     // #681: set when a context-skip has JUMPED this request into the sonnet
     // cascade. Single jump per request by construction (the target role is
     // always "sonnet", and the jump predicate excludes an already-sonnet walk),
@@ -2392,7 +2422,8 @@ export async function createProxyServer(
                   skippedSteps,
                   machineHeader,
                   requestedModel,
-                  requestOnlySkips
+                  requestOnlySkips,
+                  mediaSkips
                 )
               : { step: null, stepIndex: -1 };
       const { stepIndex } = resolved;
@@ -2481,7 +2512,9 @@ export async function createProxyServer(
               scopedPin,
               // #1828: content-skipped steps — the swap leaves the pin alone.
               requestOnlySkips,
-              nominalMachine
+              nominalMachine,
+              // #1998: a walk with a media skip writes no pin — the swap must agree.
+              mediaSkips
             );
       } catch (err) {
         // #1490: a machine override this host cannot route (no credential for its
@@ -3190,6 +3223,8 @@ export async function createProxyServer(
               // sonnet cascade either — a sonnet pin at a colliding index is not
               // a content-refusal yield (it would log one and skip its renewal).
               requestOnlySkips.clear();
+              // #1998: same for a media skip of the origin role's walk.
+              mediaSkips.clear();
               role = "sonnet";
               rule = jump.rule;
               // #1490: on an override machine the jump lands on THAT machine's
@@ -3232,6 +3267,8 @@ export async function createProxyServer(
           );
           // #1828: a content refusal skips THIS request only — the pin stays.
           if (stepSkip.reason === "content") requestOnlySkips.add(stepIndex);
+          // #1998: a media skip is about the request's images alone.
+          if (stepSkip.reason === "media") mediaSkips.add(stepIndex);
           skippedSteps.add(stepIndex);
           try {
             await response.body?.cancel();

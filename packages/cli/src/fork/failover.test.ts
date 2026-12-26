@@ -796,6 +796,151 @@ describe("#1828 — a content-refusal skip leaves the session's dwell pin exactl
   });
 });
 
+// ── #1998 — a walk that skipped a step on the request's images writes no pin ──
+
+describe("#1998 — a media step-skip touches no dwell pin", () => {
+  // The image count is a property of the REQUEST, not of the session. A walk
+  // that skipped a step on it writes no pin at the step it landed on, and a
+  // pin already sitting on the skipped step is kept exactly as it was — so the
+  // session's next image-free request resolves that step again. Whatever else
+  // the walk skipped: a later step's context or busy refusal says nothing
+  // about whether the media-refused step can serve the image-free requests.
+  const ENV = {
+    CLAUDISH_FAILOVER_SONNET: "s0@fake-s0>s1@fake-s1>s2@fake-s2",
+    CLAUDISH_FAILOVER_ACTIVE: "sonnet",
+  } as NodeJS.ProcessEnv;
+  const BUCKET = "fake-bucket";
+
+  const captureStderr = (fn: () => void): string[] => {
+    const lines: string[] = [];
+    const realWrite = process.stderr.write.bind(process.stderr);
+    (process.stderr as any).write = (chunk: any) => {
+      lines.push(String(chunk));
+      return true;
+    };
+    try {
+      fn();
+    } finally {
+      (process.stderr as any).write = realWrite;
+    }
+    return lines;
+  };
+
+  /** What the loop passes for a skip: `skipSteps` carries EVERY skipped index
+   *  (the walk's exclusion), `mediaSkips` the subset refused on the image
+   *  count — two Set objects, as in the loop. */
+  const skips = (all: number[], media: number[]) => ({
+    skipSteps: new Set<number>(all),
+    mediaSkips: new Set<number>(media),
+  });
+  const mediaWalk = (key: string, skipSteps: ReadonlySet<number>, mediaSkips: ReadonlySet<number>) =>
+    resolveFailoverTargetForSession("sonnet", key, BUCKET, skipSteps, undefined, null, undefined, mediaSkips);
+  const markers = (lines: string[]) =>
+    lines.filter(
+      (l) =>
+        l.includes("[Failover] DWELL sonnet") && l.includes("media skip wrote no pin") && l.includes("(#1998)")
+    );
+
+  beforeEach(() => {
+    setRoleNominalResolver((r) => (r === "sonnet" ? "nom@fake-nom" : undefined));
+    initFailover(ENV);
+  });
+
+  // Mutation k2 (drop the no-write return) ⇒ red — the unpinned session is
+  // pinned at the successor: the measured defect, 968 requests on the paid step.
+  it("unpinned session: the walk reaches the successor, no pin is written, and the next request re-decides from the walk", () => {
+    const { skipSteps, mediaSkips } = skips([0], [0]);
+    const lines = captureStderr(() => {
+      expect(mediaWalk("s-1998-a", skipSteps, mediaSkips).stepIndex).toBe(1);
+    });
+    expect(getSessionDwellPinForTests("sonnet", "s-1998-a")).toBeNull();
+    expect(markers(lines).length).toBe(1);
+    expect(markers(lines)[0]).toContain("step(s) 0 refused this request's images (#1998)");
+    expect(lines.some((l) => l.includes("pinned to step"))).toBe(false);
+    expect(lines.some((l) => l.includes("yielded"))).toBe(false);
+    // The next request (image-free) starts at step 0 again — nothing was held.
+    expect(resolveFailoverTargetForSession("sonnet", "s-1998-a", BUCKET).stepIndex).toBe(0);
+  });
+
+  // Mutation k1 (drop the `mediaSkips?.has(pin.stepIndex)` branch) ⇒ red —
+  // #431's yield deletes the pin (null where `before` is expected).
+  it("pinned at the skipped step: the pin is kept exactly as it was, and the next request holds it", () => {
+    expect(resolveFailoverTargetForSession("sonnet", "s-1998-b", BUCKET).stepIndex).toBe(0);
+    const before = getSessionDwellPinForTests("sonnet", "s-1998-b");
+    expect(before?.stepIndex).toBe(0);
+    const { skipSteps, mediaSkips } = skips([0], [0]);
+    const lines = captureStderr(() => {
+      expect(mediaWalk("s-1998-b", skipSteps, mediaSkips).stepIndex).toBe(1);
+    });
+    // Same step, same stamps, same expiry: not moved, not deleted, not renewed.
+    expect(getSessionDwellPinForTests("sonnet", "s-1998-b")).toEqual(before);
+    expect(lines.some((l) => l.includes("yielded"))).toBe(false);
+    expect(markers(lines).length).toBe(1);
+    expect(markers(lines)[0]).toContain("; pin kept on step 0 (#1998)");
+    expect(resolveFailoverTargetForSession("sonnet", "s-1998-b", BUCKET).stepIndex).toBe(0);
+  });
+
+  it("mixed (a later step refused the context too): the pin is still kept, and none is written at the deeper step", () => {
+    expect(resolveFailoverTargetForSession("sonnet", "s-1998-c", BUCKET).stepIndex).toBe(0);
+    const before = getSessionDwellPinForTests("sonnet", "s-1998-c");
+    const { skipSteps, mediaSkips } = skips([0, 1], [0]);
+    expect(mediaWalk("s-1998-c", skipSteps, mediaSkips).stepIndex).toBe(2);
+    // Step 1 stays oversized for this session; step 0 never said it could not
+    // serve it — so the session is not parked on step 2.
+    expect(getSessionDwellPinForTests("sonnet", "s-1998-c")).toEqual(before);
+    expect(resolveFailoverTargetForSession("sonnet", "s-1998-c", BUCKET).stepIndex).toBe(0);
+  });
+
+  it("a pin a WALL wrote on the media-skipped step keeps its protection: the next request does not probe the walled step", () => {
+    markStepFailed("sonnet", 0, "s0 benched");
+    expect(resolveFailoverTargetForSession("sonnet", "s-1998-d", BUCKET).stepIndex).toBe(1);
+    const before = getSessionDwellPinForTests("sonnet", "s-1998-d");
+    expect(before?.stepIndex).toBe(1);
+    const { skipSteps, mediaSkips } = skips([1], [1]);
+    const lines = captureStderr(() => {
+      expect(mediaWalk("s-1998-d", skipSteps, mediaSkips).stepIndex).toBe(2);
+    });
+    expect(getSessionDwellPinForTests("sonnet", "s-1998-d")).toEqual(before);
+    expect(resolveFailoverTargetForSession("sonnet", "s-1998-d", BUCKET).stepIndex).toBe(1);
+    // Writes no failure state either: another session, same instant, sees the walk unchanged.
+    expect(resolveFailoverTarget("sonnet", BUCKET).stepIndex).toBe(1);
+    expect(lines.some((l) => l.includes("died non-quota"))).toBe(false);
+  });
+
+  // Mutation k2, from the other side: the pin on the context-skipped step is
+  // deleted by #431's own yield (that rule stands) — and the media skip of the
+  // walk keeps the successor from being pinned.
+  it("mixed, pinned on the step that refused the context: #431's yield stands, the media in the walk still writes nothing", () => {
+    markStepFailed("sonnet", 0, "s0 benched");
+    expect(resolveFailoverTargetForSession("sonnet", "s-1998-e", BUCKET).stepIndex).toBe(1);
+    expect(getSessionDwellPinForTests("sonnet", "s-1998-e")?.stepIndex).toBe(1);
+    // Step 0 refuses the images, step 1 — the pinned one — overflows.
+    const { skipSteps, mediaSkips } = skips([0, 1], [0]);
+    expect(mediaWalk("s-1998-e", skipSteps, mediaSkips).stepIndex).toBe(2);
+    expect(getSessionDwellPinForTests("sonnet", "s-1998-e")).toBeNull();
+    // The next request re-decides: the ordinary walk, and its ordinary pin.
+    expect(resolveFailoverTargetForSession("sonnet", "s-1998-e", BUCKET).stepIndex).toBe(1);
+    expect(getSessionDwellPinForTests("sonnet", "s-1998-e")?.stepIndex).toBe(1);
+  });
+
+  // Mutation k5 (widen the guard to every skip class) ⇒ red — the #431 rule
+  // for a context or busy skip is untouched.
+  it("control: a non-media skip (context / busy) still re-pins at the successor", () => {
+    expect(mediaWalk("s-1998-f", new Set([0]), new Set()).stepIndex).toBe(1);
+    expect(getSessionDwellPinForTests("sonnet", "s-1998-f")?.stepIndex).toBe(1);
+  });
+
+  // Mutation k7 (drop the per-request WeakSet) ⇒ red — a second resolution of
+  // the same walk repeats the line (the loop resolves twice per attempt).
+  it("the marker is per REQUEST: a second resolution of the same walk is silent, a new request's is not", () => {
+    const first = skips([0], [0]);
+    expect(markers(captureStderr(() => mediaWalk("s-1998-g", first.skipSteps, first.mediaSkips))).length).toBe(1);
+    expect(markers(captureStderr(() => mediaWalk("s-1998-g", first.skipSteps, first.mediaSkips))).length).toBe(0);
+    const second = skips([0], [0]);
+    expect(markers(captureStderr(() => mediaWalk("s-1998-g", second.skipSteps, second.mediaSkips))).length).toBe(1);
+  });
+});
+
 // ── Resolution walk ────────────────────────────────────────────────────────────
 
 describe("resolveFailoverTarget — cascade walk", () => {

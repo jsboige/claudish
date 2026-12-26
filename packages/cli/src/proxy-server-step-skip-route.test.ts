@@ -393,6 +393,12 @@ beforeEach(() => {
         // and a control that declares nothing at all.
         "drv-ep": ep("drv", { deriveContextLimit: true }),
         "nodrv-ep": ep("ndr"),
+        // K30 (#1998): the origin (haiku) walk a #681 ROLE-JUMP starts from,
+        // and the haiku nominal that maps the jump (C11's endpoints).
+        "h0-ep": ep("h0"),
+        "h1-ep": ep("h1"),
+        "h2-ep": ep("h2"),
+        "hn-ep": ep("hn"),
       },
     }),
     "utf-8"
@@ -1109,6 +1115,228 @@ describe("#431 — a cascade step that cannot take the request skips forward", (
     // Single round-trip, no SKIP marker: there is no successor to advance to.
     expect(calls.s0).toBe(1);
     expect(markerLog.some((l) => l.includes("[Failover] SKIP"))).toBe(false);
+  }, 30_000);
+});
+
+/**
+ * #1998 — a walk that skipped a step on the request's IMAGES touches no dwell pin.
+ *
+ * Measured on the hub 25/12 (issue #1998): a haiku session pinned at step 0
+ * (`vllm-myia@swift-1.5-27b`, image cap 0) sent ONE request carrying an image.
+ * The #431 yield deleted that pin and the walk re-pinned the session at step 2
+ * (`gpt-6-luna`) exactly as it does for a context skip — and, a skip writing
+ * no failure mark, that pin had no exit: #619's recovery stamp predates
+ * `pinnedAt` (#625), so the sliding renewal held 968 requests on the paid
+ * step for 9 h 48, until the pinned step died of an unrelated non-quota error.
+ *
+ * The image count is a property of the REQUEST, not of the session. A walk
+ * that skipped a step on it writes NO pin where it landed, and keeps the pin
+ * that sat on the skipped step exactly as it was: the session's next
+ * image-free request resolves that step again. The cost, stated: an
+ * image-carrying request pays one refused round-trip on the skipped step (the
+ * engine counts images before any token arithmetic; no learned media cap
+ * exists).
+ *
+ * Mutation proofs (one per guard — remove the guard, exactly its pins go red;
+ * the seam's own are in failover.test.ts §#1998, and each header line below is
+ * the measured set from the bench run on the final code):
+ *  - k1: drop the `mediaSkips?.has(pin.stepIndex)` branch in
+ *    resolveFailoverTargetForSession ⇒ K27 red (the pin is gone after the
+ *    image) and K28 red; seam: "pinned at the skipped step", "mixed" and "a
+ *    pin a WALL wrote" red.
+ *  - k2: drop the no-write return ⇒ K27, K28, K30 red (a pin on the successor
+ *    is written again — the measured defect); seam: all but the non-media
+ *    control red.
+ *  - k3: drop the `mediaSkips.add(stepIndex)` at the skip site ⇒ today's
+ *    behaviour line for line: K27, K28, K30 red (the seam stays green — the
+ *    loop then never marks a skip media).
+ *  - k4: drop `mediaSkips` from ONE of the two resolutions ⇒ loop read (k4a):
+ *    K27, K28, K30 red; handler swap (k4b): K27, K28 red.
+ *  - k5: widen the guard to every skip class ⇒ K29 red (a busy skip stops
+ *    pinning), K1 red (a context one too), K1545h red; seam: the #1828
+ *    control, the #1998 control and two #619 pins red.
+ *  - k6: `mediaSkips.clear()` dropped at the #681 ROLE-JUMP ⇒ K30 red.
+ *  - k7 (seam level): the per-request WeakSet dropped ⇒ the seam's marker pin
+ *    red, K27 and K28 red (the marker repeats per resolution).
+ * Unchanged by construction: K1 step 2b (a context skip still pins the
+ * follow-up on s1), proxy-server-dwell-pin-route.test.ts R1–R3, and K29.
+ */
+describe("#1998 — a media step-skip touches no dwell pin", () => {
+  const images = (n: number) =>
+    Array.from({ length: n }, () => ({
+      type: "image",
+      source: { type: "base64", media_type: "image/png", data: "A".repeat(1024) },
+    }));
+  const noPinMarkers = (role: string) =>
+    markerLog.filter(
+      (l) => l.includes(`DWELL ${role} `) && l.includes("media skip wrote no pin") && l.includes("(#1998)")
+    ).length;
+
+  test("K27: one image request skips step 0 — the SAME session's image-free requests are served by step 0 again, each inside the dwell", async () => {
+    await spin();
+    resetCascade();
+    upstreamAnswer.nm = () => quotaWall402();
+    let s0Mode: "ok" | "cap" = "ok";
+    upstreamAnswer.s0 = () => (s0Mode === "ok" ? okSse("ok-from-s0", "fake-s0") : vllmImageCap400());
+
+    // Until the image: every request of the session is served by step 0, which
+    // holds its ordinary dwell pin (the measured 117 requests of the 00 h).
+    const r0 = await postMessage({ session: "sess-1998" });
+    expect(r0.status).toBe(200);
+    expect(await responseText(r0)).toContain("ok-from-s0");
+    const pinBefore = getSessionDwellPinForTests("sonnet", "sess-1998");
+    expect(pinBefore?.stepIndex).toBe(0);
+
+    // THE IMAGE (01:30:16Z): step 0 refuses on the media count and the
+    // successor serves this request — under the session's OWN pin, untouched.
+    s0Mode = "cap";
+    const r1 = await postMessage({
+      session: "sess-1998",
+      contentBlocks: [...images(5), { type: "text", text: "what do these show?" }],
+    });
+    expect(r1.status).toBe(200);
+    expect(await responseText(r1)).toContain("ok-from-s1");
+    expect(calls.s0).toBe(2); // the refused round-trip, the stated cost
+    expect(calls.s1).toBe(1);
+    expect(markerLog.some((l) => l.includes("[Failover] SKIP sonnet[0] reason=media"))).toBe(true);
+    const pinAfterImage = getSessionDwellPinForTests("sonnet", "sess-1998");
+    expect(pinAfterImage?.stepIndex).toBe(0); // RED under k1 (null), k2/k3/k4 (step 1)
+    expect(pinAfterImage?.pinnedAt).toBe(pinBefore!.pinnedAt); // the same pin — none written afresh
+    expect(markerLog.filter((l) => l.includes("DWELL sonnet") && l.includes("pinned to step")).length).toBe(1); // step 0's, once
+    expect(markerLog.some((l) => l.includes("DWELL sonnet") && l.includes("yielded"))).toBe(false);
+    expect(noPinMarkers("sonnet")).toBe(1); // once per REQUEST: the swap resolution does not repeat the loop read's line
+    expect(markerLog.some((l) => l.includes("; pin kept on step 0 (#1998)"))).toBe(true);
+
+    // 01:30:30Z → the measured 968: image-free requests, each arriving inside
+    // the dwell window of the one before. Before #1998 every one rode s1.
+    s0Mode = "ok";
+    for (let i = 0; i < 5; i++) {
+      const r = await postMessage({ session: "sess-1998" });
+      expect(r.status).toBe(200);
+      expect(await responseText(r)).toContain("ok-from-s0"); // RED under k2/k3/k4: ok-from-s1
+    }
+    expect(calls.s0).toBe(2 + 5);
+    expect(calls.s1).toBe(1); // the paid successor served the image request, nothing else
+    // One pin for the whole sequence: step 0's, never re-written.
+    const pinEnd = getSessionDwellPinForTests("sonnet", "sess-1998");
+    expect(pinEnd?.stepIndex).toBe(0);
+    expect(pinEnd?.pinnedAt).toBe(pinBefore!.pinnedAt);
+  }, 30_000);
+
+  test("K28: a session that keeps sending images pays ONE refused round-trip per request and never pins the successor (the stated cost)", async () => {
+    await spin();
+    resetCascade();
+    upstreamAnswer.nm = () => quotaWall402();
+    upstreamAnswer.s0 = () => vllmImageCap400();
+    for (let i = 0; i < 2; i++) {
+      const r = await postMessage({
+        session: "sess-1998-b",
+        contentBlocks: [...images(5), { type: "text", text: "what do these show?" }],
+      });
+      expect(await responseText(r)).toContain("ok-from-s1");
+      // Step 0's ordinary pinch (written by the request's own first resolution,
+      // before any skip): the walk skips it, the pin keeps its place.
+      expect(getSessionDwellPinForTests("sonnet", "sess-1998-b")?.stepIndex).toBe(0); // RED under k2/k3/k4: step 1
+    }
+    expect(calls.s0).toBe(2); // one refusal per request, never a token of work
+    expect(calls.s1).toBe(2);
+    expect(noPinMarkers("sonnet")).toBe(2); // once per request, two requests
+    expect(markerLog.filter((l) => l.includes("DWELL sonnet") && l.includes("pinned to step 1")).length).toBe(0);
+  }, 30_000);
+
+  test("K29 (control): a BUSY skip still re-pins the session on the successor — its next request does not re-pay the wait", async () => {
+    await spin();
+    resetCascade(cascadeEnv("b0-ep@fake-b0>b1-ep@fake-b1"));
+    process.env.CLAUDISH_FAILOVER_STEP_BUSY_WAIT_MS = "100";
+    upstreamAnswer.nm = () => quotaWall402();
+    // Call #0 holds b0's single slot until released; later calls answer ok.
+    let holderResolve: ((r: Response) => void) | undefined;
+    let b0Call = 0;
+    upstreamAnswer.b0 = () =>
+      b0Call++ === 0
+        ? new Promise<Response>((resolve) => { holderResolve = resolve; })
+        : Promise.resolve(okSse("ok-from-b0", "fake-b0"));
+
+    const r1p = postMessage({ session: "sess-hold-1998", content: "hold the slot" });
+    await new Promise((r) => setTimeout(r, 400));
+    expect(calls.b0).toBe(1);
+
+    const r2 = await postMessage({ session: "sess-busy-1998" });
+    expect(await responseText(r2)).toContain("ok-from-b1");
+    expect(markerLog.filter((l) => l.includes("[Failover] SKIP sonnet[0] reason=busy")).length).toBe(1);
+    // #431's rule, unchanged for a busy skip: the pin moved to the successor.
+    expect(getSessionDwellPinForTests("sonnet", "sess-busy-1998")?.stepIndex).toBe(1); // RED under k5: null
+    expect(noPinMarkers("sonnet")).toBe(0);
+
+    // The slot is STILL held: the same session's next request is served by the
+    // successor at once — no second bounded wait on b0, no second skip line.
+    const r3 = await postMessage({ session: "sess-busy-1998" });
+    expect(await responseText(r3)).toContain("ok-from-b1");
+    expect(markerLog.filter((l) => l.includes("[Failover] SKIP sonnet[0] reason=busy")).length).toBe(1); // RED under k5: 2
+    expect(calls.b1).toBe(2);
+
+    holderResolve?.(okSse("ok-from-b0", "fake-b0"));
+    await r1p;
+  }, 30_000);
+
+  test("K30: a #681 ROLE-JUMP clears the origin role's media indexes — the sonnet pin at a colliding index holds and renews", async () => {
+    await spin();
+    // Both roles armed from the start: attempt 0 IS step 0 on each role's walk.
+    // The haiku walk keeps a third step behind the context-refusing one: a skip
+    // is acted on only for a NON-LAST step (the jump's own precondition).
+    const nominals: Record<string, string | undefined> = {
+      sonnet: SONNET_NOMINAL,
+      haiku: "hn-ep@fake-hn",
+    };
+    resetFailoverForTests({
+      CLAUDISH_FAILOVER_HAIKU: "h0-ep@fake-h0>h1-ep@fake-h1>h2-ep@fake-h2",
+      CLAUDISH_FAILOVER_SONNET: "s0-ep@fake-s0>s1-ep@fake-s1>s2-ep@fake-s2",
+      CLAUDISH_FAILOVER_ACTIVE: "haiku,sonnet",
+    });
+    setRoleNominalResolver((r) => nominals[r]);
+
+    // 1. A healthy sonnet turn pins this session on sonnet[0].
+    const r1 = await postMessage({ session: "sess-k30" });
+    expect(r1.status).toBe(200);
+    expect(await responseText(r1)).toContain("ok-from-s0");
+    const pinBefore = getSessionDwellPinForTests("sonnet", "sess-k30");
+    expect(pinBefore?.stepIndex).toBe(0);
+
+    // Let the clock move: the sliding-dwell renewal is only observable after it.
+    await new Promise((r) => setTimeout(r, 20));
+
+    // 2. Same session, haiku walk, an image request: haiku[0] refuses the
+    //    images (media index 0), haiku[1] context-overflows → ROLE-JUMP into
+    //    the sonnet cascade, where this session's pin sits at index 0 — the
+    //    same index. Sonnet refused nothing here.
+    upstreamAnswer.h0 = () => vllmImageCap400();
+    upstreamAnswer.h1 = () => vllmContextOverflow400();
+    const r2 = await postMessage({
+      model: "claude-haiku-5",
+      session: "sess-k30",
+      contentBlocks: [...images(5), { type: "text", text: "what do these show?" }],
+    });
+    expect(r2.status).toBe(200);
+    expect(await responseText(r2)).toContain("ok-from-s0"); // the pinned sonnet step served
+
+    // Both skips of the haiku walk happened, then the jump — never haiku's last step.
+    expect(calls.h0).toBe(1);
+    expect(calls.h1).toBe(1);
+    expect(calls.h2 ?? 0).toBe(0);
+    expect(calls.s0).toBe(2);
+    expect(calls.hn ?? 0).toBe(0); // armed: no nominal detour on either role
+    expect(markerLog.some((l) => l.includes("[Failover] SKIP haiku[0] reason=media"))).toBe(true);
+    expect(markerLog.some((l) => l.includes("ROLE-JUMP sonnet") && l.includes("#681"))).toBe(true);
+    expect(noPinMarkers("haiku")).toBeGreaterThanOrEqual(1); // the haiku walk's own line is real
+
+    // The media index is haiku's: the sonnet phase must not inherit it. The
+    // state first (the sliding dwell), then the marker: each signal alone goes
+    // red without the clear (k6) — sonnet's pinned step would be "kept" without
+    // its renewal, under a line for a role that refused nothing.
+    const pinAfter = getSessionDwellPinForTests("sonnet", "sess-k30");
+    expect(pinAfter?.stepIndex).toBe(0);
+    expect(pinAfter!.until).toBeGreaterThan(pinBefore!.until);
+    expect(noPinMarkers("sonnet")).toBe(0);
   }, 30_000);
 });
 
