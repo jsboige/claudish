@@ -4423,8 +4423,12 @@ export class ComposedHandler implements ModelHandler {
               // non-ok answer, and the auth-retry path builds its own response
               // object. So that 401 is neither typed nor converted (#1963's
               // (A) does not apply) — stated in the doc's "Not covered", not
-              // hidden.
-              if (response.status === 401) {
+              // hidden. Nor is a 401 the provider raised about the MODEL — Zen
+              // Go's "Model <id> is not supported", the same case
+              // `isCredentialRejection` already excludes for `verdictHeaders`
+              // (#2019 review): marking it would turn the answer into #1405's
+              // 503 saying the seat's credential was refused, which is false.
+              if (response.status === 401 && isCredentialRejection(response.status, errorText)) {
                 markUpstreamAuthRefusal(c, terminalOut, this.provider.name);
               }
               // A provider-declared terminal 429 plus a 1302 body would be
