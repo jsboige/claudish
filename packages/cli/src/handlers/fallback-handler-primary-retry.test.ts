@@ -67,6 +67,12 @@
  *       that verdict: the resumed probe does not advance either (both arms);
  *   C8  the next hop a resumed probe announces is the one it really asks next.
  *
+ * Every candidate here answers that verdict AT ONCE. A real one does not: it
+ * enters the tier-1 recovery ladder first. The pins of THAT meeting — a
+ * candidate that holds, the mark that lets the probe through it and the
+ * request that is no probe and is still held — are in
+ * `fallback-handler-probe-ladder.test.ts` (L1–L6, G1–G5).
+ *
  * #1996 follow-ups — the pins that review asked for:
  *
  *   S1  sequential: preference on the 2nd, probe, the 1st and the 2nd both
@@ -854,13 +860,16 @@ describe("#1984 review — a first candidate that cannot be reached does not fai
         expect(first.calls).toBe(3);
         expect(second.calls).toBe(4);
 
-        // One countable line per probe, naming both candidates.
+        // One countable line per probe, naming both candidates, each ending
+        // with the tag the doc's grep counts (`budget-failover.md`).
         const resumed = spy.lines.filter((l) => l.includes("cannot be reached"));
         expect(resumed.length).toBe(2);
         for (const line of resumed) {
           expect(line).toContain("local");
           expect(line).toContain("glm");
           expect(line).toContain("resuming at");
+          expect(line).toContain("(#1984)");
+          expect(line).not.toContain("(#1982)");
         }
       } finally {
         spy.restore();

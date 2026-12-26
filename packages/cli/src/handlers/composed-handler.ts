@@ -198,6 +198,9 @@ import {
   getStatedContextLimit,
 } from "./shared/context-overflow.js";
 import { sniffDevinStreamHead } from "./shared/devin-stream-head-sniffer.js";
+// #1984 — the fifth `shouldSkipTier1` gate: an attempt its caller marked as
+// having somewhere else to go. v15-only; `step-skip.js` is port-synced.
+import { hasElectedAlternative } from "./shared/elected-alternative.js";
 // #108 first-useful-event watchdog — the CONFINEMENT of a mute-but-200
 // upstream. Ported back onto this base by #641 R1: the merge base carried
 // the wiring, and every main-forward sync since resolved this file as OURS,
@@ -1448,9 +1451,20 @@ export class ComposedHandler implements ModelHandler {
    * Should the retry ladder be skipped entirely, answering today's immediate
    * 400? Returns the REASON, or null to proceed.
    *
-   * FOUR GATES, AND DELIBERATELY NO FIFTH. Each is a fact available at this
-   * instant — a request header, configuration, the user's explicit give-up,
-   * and the clock.
+   * FIVE GATES, each a fact available at this instant: a request header (two
+   * values), configuration, the attempt's own standing, and the clock. The
+   * mark is the addition — the "fifth" this docstring used to refuse — and it
+   * is read in fourth position, before the budget.
+   *
+   * The mark is not a predicate on the ERROR. It is set by the route that
+   * owns the chain on THIS attempt before issuing it
+   * (`elected-alternative.ts`): the request already has somewhere else to go
+   * and is waiting for this answer to go there (#1984 — the #1982 probe). The
+   * ladder's promise is "hold this turn until the host answers"; for an
+   * attempt whose request continues elsewhere the moment the verdict is in,
+   * the hold only delays that continuation — measured: 225 s on the default
+   * ladder, for a verdict the route then resumed past in milliseconds. The
+   * mark is cleared before the route's next attempt, which keeps its ladder.
    *
    * There is NO special case for a refused loopback address, and that absence
    * is a decision rather than an omission. An earlier design skipped the ladder
@@ -1464,6 +1478,10 @@ export class ComposedHandler implements ModelHandler {
    * the host", and a general rule that carves out one address family stops
    * being general. A user who restarts their server mid-ladder gets their turn
    * back, exactly as a user whose VPN reconnects does.
+   *
+   * The mark does not reopen that question. It reads no address, no
+   * error code and no UI state: a client whose route STARTS at a stopped
+   * local server is unmarked, and enters the ladder as before.
    */
   private shouldSkipTier1(c: Context, deadlineAt: number): string | null {
     // Probes MUST fail fast. Every probe POSTs through this handler, so
@@ -1481,6 +1499,11 @@ export class ComposedHandler implements ModelHandler {
     // The CI / scripted-`-p` master switch. Off restores today's behaviour
     // everywhere, byte for byte.
     if (!resolveRecoveryEnabled()) return "recovery-disabled";
+    // #1984 — THIS attempt has an elected alternative, a fact its caller
+    // established before issuing it. Read before the budget: it holds
+    // whatever the clock says, and an attempt that was never going to enter
+    // the ladder must not be logged as starved of budget.
+    if (hasElectedAlternative(c)) return "elected-alternative";
     // Attempt 1 already spent the budget. A guard, not a hope.
     if (recoveryClock().now() + MIN_ATTEMPT_SLOT_MS > deadlineAt) return "no-budget";
     return null;

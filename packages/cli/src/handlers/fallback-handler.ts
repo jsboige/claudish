@@ -18,6 +18,10 @@ import { extractUpstreamStatus } from "./shared/anthropic-error.js";
 import { authVerdict } from "./shared/auth-failure.js";
 import { abortedResponse, callAborted } from "./shared/call-context.js";
 import { isClientGoneResponse } from "./shared/client-gone.js";
+import {
+  clearElectedAlternative,
+  markElectedAlternative,
+} from "./shared/elected-alternative.js";
 import { decideHopFailure } from "./shared/hop-decision.js";
 import { hasQuotaExhaustionWording } from "./shared/quota-exhaustion.js";
 import { isClaudishConnectionVerdict } from "./shared/recovery-marker.js";
@@ -124,12 +128,21 @@ export class FallbackHandler implements ModelHandler {
     // in the combined error so a diagnosis does not read "All 1 providers
     // failed" with no trace of the one that was merely full.
     const busySkipped: string[] = [];
+    // #1984 — candidates the probe judged UNREACHABLE and resumed past. Named
+    // in a combined answer for the same reason: the verdict is not pushed to
+    // `errors` (see the resume), so a probe that resumes and then fails would
+    // read "All 1 providers failed" with no trace of the first at all.
+    const unreachablePassed: string[] = [];
 
     try {
       for (let attempt = 0; attempt < this.candidates.length; attempt++) {
         const idx = order[attempt];
         const { name, handler, provider } = this.candidates[idx];
         const isLast = attempt === this.candidates.length - 1;
+        // #1984 — THE PROBE's attempt on the FIRST candidate, named once: the
+        // mark just below and the resume further down must read the same
+        // attempt.
+        const probingFirst = probing && idx === 0;
         // An internal call whose deadline passed (call-context.ts) never reaches
         // another hop. Never true for a request from Claude Code.
         if (callAborted(c)) return abortedResponse();
@@ -144,6 +157,17 @@ export class FallbackHandler implements ModelHandler {
         } else {
           markCascadeStepAttempt(c as unknown as object, outerBudget ?? 0);
         }
+
+        // #1984 — the probe's attempt on the first candidate has an ELECTED
+        // ALTERNATIVE: the preferred candidate, serving every other request of
+        // the period, at which this request resumes the moment the first one
+        // answers "cannot be reached" (below). ComposedHandler reads the mark
+        // and answers that verdict at once instead of holding the attempt in
+        // the tier-1 ladder (225 s at the default — `elected-alternative.ts`).
+        // Re-read every iteration, and this one attempt's alone: the resumed
+        // candidate, and every one after it, keep their own ladder.
+        if (probingFirst) markElectedAlternative(c as unknown as object);
+        else clearElectedAlternative(c as unknown as object);
 
         try {
           // If previous attempts failed, signal the winning handler to include fallback metadata
@@ -250,12 +274,18 @@ export class FallbackHandler implements ModelHandler {
           // this request has just judged. Nothing is pushed to `errors`: the
           // verdict is not folded into a combined answer
           // (`exhaustedChainStatus`); it is said once, here.
-          if (probing && idx === 0 && isClaudishConnectionVerdict(response.headers)) {
+          //
+          // It arrives at once: the attempt carried the elected-alternative
+          // mark (the loop head), so the tier-1 ladder let it through.
+          if (probingFirst && isClaudishConnectionVerdict(response.headers)) {
             const preferredName = this.candidates[prefAtStart]?.name ?? `#${prefAtStart}`;
+            // One countable line per probe resumed; the tag is what is grepped
+            // for (`docs/reference/budget-failover.md`).
             logStderr(
               `[Fallback] ${name} cannot be reached — resuming at ${preferredName}, ` +
-                "the preference stays (#1982)"
+                "the preference stays (#1984)"
             );
+            unreachablePassed.push(name);
             order = [
               idx,
               ...walkOrder(prefAtStart, this.candidates.length).filter((i) => i !== idx),
@@ -409,6 +439,11 @@ export class FallbackHandler implements ModelHandler {
       // route's step value — exactly the leak the cascade loop's own finally
       // exists to prevent.
       markCascadeStepAttempt(c as unknown as object, outerBudget ?? 0);
+      // #1984 — and take our mark off. A probe that is WON, or a request that
+      // returns from inside the marked attempt, leaves the loop with the mark
+      // still set; a later handler sharing this Context must not inherit an
+      // elected alternative of ours. No other route sets this mark.
+      clearElectedAlternative(c as unknown as object);
     }
 
     // The rejected credential was the only failure (a chain whose other hops
@@ -416,8 +451,17 @@ export class FallbackHandler implements ModelHandler {
     // message, status and verdict.
     if (firstRejection && errors.length === 1) return firstRejection.response;
 
-    // All providers failed
-    return this.formatCombinedError(c, errors, payload.model, firstRejection, busySkipped);
+    // All providers failed. A probe that resumed past an unreachable first
+    // candidate names it here: the verdict stays out of `errors`, where it
+    // would be read as a failure of the chain (`exhaustedChainStatus`).
+    return this.formatCombinedError(
+      c,
+      errors,
+      payload.model,
+      firstRejection,
+      busySkipped,
+      unreachablePassed
+    );
   }
 
   /**
@@ -440,11 +484,13 @@ export class FallbackHandler implements ModelHandler {
    * instead of paying, with every other request, a first candidate that is
    * full or hangs. What the probe's own outcome moves is its WIN: the first
    * candidate serving puts the preference back on the first. A probe the first
-   * candidate does not win leaves the preference where it is — a full first
-   * candidate (#1973) and an unreachable one (#1984) write nothing at all, and
-   * a first candidate that failed leaves the rest of the walk to move it, like
-   * any request's. Other requests keep moving the preference while a probe is
-   * in flight, and the win still wins over them (#1989 — see the success
+   * candidate does not win writes nothing ITSELF: a full first candidate
+   * (#1973) and an unreachable one (#1984) leave the preference where it is.
+   * What may move it after that is the rest of the walk, exactly as for any
+   * request — a first candidate that failed, or the preferred one an
+   * unreachable probe resumed at, hands the preference to whichever candidate
+   * then serves (C4). Other requests keep moving the preference while a probe
+   * is in flight, and the win still wins over them (#1989 — see the success
    * block).
    */
   private resolveStartIndex(): number {
@@ -467,13 +513,18 @@ export class FallbackHandler implements ModelHandler {
    * failures (a missing key, a model they do not carry) are not what the user
    * can fix, and the per-attempt list clips each message at 200 characters,
    * which cut the `claudish login …` line off.
+   *
+   * `busySkipped` and `unreachablePassed` are NAMED, never counted: neither is
+   * a failure of the chain, and neither may enter `errors` — the status is
+   * read off that array (`exhaustedChainStatus`).
    */
   private formatCombinedError(
     c: Context,
     errors: Array<{ provider: string; status: number; message: string }>,
     modelName?: string,
     firstRejection?: { name: string; body: string },
-    busySkipped: string[] = []
+    busySkipped: string[] = [],
+    unreachablePassed: string[] = []
   ): Response {
     const summary = errors
       .map(
@@ -485,13 +536,20 @@ export class FallbackHandler implements ModelHandler {
     const rejection = firstRejection
       ? ` First, ${firstRejection.name} rejected its credential: ${parseErrorMessage(redactForClient(firstRejection.body))}`
       : "";
+    const busyNote =
+      busySkipped.length > 0
+        ? ` (skipped busy: ${busySkipped.join(", ")} — no concurrency slot within the bound, #1973)`
+        : "";
+    const unreachableNote =
+      unreachablePassed.length > 0
+        ? ` (unreachable: ${unreachablePassed.join(", ")} — cannot be reached; the route resumed past it, #1984)`
+        : "";
 
     logStderr(
       `[Fallback] All ${errors.length} provider(s) failed for ${modelName || "model"}:\n${summary}` +
         (rejection ? `\n ${rejection.trim()}` : "") +
-        (busySkipped.length > 0
-          ? `\n  (skipped busy: ${busySkipped.join(", ")} — no concurrency slot within the bound, #1973)`
-          : "")
+        (busySkipped.length > 0 ? `\n ${busyNote}` : "") +
+        (unreachablePassed.length > 0 ? `\n ${unreachableNote}` : "")
     );
 
     return c.json(
@@ -500,7 +558,7 @@ export class FallbackHandler implements ModelHandler {
           type: "all_providers_failed",
           message: `All ${errors.length} providers failed for model '${modelName || "unknown"}'${rejection ? `.${rejection}` : ""}${
             busySkipped.length > 0 ? ` (skipped busy: ${busySkipped.join(", ")})` : ""
-          }`,
+          }${unreachableNote}`,
           attempts: errors.map((e) => ({
             provider: e.provider,
             status: e.status,
