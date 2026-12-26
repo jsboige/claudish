@@ -65,6 +65,32 @@ class BoardTests(unittest.TestCase):
         rows=[self.row(0,200000),self.row(1,20000,role='haiku'),self.row(2,201000)]
         self.assertEqual(b.condensations(rows)[2], [])
 
+    def test_same_role_side_bursts_leave_only_main_thread_requests(self):
+        contexts = [176000, 20767, 178000, 20755, 6975, 21864, 22962, 23800, 180000,
+                    22914, 23371, 23083, 7128, 22927, 181000]
+        rows = [self.row(i, c, role='haiku', provider='openai-codex') for i, c in enumerate(contexts)]
+        _, series, drops = b.condensations(rows)
+        self.assertEqual([c for _, c in series], [176000, 178000, 180000, 181000])
+        self.assertEqual(drops, [])
+        self.assertEqual(b.saturation(rows)['current'], 181000)
+
+    def test_true_condensation_survives_side_bursts(self):
+        contexts = [200000, 20000, 22000, 201000, 80000, 81000, 190000, 9000, 191000]
+        rows = [self.row(i, c) for i, c in enumerate(contexts)]
+        _, series, drops = b.condensations(rows)
+        self.assertEqual([c for _, c in series], [200000, 201000, 80000, 81000, 190000, 191000])
+        self.assertEqual([d[1:] for d in drops], [(201000, 80000)])
+
+    def test_low_condensation_without_return_is_not_discarded(self):
+        _, series, drops = b.condensations([self.row(i, c) for i, c in enumerate([200000, 20000, 22000, 25000])])
+        self.assertEqual([c for _, c in series], [200000, 20000, 22000, 25000])
+        self.assertEqual([d[1:] for d in drops], [(200000, 20000)])
+
+    def test_a_low_condensation_that_grows_again_step_by_step_is_still_counted(self):
+        # the thread climbs back, but not to where it was: that is work after a condensation, not a side request
+        _, _, drops = b.condensations([self.row(i, c) for i, c in enumerate([200000, 20000, 60000, 110000, 150000])])
+        self.assertEqual([d[1:] for d in drops], [(200000, 20000)])
+
     def test_another_provider_counting_the_same_thread_is_not_a_condensation(self):
         # #1942: e00e0c09 on 23/12, GLM and Kimi in turn on one conversation; 18 condensations read, 2 real ones
         drops = lambda *steps: [d[1:] for d in b.condensations([self.row(i,c,provider=p) for i,(p,c) in enumerate(steps)])[2]]

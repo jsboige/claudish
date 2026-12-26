@@ -294,9 +294,32 @@ def condensations(rows):
     # The thread goes on when the user changes its model; a small side call on another role is not the thread.
     thread = {r[1] for r in main if r[2] >= 100000} or {role}
     kept = [(t, context, provider) for t, r, context, provider in sorted(main, key=lambda r:r[0]) if r in thread]
+    kept = without_side_bursts(kept)
     drops = [(cur[0], prev[1], cur[1]) for i, (prev, cur) in enumerate(zip(kept, kept[1:]), 1)
              if prev[1] >= 100000 and 5000 <= cur[1] <= .8 * prev[1] and not recounted(kept, i)]
     return role, [(t, context) for t, context, _ in kept], drops
+
+
+def without_side_bursts(kept):
+    """Remove a short low-context burst only when the next request restores the high context.
+
+    Across the 20-26/12 ledger, bursts of at most 30 requests of at most 30k followed by a
+    return to at least 90% of a 100k+ context excluded 12 false falls; a low context that
+    remains low is retained. An unfinished burst cannot be classified until the return.
+    """
+    result = []
+    i = 0
+    while i < len(kept):
+        if result and result[-1][1] >= 100000 and kept[i][1] <= 30000:
+            j = i
+            while j < len(kept) and kept[j][1] <= 30000 and j - i < 30:
+                j += 1
+            if j < len(kept) and kept[j][1] >= .9 * result[-1][1]:
+                i = j
+                continue
+        result.append(kept[i])
+        i += 1
+    return result
 
 
 def recounted(kept, i):

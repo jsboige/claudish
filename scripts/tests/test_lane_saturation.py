@@ -172,6 +172,15 @@ class Reading(Base):
             self.assertEqual(self.read(condensing(2))['sessions'], [])
         rule.assert_called_once()
 
+    def test_same_role_side_bursts_do_not_create_a_loop(self):
+        contexts = [176000, 21000, 178000, 22000, 7000, 24000, 180000,
+                    23000, 7000, 24000, 181000, 22000, 25000, 182000]
+        lines = [line(60-i, c, role='haiku', provider='openai-codex') for i, c in enumerate(contexts)]
+        self.write(lines)
+        s.catch_up(self.db, self.ledger, NOW)
+        result, _ = s.read_session(self.db, 'm1', 'aaaaaaaa', (NOW-dt.timedelta(hours=3)).timestamp(), NOW.timestamp())
+        self.assertEqual((result['condensations'], result['context'], result['loop']), (0, 182000, None))
+
     def test_a_change_of_provider_is_told_from_a_condensation(self):
         kimi = {'provider': 'kimi-coding', 'model_served': 'k3.1-pro'}
         one = self.only([line(60, 200000), line(50, 150000, **kimi), line(40, 202000), line(30, 152000, **kimi), line(20, 204000)])
