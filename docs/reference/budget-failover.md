@@ -1688,9 +1688,13 @@ success block:
   the stored preference stays where it is and the period restarts at the take,
   so a request arriving while the probe is in flight starts at the preferred
   candidate instead of paying, with every other request, a first candidate that
-  is full or hangs. Only the probe's own outcome moves the preference — the
-  first candidate serving puts it back on the first; a full first candidate
-  (#1973) leaves it as it was for the restarted period.
+  is full or hangs. What the probe's own outcome moves is its WIN: the first
+  candidate serving puts the preference back on the first. A probe the first
+  candidate does not win leaves the preference where it is BY THAT OUTCOME —
+  a full first candidate (#1973) leaves it for the restarted period, and a
+  first candidate that FAILED leaves the rest of the walk to move it, like
+  any request's. Other requests keep moving the preference while a probe is
+  in flight, and the win still wins over them (#1989, next).
 - **#1989 — the preference is a compare-and-set.** A success writes the
   preference only while the request still holds the preference it found on
   arrival. A request already in flight when the probe was won — one that
@@ -1711,5 +1715,8 @@ Pins: `packages/cli/src/handlers/fallback-handler-busy-advance.test.ts`
 (P1–P6, R1/R2/P5, F1–F3 = the outer bound left in place) and
 `packages/cli/src/handlers/fallback-handler-primary-retry.test.ts` (pins 1–5,
 X1 = the cross of both grains, X2 = one probe per period, X3/X4 = an in-flight
-request does not undo the return, X5 = the probe's win wins — #1989).
+request does not undo the return, X5 = the probe's win wins — #1989;
+S1/N1/N2 = the sequential move, the refused write that re-anchors nothing and
+the busy advance read before the first-candidate exception — the follow-ups
+of the #1996 review).
 
