@@ -36,6 +36,7 @@ import { compressUpstreamRequestBody } from "./shared/upstream-compression.js";
 import { transformOpenAIToClaude } from "../transform.js";
 import { filterIdentity } from "./shared/openai-compat.js";
 import { stripReasoningContent } from "./shared/format/openai-messages.js";
+import { toolReferencesAsText } from "./shared/format/tool-reference-text.js";
 import { countReplayedReasoningItems } from "../adapters/codex-api-format.js";
 import { resolveInlineSystemMessages } from "./shared/format/inline-system.js";
 import {
@@ -823,7 +824,16 @@ export class ComposedHandler implements ModelHandler {
     // assistant message — see openai-messages.ts. This mirrors the thinking-strip
     // gate just above: same capability, opposite direction.
     const reasoningRoundtrip = !!this.modelAdapter?.preserveThinkingInHistory?.();
-    const messages = adapter.convertMessages(claudeRequest, filterIdentity, reasoningRoundtrip);
+    const declaredTools = new Set<string>(
+      (Array.isArray(claudeRequest.tools) ? claudeRequest.tools : [])
+        .map((tool: any) => tool?.name)
+        .filter((name: unknown): name is string => typeof name === "string")
+    );
+    const requestForConversion = {
+      ...claudeRequest,
+      messages: toolReferencesAsText(claudeRequest.messages || [], declaredTools),
+    };
+    const messages = adapter.convertMessages(requestForConversion, filterIdentity, reasoningRoundtrip);
     // #1877 — old-reasoning trim: on the OpenAI wire a listed model gets the
     // reasoning of every earlier turn back on every request. Past a share of
     // the window it is left out, in steps, never inside the current tool
