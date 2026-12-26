@@ -601,13 +601,12 @@ describe("#1840 — the header channel carries the notice on EVERY substituted s
 // channel needs no session, but its fallback is keyed on the ABSENCE of one and
 // nothing else (review of #1522, non-blocking finding 1).
 //
-// One of main's four tests differs by more than its wording. Main's "NAMED
-// session: no fallback header on the second response" pinned the
-// one-notice-per-step dedup ON THE HEADER CHANNEL; on this line #1840 moved
-// that dedup to the in-content banner alone, so a named session's streamed
-// response carries the header on EVERY response — a walk like an armed
-// cascade — and the test reads the reverse. The tests after main's four pin
-// what that composition adds here.
+// Main's four tests are here under main's EXACT titles (#1911: the port ledger
+// reads a pin by its title). Its second one moved with #1840 on both lines: a
+// named session is announced on the header on every response — the per-step
+// dedup belongs to the in-content banner alone — and it pins that here too.
+// The tests after main's four pin what this line's composition adds (#1875's
+// opt-in, the recovery banner, the walk's depth namespace).
 describe("#1515 — a walk-served record on each ingress", () => {
   const WALK_REC: ServedStepRecord = {
     role: "sonnet",
@@ -686,7 +685,7 @@ describe("#1515 — a walk-served record on each ingress", () => {
     expect(isFailoverActive("sonnet")).toBe(false);
   });
 
-  it("OpenAI ingress, NAMED session (#1840 on this line): the header rides EVERY streamed response — the walk text, each time", async () => {
+  it("OpenAI ingress, NAMED session: the walk header rides EVERY response (#1840)", async () => {
     reset();
     const first = await applyFailoverNotices(
       stream(),
