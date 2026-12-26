@@ -642,7 +642,9 @@ describe("#1634 relay seat: an EXPLICIT known-provider spec with no credential i
     expect(keyed.status).toBe(400);
     expect(keyed.headers.get("retry-after")).toBeNull();
     expect(keyed.raw?.error?.type).toBe("invalid_request_error");
-    expect(keyed.raw?.error?.message).toContain("Set ZAI_API_KEY (env, config, or 1Password import).");
+    expect(keyed.raw?.error?.message).toContain(
+      "Set ZAI_API_KEY (env, config, or 1Password import)."
+    );
 
     const registryOnly = await ask(port, REGISTRY_ONLY);
     expect(registryOnly.status).toBe(400);
