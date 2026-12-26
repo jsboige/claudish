@@ -830,6 +830,79 @@ On this base (`replatform/v15`, port of 26/12): the route's catch redacts the ro
 `redactForClient` before it reaches the client, so the 503's message takes the same pass — never a
 second, unredacted door for the same text.
 
+### The hop that refuses the seat's OWN credential joins the class (#1963, ported 26/12)
+
+The #1405/#1634 gate fires only while the seat has **no** credential for the route. A credential
+that is present but **dead** keeps the route open and fails one request later, one wire further out.
+Measured on ai-01, 23/12 21:30Z: during a 64.8 s AUTONOMOUS episode (`forward-connect`), a bare
+`gpt-6-luna` resolved through the `gpt-*` chain to its only credentialed hop (OpenRouter — the
+seat's own key, refused by its issuer), and the caller received the issuer's own `401
+{"error":{"message":"User not found.","code":401}}` — a sentence that reads as *the caller's* key
+being unknown, on a turn retried for over a minute. #1405's refusal never fired: the seat held a
+credential, it was dead.
+
+On a seat where `options.relay?.upstream` is set, a hop answer that is a refusal of the credential
+this proxy presented is answered by **the same #1405 wire** — 503 `overloaded_error` +
+`retry-after: 30`, `isQuotaExhaustion` false — naming the model, why the seat answered locally,
+and the hop that refused. Three properties make it safe:
+
+- **The discriminator is TYPED, never a status and never prose.** A bare status cannot separate the
+  three 401s a proxy can hold: an upstream hop's refusal (this class), the seat's OWN 401 to a keyless
+  client (#412 — terminal, must reach that client unchanged), and the **hub's** 401 passed through on
+  a NOMINAL forward (a fact about the hub's credential; the hub owns it). Only the first is marked,
+  at the single site that builds the terminal envelope of an upstream error in `ComposedHandler`:
+  **`x-claudish-upstream-auth: refused`** (exact value, the #1213 convention), plus the hop name held
+  in-process per request (a WeakMap on the Context). The conversion gate reads **both** the typed
+  marker and the local-answer mark below, so a plain seat keeps its answer verbatim — it merely
+  *gains* the header, which is how a caller can now tell "my key was refused" from "the proxy's key
+  was refused". Rebuilt responses carry the marker across explicitly (`carryUpstreamAuthRefusal` —
+  a rebuild loses response identity while keeping headers, #1142's `withBudgetRelease`).
+  **On this base**, a hop's 401 is remapped to the terminal 400 `invalid_request_error` envelope
+  before it leaves `ComposedHandler` (`isTerminalError(401)` → `terminalOut`), so the marker rides
+  that 400 and the predicate's status conjunct names 400 here; main keeps the hop's 401.
+- **The wording carries no issuer sentence and no quota vocabulary.** `relayLocalAuthRefusalMessage`
+  shares #1405's mode sentences verbatim (`relay-local-answer.ts` is the single table), adds the hop
+  in the seat's own routing spelling, and never repeats "User not found." — the issuer's sentence
+  stays in the hop's own log line and the route's journal line
+  `[Route] relay local auth refusal -> 503 for "<model>" (<mode>): local hop <hop> answered HTTP 401
+  to this seat's credential`.
+- **The kill switch is #1405's own** — `CLAUDISH_RELAY_LOCAL_REFUSAL_503` governs both classes; with
+  `0` the terminal envelope passes through, still typed by the marker. A non-401 upstream error
+  (403, 429…) is never converted: a 403 about scope is not a credential the hub could replace.
+
+v15 has no usage ledger (#1697 is main-only): the durable trace here is the route's journal line
+and the hop's own `Error [OpenRouter]: HTTP 401` line.
+
+**An error answer of the local serving pipeline names its route (#1963 B).** An answer the seat
+produced itself after the routing decision carries **`x-claudish-relay-local: autonomous |
+forward-fell-through | loop-back`** — one vocabulary shared with the #1405 message, so a header and
+a sentence never disagree. Only answers with status ≥ 400: a healthy locally-served 200 is NOT
+labelled, deliberately — that label would mean rebuilding a live SSE stream on the path that runs
+while the hub is down. The mark is set right after the relay branch decides not to forward, and the
+label is applied by a route middleware (`labelRelayLocalErrorAnswer`, on both ingresses: Hono — a
+middleware must assign `c.res`, not return a response, when the route has already finalised). A
+forward that the hub answered — including the hub's own 401 — carries no label.
+
+Stated coverage: answers returned **before** the routing decision carry no label (the bad-JSON
+400, the drain-freeze 503 and the lane-stop refusal return above the relay branch). On `/v1/messages`
+this base has no `missing required field: model` guard above the branch (#1422 is main-only), so
+there is no in-guard label to carry; on `/v1/chat/completions` that guard sits after the branch and
+the mark, so the middleware labels it with the stored mode.
+
+**The mode is the one DECIDED AT ROUTING, not the relay state at the answer (review 24/12).** The
+route reads `relay.alive` once, before its relay branch, and stores the resulting mode with the mark
+(`markRelayLocalAnswer(c, mode)`); the label, the #1405 sentence and the #1963 (A) conversion all
+read that stored mode. Reading the liveness later names a route the request did not take: a request
+routed while AUTONOMOUS whose local serve outlasts the hub's recovery was labelled
+`forward-fell-through`, i.e. a forward that never happened. The mirror case: the forward that fails
+and *is* the failure that flips the seat — the route was a fall-through.
+
+Not covered, stated: the native lane's own 401s (#296 is a 403, the OAuth-refresh 401 is built
+elsewhere) are not marked; the marker is per-process, so it does not survive a hub hop — exactly
+what the NOMINAL-forward rule needs; a 403 is terminal on this base too and leaves as the 400
+remap, still unmarked; and when two credentialed hops both answer 401, the fallback handler returns
+its own terminal envelope (built without the upstream-auth marker), so (A) does not apply there.
+
 
 ---
 
