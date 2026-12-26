@@ -17,6 +17,11 @@
  * #1631's `(c2)` above was the pre-#1631 pin ("dropped by the reset") and now
  * reads as `main`'s: the record is KEPT and the ladder climbs.
  *
+ * The #1911 arming lot brings `main`'s arming family test-only, under its exact
+ * titles: cascade parsing, inert by default, arming, the machine-scoped arm,
+ * arm expiry and its TTL hysteresis, #91's grace, #275's bucket walls. What
+ * `main` has there and this file does not is marked where `main` has it.
+ *
  * Lot C of the same port (#641) adds the #1515 section (`main`'s c2c3a75bc):
  * its eleven tests are `main`'s by name, and its last three pin what this
  * line adds on top — the composition with #1840's header channel.
@@ -32,14 +37,19 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import {
   type FailoverStep,
+  NATIVE_BUCKET,
   aliasOnlyExplicitPin,
+  appendFailoverNoticeToMessage,
   armFailover,
   buildFailoverNotice,
   buildWalkNoticeText,
+  burstRetryAfterMs,
   classifyNominalBucket,
   consumeStreamNotice,
   earliestWalledReprobeAt,
   ensureFailoverRulesLoaded,
+  getActiveFailovers,
+  getArmGraceMs,
   getFailoverRule,
   getSessionDwellPinForTests,
   initFailover,
@@ -56,6 +66,7 @@ import {
   onNominalRefusal,
   onNominalSuccess,
   parseResetAtFromBody,
+  providerBucketOf,
   recordServedStepForNotices,
   resetAllStepFailures,
   resetFailoverForTests,
@@ -85,11 +96,32 @@ function captureStderr(body: () => void): string[] {
   return writes;
 }
 
+// 1-step config (backward-compatible: no ">" separator).
+const OPUS_TO_QWEN = {
+  CLAUDISH_FAILOVER_OPUS: "qwen-token-plan@qwen3.8-max",
+  CLAUDISH_FAILOVER_OPUS_LABEL: "Qwen 3.8 Max",
+  CLAUDISH_FAILOVER_OPUS_DIRECTION: "degraded",
+  CLAUDISH_FAILOVER_OPUS_NOTE: "Extended thinking is disabled on this target.",
+} as NodeJS.ProcessEnv;
+
 // 3-step cascade: Opus → Qwen 3.8 → GLM-5.2 → DeepSeek PAYG.
 const OPUS_CASCADE = {
   CLAUDISH_FAILOVER_OPUS: "qwen-token-plan@qwen3.8-max>gc@glm-5.2>deepseek@deepseek-payg",
   CLAUDISH_FAILOVER_OPUS_LABEL: "Qwen 3.8 Max>GLM-5.2>DeepSeek PAYG",
   CLAUDISH_FAILOVER_OPUS_DIRECTION: "degraded>degraded>improved",
+} as NodeJS.ProcessEnv;
+
+const HAIKU_TO_DEEPSEEK = {
+  CLAUDISH_FAILOVER_HAIKU: "deepseek@deepseek-v4-flash",
+  CLAUDISH_FAILOVER_HAIKU_LABEL: "DeepSeek v4 Flash",
+  CLAUDISH_FAILOVER_HAIKU_DIRECTION: "improved",
+} as NodeJS.ProcessEnv;
+
+const FABLE_CASCADE = {
+  CLAUDISH_FAILOVER_FABLE: "cx@gpt-6-astra>ds@deepseek-v4-flash-vision-exp",
+  CLAUDISH_FAILOVER_FABLE_LABEL: "GPT-6 Astra>DeepSeek vision PAYG",
+  CLAUDISH_FAILOVER_FABLE_DIRECTION: "lateral>degraded",
+  CLAUDISH_FAILOVER_FABLE_NOTE: "Equivalent coding lane>Emergency PAYG lane",
 } as NodeJS.ProcessEnv;
 
 beforeEach(() => resetFailoverForTests());
@@ -130,6 +162,317 @@ describe("_NOTE is positional — a hole keeps its step", () => {
 
   it("extra entries past the last step are ignored", () => {
     expect(notesOf("a>b>c>d")).toEqual(["a", "b", "c"]);
+  });
+});
+
+// ── #1911, the arming lot: `main`'s arming family, under its exact titles ────
+// Ported from `main`'s `fork/failover.test.ts` test-only (#1911). Every line
+// below is `main`'s, reflowed by this branch's formatter; a line that says NOT
+// brought marks what is not here.
+
+describe("failover — inert by default", () => {
+  it("does nothing at all with an empty environment", () => {
+    initFailover({} as NodeJS.ProcessEnv);
+    expect(isFailoverActive("opus")).toBe(false);
+    expect(isFailoverActive("sonnet")).toBe(false);
+    expect(isFailoverActive("haiku")).toBe(false);
+    expect(isFailoverActive("fable")).toBe(false);
+    expect(getActiveFailovers()).toEqual([]);
+    expect(buildFailoverNotice()).toBeNull();
+  });
+
+  it("adds zero bytes to a condensation when nothing is armed", () => {
+    initFailover({} as NodeJS.ProcessEnv);
+    const msg = { content: [{ type: "text", text: "Summary of the session." }] };
+    appendFailoverNoticeToMessage(msg);
+    expect(msg.content[0].text).toBe("Summary of the session.");
+  });
+
+  it("configuring a target without arming it changes no routing", () => {
+    initFailover({ ...OPUS_TO_QWEN });
+    expect(getFailoverRule("opus")?.steps[0].target).toBe("qwen-token-plan@qwen3.8-max");
+    expect(isFailoverActive("opus")).toBe(false);
+    expect(buildFailoverNotice()).toBeNull();
+  });
+});
+
+// ── Cascade parsing ────────────────────────────────────────────────────────────
+
+describe("cascade parsing", () => {
+  it("parses a 1-step config (no '>') into a single step", () => {
+    initFailover({ ...OPUS_TO_QWEN });
+    const rule = getFailoverRule("opus")!;
+    expect(rule.steps).toHaveLength(1);
+    expect(rule.steps[0]).toMatchObject({
+      target: "qwen-token-plan@qwen3.8-max",
+      label: "Qwen 3.8 Max",
+      direction: "degraded",
+      note: "Extended thinking is disabled on this target.",
+    });
+  });
+
+  it("parses a 3-step cascade and aligns labels/directions", () => {
+    initFailover({ ...OPUS_CASCADE });
+    const rule = getFailoverRule("opus")!;
+    expect(rule.steps.map((s) => s.target)).toEqual([
+      "qwen-token-plan@qwen3.8-max",
+      "gc@glm-5.2",
+      "deepseek@deepseek-payg",
+    ]);
+    expect(rule.steps.map((s) => s.label)).toEqual(["Qwen 3.8 Max", "GLM-5.2", "DeepSeek PAYG"]);
+    expect(rule.steps.map((s) => s.direction)).toEqual(["degraded", "degraded", "improved"]);
+  });
+
+  it("parses and aligns a Fable cascade", () => {
+    initFailover({ ...FABLE_CASCADE });
+    const rule = getFailoverRule("fable")!;
+    expect(rule.steps).toEqual([
+      {
+        target: "cx@gpt-6-astra",
+        label: "GPT-6 Astra",
+        direction: "lateral",
+        note: "Equivalent coding lane",
+        resetAt: undefined,
+      },
+      {
+        target: "ds@deepseek-v4-flash-vision-exp",
+        label: "DeepSeek vision PAYG",
+        direction: "degraded",
+        note: "Emergency PAYG lane",
+        resetAt: undefined,
+      },
+    ]);
+  });
+
+  it("defaults a missing label to the target string", () => {
+    initFailover({
+      // `_NOTE is positional — a hole keeps its step`, nested here on `main`, is
+      // already on this branch (top-level, above) under its five `main` titles.
+      CLAUDISH_FAILOVER_SONNET: "ds@deepseek-v4-pro",
+      CLAUDISH_FAILOVER_ACTIVE: "sonnet",
+    });
+    expect(getFailoverRule("sonnet")?.steps[0].label).toBe("ds@deepseek-v4-pro");
+    // direction defaults to degraded (never flatter).
+    expect(getFailoverRule("sonnet")?.steps[0].direction).toBe("degraded");
+  });
+
+  it("pads mismatched label count with defaults rather than mis-routing", () => {
+    initFailover({
+      CLAUDISH_FAILOVER_OPUS: "a@one>b@two>c@three",
+      CLAUDISH_FAILOVER_OPUS_LABEL: "Only One Label",
+      CLAUDISH_FAILOVER_ACTIVE: "opus",
+    });
+    const steps = getFailoverRule("opus")!.steps;
+    expect(steps[0].label).toBe("Only One Label");
+    expect(steps[1].label).toBe("b@two"); // fell back to target
+    expect(steps[2].label).toBe("c@three");
+  });
+});
+
+// ── Manual + automatic arming ──────────────────────────────────────────────────
+
+describe("failover — arming", () => {
+  it("arms the roles named in CLAUDISH_FAILOVER_ACTIVE", () => {
+    initFailover({
+      ...OPUS_TO_QWEN,
+      ...HAIKU_TO_DEEPSEEK,
+      CLAUDISH_FAILOVER_ACTIVE: "opus,haiku",
+    });
+    expect(isFailoverActive("opus")).toBe(true);
+    expect(isFailoverActive("haiku")).toBe(true);
+    expect(isFailoverActive("sonnet")).toBe(false);
+    expect(getActiveFailovers().map((a) => a.role)).toEqual(["opus", "haiku"]);
+    // Resolved step is step 0 for each armed role.
+    expect(getActiveFailovers().map((a) => a.stepIndex)).toEqual([0, 0]);
+  });
+
+  it("arms Fable and advances through its cascade", () => {
+    initFailover({ ...FABLE_CASCADE, CLAUDISH_FAILOVER_ACTIVE: "fable" });
+    expect(isFailoverActive("fable")).toBe(true);
+    expect(resolveFailoverTarget("fable").step?.target).toBe("cx@gpt-6-astra");
+    expect(buildFailoverNotice("fable")).toContain("GPT-6 Astra");
+
+    markStepFailed("fable", 0, "Astra quota wall");
+    expect(resolveFailoverTarget("fable").step?.target).toBe("ds@deepseek-v4-flash-vision-exp");
+    expect(consumeStreamNotice("fable", "fable-session")).toContain("2nd fallback");
+  });
+
+  it("auto-arms Fable and reports recovery after the nominal returns", () => {
+    const realNow = Date.now;
+    let clock = 1_000_000;
+    Date.now = () => clock;
+    try {
+      initFailover({ ...FABLE_CASCADE, CLAUDISH_FAILOVER_AUTO: "1" });
+      expect(armFailover("fable", "HTTP 402")).toBe(true);
+      expect(isFailoverActive("fable")).toBe(true);
+      clock += 11 * 60 * 1000;
+      expect(isFailoverActive("fable")).toBe(false);
+      onNominalSuccess("fable");
+      expect(isRecovering("fable")).toBe(true);
+      expect(consumeStreamNotice("fable", "fable-recovery")).toContain("back on the nominal Fable");
+    } finally {
+      Date.now = realNow;
+    }
+  });
+
+  it("does not arm a role whose target is unconfigured", () => {
+    initFailover({ CLAUDISH_FAILOVER_ACTIVE: "opus" });
+    expect(isFailoverActive("opus")).toBe(false);
+    expect(buildFailoverNotice()).toBeNull();
+  });
+
+  it("tolerates junk in the active list without arming anything unintended", () => {
+    initFailover({ ...OPUS_TO_QWEN, CLAUDISH_FAILOVER_ACTIVE: "opus, bogus ,, " });
+    expect(isFailoverActive("opus")).toBe(true);
+    expect(getActiveFailovers()).toHaveLength(1);
+  });
+
+  it("treats 'none' as off", () => {
+    initFailover({ ...OPUS_TO_QWEN, CLAUDISH_FAILOVER_ACTIVE: "none" });
+    expect(isFailoverActive("opus")).toBe(false);
+  });
+
+  it("refuses to auto-arm unless CLAUDISH_FAILOVER_AUTO is set", () => {
+    initFailover({ ...OPUS_TO_QWEN });
+    expect(armFailover("opus", "HTTP 429")).toBe(false);
+    expect(isFailoverActive("opus")).toBe(false);
+  });
+
+  it("arms once, and reports the transition only once", () => {
+    initFailover({ ...OPUS_TO_QWEN, CLAUDISH_FAILOVER_AUTO: "1" });
+    expect(armFailover("opus", "HTTP 429 weekly limit")).toBe(true);
+    expect(armFailover("opus", "HTTP 429 weekly limit")).toBe(false);
+  });
+
+  it("cannot auto-arm a role with no configured cascade", () => {
+    initFailover({ CLAUDISH_FAILOVER_AUTO: "1" });
+    expect(armFailover("sonnet", "HTTP 402")).toBe(false);
+  });
+});
+
+// ── Machine-scoped config arm (`role@machine`) ─────────────────────────────────
+//
+// The operator diverts ONE machine's role to its cascade (a calibration load
+// on our own vLLM from one machine) without moving any other machine: the
+// role-wide form diverts every machine of the fleet.
+
+describe("failover — machine-scoped config arm (role@machine)", () => {
+  const HAIKU_LOCAL = {
+    CLAUDISH_FAILOVER_HAIKU: "vllm-myia@qwen3.6-35b-a3b>role:sonnet",
+    CLAUDISH_FAILOVER_HAIKU_LABEL: "Swift local>Sonnet role",
+    CLAUDISH_FAILOVER_HAIKU_DIRECTION: "degraded>improved",
+    CLAUDISH_FAILOVER_HAIKU_NOTE: "A much smaller model than the nominal.>",
+    CLAUDISH_FAILOVER_SONNET: "mistral@glm-5.3",
+  } as NodeJS.ProcessEnv;
+
+  it("arms the role for that machine's bucket only — never role-wide", () => {
+    initFailover({ ...HAIKU_LOCAL, CLAUDISH_FAILOVER_ACTIVE: "haiku@myia-po-2027" });
+    const mine = machineArmBucket("haiku", "myia-po-2027");
+    expect(mine).toBe("machine:myia-po-2027");
+    expect(isFailoverActive("haiku", mine)).toBe(true);
+    expect(resolveFailoverTarget("haiku", mine).step?.target).toBe("vllm-myia@qwen3.6-35b-a3b");
+    // Every other reading of the role stays nominal.
+    expect(isFailoverActive("haiku")).toBe(false);
+    expect(isFailoverActive("haiku", "minimax-coding")).toBe(false);
+    expect(machineArmBucket("haiku", "myia-po-2025")).toBeUndefined();
+    expect(machineArmBucket("haiku", null)).toBeUndefined();
+    expect(machineArmBucket("sonnet", "myia-po-2027")).toBeUndefined();
+    expect(getActiveFailovers()).toEqual([]); // role-less notices never announce it
+  });
+
+  it("matches the machine header case-insensitively", () => {
+    initFailover({ ...HAIKU_LOCAL, CLAUDISH_FAILOVER_ACTIVE: "haiku@MYIA-PO-2027" });
+    expect(machineArmBucket("haiku", " Myia-Po-2027 ")).toBe("machine:myia-po-2027");
+  });
+
+  it("coexists with role-wide arms and ignores an empty machine or an unconfigured role", () => {
+    initFailover({
+      ...HAIKU_LOCAL,
+      ...OPUS_TO_QWEN,
+      CLAUDISH_FAILOVER_ACTIVE: "opus, haiku@m1 haiku@m2, haiku@, fable@m1",
+    });
+    expect(isFailoverActive("opus")).toBe(true);
+    expect(machineArmBucket("haiku", "m1")).toBe("machine:m1");
+    expect(machineArmBucket("haiku", "m2")).toBe("machine:m2");
+    expect(isFailoverActive("haiku")).toBe(false); // `haiku@` is not a role-wide arm
+    expect(machineArmBucket("fable", "m1")).toBeUndefined(); // no fable cascade
+  });
+
+  it("the session notice states the operator routing (not an exhaustion) and carries the step note", () => {
+    initFailover({ ...HAIKU_LOCAL, CLAUDISH_FAILOVER_ACTIVE: "haiku@myia-po-2027" });
+    const text = consumeStreamNotice(
+      "haiku",
+      "s-po2027",
+      machineArmBucket("haiku", "myia-po-2027")
+    )!;
+    expect(text).toContain("Swift local");
+    expect(text).toContain(
+      "the operator routes the Haiku role of myia-po-2027 away from its nominal model"
+    );
+    expect(text).not.toContain("temporarily exhausted");
+    expect(text).toContain("A much smaller model than the nominal.");
+    // Other machines' sessions get nothing.
+    expect(consumeStreamNotice("haiku", "s-other", "minimax-coding")).toBeNull();
+  });
+
+  it("a real wall still reads as an exhaustion (wording unchanged off the config arm)", () => {
+    initFailover({ ...HAIKU_LOCAL, CLAUDISH_FAILOVER_AUTO: "1" });
+    armFailover("haiku", "HTTP 402", "minimax-coding");
+    const text = consumeStreamNotice("haiku", "s-wall", "minimax-coding")!;
+    expect(text).toContain("because the nominal Haiku model temporarily exhausted");
+  });
+
+  // ── #552 review, non-blocking pins ──
+
+  // `main` declares a local `captureStderr` here; this file's module-level one
+  // (same signature) serves these two titles instead.
+  it("N: the startup banner names the live machine arm and its step", () => {
+    const lines = captureStderr(() =>
+      initFailover({ ...HAIKU_LOCAL, CLAUDISH_FAILOVER_ACTIVE: "haiku@myia-po-2027" })
+    );
+    const banner = lines.filter((l) => l.includes("[Failover] configured="));
+    expect(banner.length).toBe(1);
+    expect(banner[0]).toContain("haiku@myia-po-2027→Swift local");
+  });
+
+  it("T: a re-init without the arm drops the machine arm", () => {
+    initFailover({ ...HAIKU_LOCAL, CLAUDISH_FAILOVER_ACTIVE: "haiku@myia-po-2027" });
+    expect(machineArmBucket("haiku", "myia-po-2027")).toBe("machine:myia-po-2027");
+    initFailover({ ...HAIKU_LOCAL });
+    expect(machineArmBucket("haiku", "myia-po-2027")).toBeUndefined();
+  });
+
+  it("U: resetFailoverForTests() drops the machine arm", () => {
+    initFailover({ ...HAIKU_LOCAL, CLAUDISH_FAILOVER_ACTIVE: "haiku@myia-po-2027" });
+    resetFailoverForTests();
+    expect(machineArmBucket("haiku", "myia-po-2027")).toBeUndefined();
+  });
+
+  it("W: the step note appears exactly once in the session notice", () => {
+    initFailover({ ...HAIKU_LOCAL, CLAUDISH_FAILOVER_ACTIVE: "haiku@myia-po-2027" });
+    const text = consumeStreamNotice("haiku", "s-note", machineArmBucket("haiku", "myia-po-2027"))!;
+    expect(text.split("A much smaller model than the nominal.").length - 1).toBe(1);
+  });
+
+  it("the role-wide config arm reads as operator routing, with no machine named", () => {
+    initFailover({ ...HAIKU_LOCAL, CLAUDISH_FAILOVER_ACTIVE: "haiku" });
+    const text = consumeStreamNotice("haiku", "s-rolewide", "minimax-coding")!;
+    expect(text).toContain(
+      "because the operator routes the Haiku role away from its nominal model"
+    );
+    expect(text).not.toContain("temporarily exhausted");
+  });
+
+  it("a second @ in the machine is ignored with a log, never armed", () => {
+    const lines = captureStderr(() =>
+      initFailover({ ...HAIKU_LOCAL, CLAUDISH_FAILOVER_ACTIVE: "haiku@m1@m2, haiku@myia-po-2027@" })
+    );
+    expect(lines.filter((l) => l.includes("Ignoring malformed machine")).length).toBe(2);
+    expect(machineArmBucket("haiku", "m1@m2")).toBeUndefined();
+    expect(machineArmBucket("haiku", "m1")).toBeUndefined();
+    expect(machineArmBucket("haiku", "myia-po-2027@")).toBeUndefined();
+    expect(machineArmBucket("haiku", "myia-po-2027")).toBeUndefined();
+    expect(isFailoverActive("haiku")).toBe(false);
   });
 });
 
@@ -1450,6 +1793,490 @@ describe("#822 — the UTC+8 candidate reads Z.AI's reset", () => {
     expect(isFailoverActive("sonnet")).toBe(true);
     clock = resetAt.getTime() + 31_000;
     expect(isFailoverActive("sonnet")).toBe(false); // lifted at the reset + 30 s, not at the rung
+  });
+});
+
+// ── Auto-arm expiry (self-clearing failover) ───────────────────────────────────
+
+describe("auto-arm expiry (self-clearing failover)", () => {
+  const ENV = {
+    CLAUDISH_FAILOVER_SONNET: "ds@deepseek-v4-flash",
+    CLAUDISH_FAILOVER_SONNET_LABEL: "DeepSeek",
+    CLAUDISH_FAILOVER_AUTO: "1",
+  } as NodeJS.ProcessEnv;
+
+  const realNow = Date.now;
+  let clock = 1_000_000;
+
+  beforeEach(() => {
+    clock = 1_000_000;
+    Date.now = () => clock;
+    initFailover(ENV);
+  });
+  afterEach(() => {
+    Date.now = realNow;
+  });
+
+  it("holds the substitution while the wall is presumed up", () => {
+    expect(armFailover("sonnet", "HTTP 429 quota")).toBe(true);
+    clock += 9 * 60 * 1000;
+    expect(isFailoverActive("sonnet")).toBe(true);
+  });
+
+  it("expires after the TTL so the next request probes the nominal model", () => {
+    armFailover("sonnet", "HTTP 429 quota");
+    clock += 11 * 60 * 1000;
+    expect(isFailoverActive("sonnet")).toBe(false);
+  });
+
+  it("re-arms when the wall is still up", () => {
+    armFailover("sonnet", "HTTP 429 quota");
+    clock += 11 * 60 * 1000;
+    expect(isFailoverActive("sonnet")).toBe(false);
+    expect(armFailover("sonnet", "HTTP 429 quota again")).toBe(true);
+    expect(isFailoverActive("sonnet")).toBe(true);
+  });
+
+  it("does NOT expire a config-armed role (operator intent)", () => {
+    initFailover({ ...ENV, CLAUDISH_FAILOVER_ACTIVE: "sonnet" });
+    expect(isFailoverActive("sonnet")).toBe(true);
+    clock += 24 * 60 * 60 * 1000;
+    expect(isFailoverActive("sonnet")).toBe(true);
+  });
+});
+
+// #91 point 3 — hysteresis on the re-probe. A flat 10-minute arm TTL oscillates
+// for as long as a real wall holds: disarm → probe (a live user request) → 429 →
+// re-arm, ~6 provider switches per hour, cold prompt-cache on both ends every
+// time (measured: 107 arms ≈ 214 model transitions per 24 h). The TTL now grows
+// with each disarm→re-arm cycle (10 m → 20 m → 40 m, capped) and resets on any
+// nominal success — fresh episode.
+describe("#91 point 3 — arm-TTL hysteresis (the re-probe backoff)", () => {
+  const ENV = {
+    CLAUDISH_FAILOVER_SONNET: "ds@deepseek-v4-flash",
+    CLAUDISH_FAILOVER_SONNET_LABEL: "DeepSeek",
+    CLAUDISH_FAILOVER_AUTO: "1",
+  } as NodeJS.ProcessEnv;
+
+  const realNow = Date.now;
+  let clock = 1_000_000;
+
+  beforeEach(() => {
+    clock = 1_000_000;
+    Date.now = () => clock;
+    initFailover(ENV);
+  });
+  afterEach(() => {
+    Date.now = realNow;
+  });
+
+  it("the FIRST arm holds the base 10 min (no escalation from nothing)", () => {
+    expect(armFailover("sonnet", "wall")).toBe(true);
+    clock += 9 * 60 * 1000;
+    expect(isFailoverActive("sonnet")).toBe(true);
+    clock += 2 * 60 * 1000; // 11 min — past base TTL
+    expect(isFailoverActive("sonnet")).toBe(false);
+  });
+
+  it("a disarm→re-arm escalates the next arm to 20 min, then caps at 40 min", () => {
+    // Episode 1: base 10 min.
+    expect(armFailover("sonnet", "wall")).toBe(true);
+    clock += 11 * 60 * 1000;
+    expect(isFailoverActive("sonnet")).toBe(false); // disarm #1
+    expect(armFailover("sonnet", "still walled")).toBe(true); // re-arm → 20 min
+    clock += 15 * 60 * 1000; // 15 min — would have expired a base arm
+    expect(isFailoverActive("sonnet")).toBe(true);
+    clock += 6 * 60 * 1000; // 21 min total — past 20 min
+    expect(isFailoverActive("sonnet")).toBe(false); // disarm #2
+    expect(armFailover("sonnet", "still walled")).toBe(true); // re-arm → 40 min (cap)
+    clock += 35 * 60 * 1000;
+    expect(isFailoverActive("sonnet")).toBe(true);
+    clock += 6 * 60 * 1000; // 41 min — past 40 min
+    expect(isFailoverActive("sonnet")).toBe(false); // disarm #3
+    expect(armFailover("sonnet", "still walled")).toBe(true); // stays capped at 40 min
+    clock += 39 * 60 * 1000;
+    expect(isFailoverActive("sonnet")).toBe(true);
+    clock += 2 * 60 * 1000; // 41 min
+    expect(isFailoverActive("sonnet")).toBe(false);
+  });
+
+  it("a nominal success resets the escalation — the next episode starts at 10 min", () => {
+    expect(armFailover("sonnet", "wall")).toBe(true);
+    clock += 11 * 60 * 1000;
+    expect(isFailoverActive("sonnet")).toBe(false); // disarm #1
+    expect(armFailover("sonnet", "still walled")).toBe(true); // 20 min
+    clock += 21 * 60 * 1000;
+    expect(isFailoverActive("sonnet")).toBe(false); // disarm #2 — but the wall lifted:
+    onNominalSuccess("sonnet"); // the probe SUCCEEDED → fresh episode
+    expect(armFailover("sonnet", "a NEW wall hours later")).toBe(true); // back to base
+    clock += 11 * 60 * 1000;
+    expect(isFailoverActive("sonnet")).toBe(false); // base 10 min held
+  });
+
+  it("a re-arm long after the last disarm is a fresh episode (escalation decayed)", () => {
+    expect(armFailover("sonnet", "wall")).toBe(true);
+    clock += 11 * 60 * 1000;
+    expect(isFailoverActive("sonnet")).toBe(false); // disarm #1
+    clock += 45 * 60 * 1000; // > ARM_TTL_MAX_MS with no re-arm — episode is over
+    expect(armFailover("sonnet", "a new wall, much later")).toBe(true); // base, not 20 min
+    clock += 11 * 60 * 1000;
+    expect(isFailoverActive("sonnet")).toBe(false); // base 10 min held
+  });
+
+  it("bounded switches: with a wall held for an hour, at most 2 re-arms (was ~6)", () => {
+    let arms = 0;
+    let switches = 0;
+    const min = (n: number) => n * 60 * 1000;
+    expect(armFailover("sonnet", "wall")).toBe(true);
+    arms++;
+    for (let t = 0; t < 60 * 60 * 1000; t += min(1)) {
+      clock += min(1);
+      if (!isFailoverActive("sonnet")) {
+        // Disarmed at the TTL boundary: the wall still holds, the next request
+        // re-arms (that re-arm is one more provider switch).
+        if (armFailover("sonnet", "wall holds")) {
+          arms++;
+          switches++;
+        }
+      }
+    }
+    // 60 min of wall: base 10 + escalated 20 + part of the 40 → 2 re-arms, 3 arms.
+    // Pre-#91-point-3 this was ~6 arms in the same hour (flat 10-min TTL).
+    expect(arms).toBeLessThanOrEqual(3);
+    expect(switches).toBeLessThanOrEqual(2);
+  });
+});
+
+// #91 — damp the nominal/substitute flap: grace before arming, and a short
+// retry-after means burst, not wall. One transient 429 must cost a few seconds
+// of patience, never a 10-minute model exile plus two cold prompt caches.
+describe("#91 — grace before arming + retry-after burst discrimination", () => {
+  // Anthropic weekly-cap wording: passes isQuotaExhaustion via the
+  // "exceed your account" branch — the exact false-positive #91 point 2 targets.
+  const WALL_BODY = JSON.stringify({
+    error: {
+      message: "This request would exceed your account's rate limit. Please try again later.",
+    },
+  });
+
+  const AUTO_ON = {
+    ...OPUS_TO_QWEN,
+    CLAUDISH_FAILOVER_AUTO: "1",
+  } as NodeJS.ProcessEnv;
+
+  it("a single isolated qualifying refusal does not arm the role (ARM_AFTER=2 default)", () => {
+    initFailover({ ...AUTO_ON });
+    const v = onNominalRefusal("opus", "HTTP 429 from claude-opus-5", null, WALL_BODY);
+    expect(v.outcome).toBe("grace");
+    if (v.outcome === "grace") expect(v.count).toBe(1);
+    expect(isFailoverActive("opus")).toBe(false);
+  });
+
+  it("the second CONSECUTIVE qualifying refusal arms the role", () => {
+    initFailover({ ...AUTO_ON });
+    onNominalRefusal("opus", "HTTP 429 from claude-opus-5", null, WALL_BODY);
+    const v2 = onNominalRefusal("opus", "HTTP 429 from claude-opus-5", null, WALL_BODY);
+    expect(v2.outcome).toBe("armed");
+    expect(isFailoverActive("opus")).toBe(true);
+  });
+
+  it("a nominal success voids the refusal run (fresh episode)", () => {
+    initFailover({ ...AUTO_ON });
+    onNominalRefusal("opus", "HTTP 429 from claude-opus-5", null, WALL_BODY);
+    onNominalSuccess("opus");
+    const v2 = onNominalRefusal("opus", "HTTP 429 from claude-opus-5", null, WALL_BODY);
+    expect(v2.outcome).toBe("grace");
+    expect(isFailoverActive("opus")).toBe(false);
+  });
+
+  // Three `#1308` titles of this describe on `main` are NOT brought — they pin
+  // the `ARM-REFUSED` log line, which this branch's `failover.ts` does not write:
+  //   "a threshold met but unarmed says WHY (auto-arm off) — #1308"
+  //   "a threshold met but unarmed says WHY (no rule for the role) — #1308"
+  //   "an ARMED transition logs no ARM-REFUSED line — #1308"
+  it("ARM_AFTER=1 restores the pre-#91 arm-on-first-refusal", () => {
+    initFailover({ ...AUTO_ON, CLAUDISH_FAILOVER_ARM_AFTER: "1" });
+    const v = onNominalRefusal("opus", "HTTP 429 from claude-opus-5", null, WALL_BODY);
+    expect(v.outcome).toBe("armed");
+    expect(isFailoverActive("opus")).toBe(true);
+  });
+
+  it("a 429 carrying a short retry-after never arms, however often it repeats", () => {
+    initFailover({ ...AUTO_ON, CLAUDISH_FAILOVER_ARM_AFTER: "1" });
+    for (let i = 0; i < 3; i++) {
+      const v = onNominalRefusal("opus", "HTTP 429 from claude-opus-5", "30", WALL_BODY);
+      expect(v.outcome).toBe("burst");
+    }
+    expect(isFailoverActive("opus")).toBe(false);
+  });
+
+  it("a retry-after ABOVE the ceiling is a wall signal, not a burst", () => {
+    initFailover({ ...AUTO_ON, CLAUDISH_FAILOVER_ARM_AFTER: "1" });
+    const v = onNominalRefusal("opus", "HTTP 429 from claude-opus-5", "3600", WALL_BODY);
+    expect(v.outcome).toBe("armed");
+  });
+
+  it("burstRetryAfterMs — header seconds, body-named delays, walls stay walls", () => {
+    initFailover({ ...AUTO_ON });
+    // Header forms.
+    expect(burstRetryAfterMs("30", WALL_BODY)).toBe(30_000);
+    expect(burstRetryAfterMs("0", WALL_BODY)).toBe(0);
+    expect(burstRetryAfterMs("119.5", WALL_BODY)).toBe(119_500);
+    expect(burstRetryAfterMs("120", WALL_BODY)).toBe(null); // at ceiling = wall
+    expect(burstRetryAfterMs("3600", WALL_BODY)).toBe(null);
+    expect(burstRetryAfterMs(null, WALL_BODY)).toBe(null); // no signal → body predicate
+    // Body-named RELATIVE delays.
+    expect(burstRetryAfterMs(null, "Rate limited. Please retry in 45 seconds.")).toBe(45_000);
+    expect(burstRetryAfterMs(null, "try again in 1 minute")).toBe(60_000);
+    expect(burstRetryAfterMs(null, "Resets in 2 days 13 hr")).toBe(null); // > ceiling: wall
+    // ABSOLUTE resets are walls by design — parseResetAtFromBody owns them.
+    expect(burstRetryAfterMs(null, "The quota will reset at 08-25 22:28:00 UTC")).toBe(null);
+    expect(
+      burstRetryAfterMs(
+        null,
+        "Usage limit reached for 5 hour. Your limit will reset at 2026-09-11 20:04:03"
+      )
+    ).toBe(null);
+  });
+
+  it("ARM_GRACE_MS is parsed from env and reset by the test seam", () => {
+    initFailover({ ...AUTO_ON, CLAUDISH_FAILOVER_ARM_GRACE_MS: "2500" });
+    expect(getArmGraceMs()).toBe(2500);
+    resetFailoverForTests();
+    expect(getArmGraceMs()).toBe(0);
+    initFailover({ ...AUTO_ON, CLAUDISH_FAILOVER_ARM_GRACE_MS: "bogus" });
+    expect(getArmGraceMs()).toBe(0); // invalid falls back, never NaN
+  });
+
+  it("an already-armed role reports armed (concurrent-request race preserved)", () => {
+    initFailover({ ...AUTO_ON, CLAUDISH_FAILOVER_ACTIVE: "opus" });
+    const v = onNominalRefusal("opus", "HTTP 429 from claude-opus-5", null, WALL_BODY);
+    expect(v.outcome).toBe("armed");
+  });
+});
+
+// ── #275: per-model maxing, provider-scoped contagion ───────────────────────────
+// The wall is a property of the provider BUCKET (the meter), never of the role: a
+// refusal walls bucket(M); only requests whose own nominal sits in a walled bucket
+// divert. Incident replay (hub, 2026-09-28): gpt-6-sol (bucket cx, OpenAI Pro)
+// walled, the role-keyed arm exiled EVERY sonnet request — including those served
+// by a healthy z.ai nominal — and the fleet walked Mistral(402)→Kimi(403)→PAYG.
+
+const SONNET_CASCADE = {
+  CLAUDISH_FAILOVER_SONNET: "mistral@zai-glm-5-3>kc@k3>ds@deepseek-flash",
+  CLAUDISH_FAILOVER_SONNET_LABEL: "Mistral GLM>Kimi K3>DeepSeek PAYG",
+  CLAUDISH_FAILOVER_SONNET_DIRECTION: "degraded>lateral>degraded",
+} as NodeJS.ProcessEnv;
+
+const OPUS_FABLE_CASCADES = {
+  CLAUDISH_FAILOVER_OPUS: "gc@glm-5.3>kc@k3",
+  CLAUDISH_FAILOVER_OPUS_LABEL: "GLM Coding>Kimi K3",
+  CLAUDISH_FAILOVER_FABLE: "cx@gpt-6-sol>ds@deepseek-flash",
+  CLAUDISH_FAILOVER_FABLE_LABEL: "GPT-6 Sol>DeepSeek PAYG",
+} as NodeJS.ProcessEnv;
+
+const S275_AUTO = { CLAUDISH_FAILOVER_AUTO: "1" } as NodeJS.ProcessEnv;
+const S275_WALL_BODY = JSON.stringify({
+  error: { type: "usage_limit_reached", message: "You've reached your weekly usage limit." },
+});
+
+describe("#275 — per-bucket walls, provider-scoped contagion", () => {
+  let clock = 1_000_000;
+  const realNow = Date.now;
+  beforeEach(() => {
+    Date.now = () => clock;
+  });
+  afterEach(() => {
+    Date.now = realNow;
+  });
+  it("providerBucketOf (last resort, route() empty): canonical provider, per-model native, vendor prefix for unknown slash forms", () => {
+    expect(providerBucketOf("gc@glm-5.3")).toBe("glm-coding");
+    expect(providerBucketOf("qwen-token-plan@deepseek-v4.1-flash")).toBe("qwen-token-plan");
+    expect(providerBucketOf("openrouter/qwen/qwen3-coder")).toBe("openrouter");
+    expect(providerBucketOf("claude-sonnet-4-6")).toBe(`${NATIVE_BUCKET}/claude-sonnet-4-6`);
+    expect(providerBucketOf("some-unknown-vendor/model-x")).toBe("some-unknown-vendor");
+  });
+
+  it("a wall on bucket cx does not divert a request whose nominal is gc (the incident)", () => {
+    initFailover({ ...S275_AUTO, ...SONNET_CASCADE });
+    // Sol (cx, OpenAI Pro) walls through a sonnet-role request:
+    expect(
+      onNominalRefusal("sonnet", "HTTP 429 from gpt-6-sol", null, S275_WALL_BODY, "cx").outcome
+    ).toBe("grace");
+    expect(
+      onNominalRefusal("sonnet", "HTTP 429 from gpt-6-sol", null, S275_WALL_BODY, "cx").outcome
+    ).toBe("armed");
+    // The z.ai-nominal request of the SAME role is NOT diverted:
+    const healthy = resolveFailoverTargetForSession("sonnet", "sess-zai", "gc");
+    expect(healthy.step).toBeNull();
+    expect(healthy.stepIndex).toBe(-1);
+    // The cx-nominal request diverts to marche 1 (never the nominal — #274 ruling):
+    const walled = resolveFailoverTargetForSession("sonnet", "sess-sol", "cx");
+    expect(walled.stepIndex).toBe(0);
+    expect(walled.step?.target).toBe("mistral@zai-glm-5-3");
+  });
+
+  it("provider contagion: one cx wall diverts both roles whose nominal sits in cx", () => {
+    initFailover({ ...S275_AUTO, ...OPUS_FABLE_CASCADES });
+    expect(armFailover("fable", "HTTP 429 from cx@gpt-6-sol", "cx")).toBe(true);
+    // fable's own cx-nominal requests divert:
+    expect(resolveFailoverTargetForSession("fable", "s-f", "cx").stepIndex).toBe(0);
+    // an opus-role request whose nominal is ALSO cx (routing mapped it there) diverts
+    // to OPUS's own cascade — the wall is the provider's, the cascade is the role's:
+    const viaOpus = resolveFailoverTargetForSession("opus", "s-o", "cx");
+    expect(viaOpus.stepIndex).toBe(0);
+    expect(viaOpus.step?.target).toBe("gc@glm-5.3");
+    // and a gc-nominal opus request is untouched:
+    expect(resolveFailoverTargetForSession("opus", "s-o2", "gc").step).toBeNull();
+  });
+
+  it("a native wall never diverts glm-coding-nominal requests — the live 28/09 specimen", () => {
+    initFailover({ ...S275_AUTO, ...SONNET_CASCADE });
+    const nativeSonnet = nativeBucketFor("claude-sonnet-4-6");
+    expect(armFailover("sonnet", "HTTP 429 from claude-sonnet-4-6", nativeSonnet)).toBe(true);
+    expect(resolveFailoverTargetForSession("sonnet", "s1", "glm-coding").step).toBeNull();
+    expect(resolveFailoverTargetForSession("sonnet", "s2", nativeSonnet).stepIndex).toBe(0);
+  });
+
+  it("config-arm (CLAUDISH_FAILOVER_ACTIVE) diverts every bucket of the role", () => {
+    initFailover({ ...SONNET_CASCADE, CLAUDISH_FAILOVER_ACTIVE: "sonnet" });
+    expect(resolveFailoverTargetForSession("sonnet", "s1", "gc").stepIndex).toBe(0);
+    expect(resolveFailoverTargetForSession("sonnet", "s2", NATIVE_BUCKET).stepIndex).toBe(0);
+  });
+
+  it("ARM_AFTER grace runs are per bucket: gc refusals do not count toward a cx wall", () => {
+    initFailover({ ...S275_AUTO, ...SONNET_CASCADE });
+    expect(onNominalRefusal("sonnet", "HTTP 429 A", null, S275_WALL_BODY, "cx").outcome).toBe(
+      "grace"
+    );
+    expect(onNominalRefusal("sonnet", "HTTP 429 B", null, S275_WALL_BODY, "gc").outcome).toBe(
+      "grace"
+    );
+    // First refusal of cx — the gc refusal did not advance its counter:
+    expect(onNominalRefusal("sonnet", "HTTP 429 C", null, S275_WALL_BODY, "cx").outcome).toBe(
+      "armed"
+    );
+  });
+
+  it("a nominal success from a healthy bucket does NOT clear step backoff while a sibling wall holds", () => {
+    initFailover({ ...S275_AUTO, ...SONNET_CASCADE });
+    armFailover("sonnet", "weekly wall", NATIVE_BUCKET);
+    // diverted native request watches step 0 wall (Mistral 402):
+    markStepFailed("sonnet", 0, "HTTP 402 forfait");
+    // a gc-nominal request succeeds — the wall on anthropic-native still holds:
+    onNominalSuccess("sonnet", "gc");
+    const stillWalled = resolveFailoverTargetForSession("sonnet", "s-native", NATIVE_BUCKET);
+    // step 0 stays backoff'd — the next diverted request advances, it does not
+    // re-pay a doomed Mistral probe (the probe-storm guard):
+    expect(stillWalled.stepIndex).toBe(1);
+    // and once no wall remains anywhere, the steps reset (fresh episode):
+    clock += 11 * 60 * 1000;
+    isFailoverActive("sonnet"); // expire the wall
+    onNominalSuccess("sonnet", "gc");
+    const fresh = resolveFailoverTargetForSession("sonnet", "s-native2", NATIVE_BUCKET);
+    expect(fresh.step).toBeNull();
+  });
+
+  it("recovery is per (role, bucket): the gc sessions learn nothing of a cx recovery", () => {
+    initFailover({ ...S275_AUTO, ...SONNET_CASCADE });
+    armFailover("sonnet", "weekly wall", "cx");
+    // cx session diverted and notified:
+    expect(consumeStreamNotice("sonnet", "s-cx", "cx")).toContain("Mistral GLM");
+    clock += 11 * 60 * 1000;
+    isFailoverActive("sonnet", "cx"); // expire the wall
+    onNominalSuccess("sonnet", "cx");
+    expect(isRecovering("sonnet")).toBe(true);
+    // the recovery stream notice fires for the cx session, NOT for a gc session:
+    expect(consumeStreamNotice("sonnet", "s-cx", "cx")).toContain("back on the nominal");
+    expect(consumeStreamNotice("sonnet", "s-gc", "gc")).toBeNull();
+    // condensation notice scoped to (role, bucket) too:
+    expect(buildFailoverNotice("sonnet", "gc")).toBeNull();
+    expect(buildFailoverNotice("sonnet", "cx")).toContain("back on the nominal");
+  });
+
+  it("TTL expiry and re-arm escalation are per bucket", () => {
+    initFailover({ ...S275_AUTO, ...SONNET_CASCADE });
+    armFailover("sonnet", "wall", "cx");
+    clock += 5 * 60 * 1000;
+    armFailover("sonnet", "wall", "gc"); // armed 5 min later — its TTL outlives cx's
+    clock += 6 * 60 * 1000; // t+11: cx (10-min TTL) expired, gc (armed t+5) still holds
+    // expiring cx does not expire gc:
+    expect(isFailoverActive("sonnet", "cx")).toBe(false);
+    expect(isFailoverActive("sonnet", "gc")).toBe(true);
+    // re-arming cx escalates ONLY cx (ARM_AFTER=2: two fresh refusals after expiry):
+    onNominalRefusal("sonnet", "still walled", null, S275_WALL_BODY, "cx");
+    const v = onNominalRefusal("sonnet", "still walled", null, S275_WALL_BODY, "cx");
+    expect(v.outcome).toBe("armed");
+    clock += 21 * 60 * 1000;
+    expect(isFailoverActive("sonnet", "gc")).toBe(false); // its 10-min TTL elapsed
+  });
+});
+
+// ── #275 request-side half: classifyNominalBucket (PR #277 review) ─────────────
+// The wall tests above inject bucket strings by hand; these pin what PRODUCTION
+// derives per request, under a hub-like env (no Anthropic credential, the
+// subscription meters credentialed) — the exact profile where the v1
+// implementation mis-bucketed every bare claude-* as `openrouter` and created a
+// NEW cross-role native contagion.
+describe("#275 — classifyNominalBucket (request-side bucket derivation)", () => {
+  const noOverride = (_model: string) => false;
+  // Hub profile: OpenRouter + the two subscription meters credentialed, NO
+  // Anthropic key (native passthrough bills the CLIENT's credential).
+  const HUB_LIKE = {
+    OPENROUTER_API_KEY: "or-test",
+    GLM_CODING_API_KEY: "gc-test",
+    OPENAI_CODEX_API_KEY: "cx-test",
+  };
+  const ENV_KEYS = [...Object.keys(HUB_LIKE), "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"];
+  let saved: Record<string, string | undefined> = {};
+  beforeEach(() => {
+    for (const k of ENV_KEYS) saved[k] = process.env[k];
+    Object.assign(process.env, HUB_LIKE);
+    delete process.env.ANTHROPIC_API_KEY;
+    delete process.env.ANTHROPIC_AUTH_TOKEN;
+  });
+  afterEach(() => {
+    for (const [k, v] of Object.entries(saved)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+    saved = {};
+  });
+
+  it("bare claude-* never buckets openrouter: per-model native buckets, so two native models never share a wall", () => {
+    const sonnet = classifyNominalBucket("claude-sonnet-4-6", noOverride);
+    const opus = classifyNominalBucket("claude-opus-5-5", noOverride);
+    expect(sonnet).toEqual({ bucket: `${NATIVE_BUCKET}/claude-sonnet-4-6` });
+    expect(opus).toEqual({ bucket: `${NATIVE_BUCKET}/claude-opus-5-5` });
+    // the blocker this pins: without the 2c-native guard, route() under this
+    // exact env answers `openrouter` for every bare claude-* (credential
+    // filtering drops native-anthropic), walling ALL native roles together.
+    expect((sonnet as { bucket: string }).bucket).not.toBe("openrouter");
+    expect((sonnet as { bucket: string }).bucket).not.toBe((opus as { bucket: string }).bucket);
+    // with an Anthropic key present the guard holds identically — route() is
+    // never consulted for the native lane, whatever the credentials:
+    process.env.ANTHROPIC_API_KEY = "sk-ant-test";
+    expect(classifyNominalBucket("claude-fable-5-1", noOverride)).toEqual({
+      bucket: `${NATIVE_BUCKET}/claude-fable-5-1`,
+    });
+  });
+
+  it("a user routing override beats the native heuristic (mirrors 2c / #3401): the chain decides", () => {
+    const decision = classifyNominalBucket("claude-sonnet-4-6", (m) => m === "claude-sonnet-4-6");
+    expect(decision).toEqual({ routeModel: "claude-sonnet-4-6" });
+  });
+
+  // `main`'s third title here ("one meter, one bucket, whatever the spelling:
+  // `gc@ ≡ bare glm-*, cx@ ≡ bare gpt-6-*`) is NOT brought: its second half pins
+  // `route()` against `DEFAULT_ROUTING_RULES`, which this branch's
+  // `providers/routing-rules.ts` has not (it routes async, from the catalog).
+  it("bare non-claude names hand the decision to the routing chain (routeModel)", () => {
+    expect(classifyNominalBucket("deepseek-v4.1-flash", noOverride)).toEqual({
+      routeModel: "deepseek-v4.1-flash",
+    });
+    expect(classifyNominalBucket("qwen/qwen3-coder", noOverride)).toEqual({
+      routeModel: "qwen3-coder", // the vendor prefix is stripped by parseModelSpec
+    });
   });
 });
 
