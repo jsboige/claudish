@@ -1,4 +1,4 @@
-import { afterEach, describe, test, expect } from "bun:test";
+import { afterEach, beforeEach, describe, test, expect } from "bun:test";
 import {
   prependNoticeToAnthropicStream,
   applyFailoverNotices,
@@ -1149,10 +1149,15 @@ describe("#2004 — the request-side serving note", () => {
   type TextBlock = { type: string; text: string };
   type EchoBody = { messages: { role: string; content: TextBlock[] }[] };
 
-  afterEach(() => {
+  // Before AND after: the pin measures the function's default, not whatever
+  // an earlier file left in the process env — CI runs the whole suite in ONE
+  // process, and a bare `process.env.X = "1"` elsewhere travels (26/12).
+  const clearNoteSwitch = (): void => {
     Reflect.deleteProperty(process.env, "CLAUDISH_FAILOVER_REQUEST_NOTE");
     resetFailoverForTests();
-  });
+  };
+  beforeEach(clearNoteSwitch);
+  afterEach(clearNoteSwitch);
 
   test("the default carries no note in `system`: unset is OFF, `1` is the opt-in", () => {
     // The cascade the note would describe — loaded, so the builder can read the

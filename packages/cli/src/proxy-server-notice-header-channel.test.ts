@@ -71,6 +71,9 @@ const SANDBOX_ENV_KEYS = [
   "CLAUDISH_PROXY_KEY",
   "CLAUDISH_PROXY_KEY_PREVIOUS",
   "CLAUDISH_CAPTURE_DIR",
+  // #2004: the streaming-with-header pin opts the request-side note in; the
+  // sandbox restores it (in one process a bare assignment would leak it).
+  "CLAUDISH_FAILOVER_REQUEST_NOTE",
 ];
 const savedEnv: Record<string, string | undefined> = {};
 
