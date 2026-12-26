@@ -294,6 +294,10 @@ async function pinOnStepOne(session: string, s0: { mode: "ok" | "overflow" }) {
   const pin = getSessionDwellPinForTests("sonnet", session);
   expect(pin?.stepIndex).toBe(1);
   expect(pin?.pinnedAt).toBeDefined();
+  // A recovery counts only when its stamp is LATER than the pin, in whole
+  // milliseconds. On a fast runner the caller's next line landed in the pin's own
+  // millisecond, and the pin then rightly held: leave that millisecond first.
+  while (Date.now() <= pin!.pinnedAt) await new Promise((r) => setTimeout(r, 1));
   return pin!;
 }
 
