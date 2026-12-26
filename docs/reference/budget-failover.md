@@ -1437,11 +1437,13 @@ success block:
   candidate instead of paying, with every other request, a first candidate that
   is full or hangs. What the probe's own outcome moves is its WIN: the first
   candidate serving puts the preference back on the first. A probe the first
-  candidate does not win leaves the preference where it is — a full first
-  candidate (#1973) and an unreachable one (#1984, below) write nothing at
-  all; a first candidate that FAILED leaves the rest of the walk to move it,
-  like any request's. Other requests keep moving the preference while a probe
-  is in flight, and the win still wins over them (#1989, next).
+  candidate does not win writes nothing BY THAT OUTCOME: a full first
+  candidate (#1973) and an unreachable one (#1984, below) leave the preference
+  where it is; a first candidate that FAILED leaves the rest of the walk to
+  move it, like any request's — and so does the resumed walk when the
+  preferred candidate then fails (C4). Other requests keep moving the
+  preference while a probe is in flight, and the win still wins over them
+  (#1989, next).
 - **#1989 — the preference is a compare-and-set.** A success writes the
   preference only while the request still holds the preference it found on
   arrival. A request already in flight when the probe was won — one that
@@ -1463,6 +1465,30 @@ success block:
   candidate was already elected, so no provider is engaged that the period had
   not engaged. From there the walk is the usual one, minus the first
   candidate. Every other request still gets the verdict as it is.
+- **#1984, second review — the resume is not held by the connection
+  ladder.** On this base an attempt on a candidate that cannot be reached
+  enters the tier-1 connection recovery first (`recoverConnection` →
+  `withConnectionRetry`: 7 attempts, at 0, 5, 15, 45, 105, 165 and 225 s),
+  and the verdict that resumes the probe comes only when the ladder gives
+  up. The resume was right and useless: measured at `800e08043`, 200 after
+  225.1 s (`stream:false`) and 225.2 s (`stream:true`), for a verdict due
+  under a second. The probe's attempt on the first candidate now carries a
+  request-scoped, attempt-scoped MARK (`handlers/shared/elected-alternative.ts`,
+  a WeakSet keyed by the Hono Context): `shouldSkipTier1` reads it as a
+  fifth gate, `elected-alternative` — after the header gates and the master
+  switch, before the budget — and answers the connection verdict at once.
+  The mark is set only for the probe (`probing`, on the first candidate),
+  taken off at the next loop turn so the resumed candidate keeps its OWN
+  recovery, and cleared when the request ends. A request that is not the
+  probe is never marked and is still held the whole ladder (L3/L4): a route
+  that starts at a dead candidate, and a walk that wraps around to it, are
+  untouched. When the resumed walk fails too, the combined answer names the
+  candidate it resumed past — `(unreachable: <name> — cannot be reached;
+  the route resumed past it, #1984)`. Measured on this seat (po-2026,
+  2026-12-26; real clock, ladder on, default delays, first candidate = a
+  stopped loopback server): the resume in 17–19 ms at the handler level
+  (L1); the whole answer in 7–12 ms and the first headers in 6–7 ms through
+  the real `createProxyServer` (E1/E2).
 
 One countable line each, per probe:
 
@@ -1479,4 +1505,22 @@ X1 = the cross of both grains, X2 = one probe per period, X3/X4 = an in-flight
 request does not undo the return, X5 = the probe's win wins — #1989;
 C1–C8 = the #1984 resume — C7 = the preferred candidate answers the verdict
 too, C8 = the announced next hop —, S1/N1/N2 = the sequential move, the
-refused write and the busy advance over the first-candidate exception).
+refused write and the busy advance over the first-candidate exception). The
+candidates of both files answer the connection verdict AT ONCE; the meeting
+with the ladder a real one enters first is pinned by
+`packages/cli/src/handlers/fallback-handler-probe-ladder.test.ts` (L1–L6, each
+over a REAL `ComposedHandler` and a refused port — a candidate that HOLDS:
+L1 = the probe's resume on the real clock, L2 = the resumed candidate keeps
+its own ladder, L3/L4 = the controls, a request that is no probe is still
+held — L4 kills the `probing` → `prefAtStart !== 0` mutant that survived C6,
+L5 = the mark leaves with the request, L6 = the unreachable candidate is
+named in a combined answer; G1–G5 = the fifth `shouldSkipTier1` gate — G2 =
+read after the header gates and the switch, G4 = before the budget), and
+`packages/cli/src/proxy-server-probe-ladder-route.test.ts` (E1/E2 = the
+same probe through the REAL `createProxyServer`, an OpenAI-wire route of
+two `node:http` stubs, `stream:false` then `stream:true`; each prints the
+figures it measures). Nine mutants, one named pin each: the mark never set
+(M1), never taken off (M2), never cleared (M3); the gate removed (M4), read
+after the budget (M5 = G4), read before the switch (M9 = G2); `probing` as
+`prefAtStart !== 0` (M6 = L4); a resume granted to any request (M7 = C6 and
+L4); the candidate not named (M8 = L6).
