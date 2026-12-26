@@ -149,8 +149,8 @@ import {
   recordServedStepForNotices,
   servedStepForNotices,
   stripServingNoticesFromRequestBody,
-  buildServingNoteForRequest,
-  buildWalkNoticeText,
+  buildRequestServingNote,
+  buildRequestWalkNote,
   type FailoverRole,
   type FailoverRule,
   type FailoverStep,
@@ -3000,14 +3000,18 @@ export async function createProxyServer(
         // `systemBeforeNote` and double-append. Same mutate-before /
         // restore-on-failure pattern as the native pin above — the mutation
         // never outlives the attempt that earned it. Nominal attempts
-        // (stepIndex -1) carry no note. Kill switch: CLAUDISH_FAILOVER_REQUEST_NOTE=0.
+        // (stepIndex -1) carry no note.
+        // #2004: the note is OPT-IN (`CLAUDISH_FAILOVER_REQUEST_NOTE=1`); the
+        // default is OFF — a small model copies the note and each copy becomes
+        // an imitation source (26/12). The client-visible banner and the
+        // condensation notice are unchanged.
         // #1490: the exception is a fleet nominal standing in for a machine's
         // own — nominal-class by index, a substitution by fact: it carries the
         // note like any substitute.
         const servingNote =
-          role && resolved.step && (process.env.CLAUDISH_FAILOVER_REQUEST_NOTE || "").trim() !== "0"
+          role && resolved.step
             ? servingFleetNominal && machineNominal
-              ? buildServingNoteForRequest(
+              ? buildRequestServingNote(
                   role,
                   resolved.step,
                   stepIndex,
@@ -3015,7 +3019,7 @@ export async function createProxyServer(
                   { target: machineNominal.target, label: machineNominal.target }
                 )
               : stepIndex >= 0
-                ? buildServingNoteForRequest(role, resolved.step, stepIndex, bucket)
+                ? buildRequestServingNote(role, resolved.step, stepIndex, bucket)
                 : null
             : null;
         const systemBeforeNote = body.system;
@@ -3664,19 +3668,17 @@ export async function createProxyServer(
               // the `finally` unless the step served — a first target that
               // fails must not leave its note for the advance to stack a second
               // one on. The text is the banner's own (`buildWalkNoticeText`), so
-              // the client and the serving model read the same facts. Kill
-              // switch: CLAUDISH_FAILOVER_REQUEST_NOTE=0.
+              // the client and the serving model read the same facts.
+              // #2004: the request-side note is OPT-IN
+              // (`CLAUDISH_FAILOVER_REQUEST_NOTE=1`), default off.
               const systemBeforeNote = body.system;
-              const walkServingNote =
-                (process.env.CLAUDISH_FAILOVER_REQUEST_NOTE || "").trim() !== "0"
-                  ? buildWalkNoticeText(
-                      clientRole ?? walkRole,
-                      target.step,
-                      target.stepIndex,
-                      { triggerStatus: walkTriggerStatus },
-                      cascadeRoleJumped ? walkRole : undefined
-                    )
-                  : null;
+              const walkServingNote = buildRequestWalkNote(
+                clientRole ?? walkRole,
+                target.step,
+                target.stepIndex,
+                { triggerStatus: walkTriggerStatus },
+                cascadeRoleJumped ? walkRole : undefined
+              );
               if (walkServingNote) appendSystemNote(body, walkServingNote);
               // #1751: the persistence note on the walk's target too — the
               // concrete that serves is the walk's, and it is compared like

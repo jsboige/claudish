@@ -1,4 +1,4 @@
-import { afterEach, describe, test, expect } from "bun:test";
+import { afterEach, beforeEach, describe, test, expect } from "bun:test";
 import {
   prependNoticeToAnthropicStream,
   applyFailoverNotices,
@@ -17,6 +17,11 @@ import {
   isFailoverActive,
   onNominalSuccess,
   isRecovering,
+  requestServingNoteEnabled,
+  buildRequestServingNote,
+  buildRequestWalkNote,
+  configuredStepNotes,
+  stripServingNoticesFromRequestBody,
 } from "../../fork/failover.js";
 
 const NOTICE = "[claudish] You are a budget substitute.";
@@ -1129,5 +1134,125 @@ describe("#1840 — the header channel carries the notice on every substituted s
       WALK_REC
     );
     expect(await again.text()).toBe(TEXT_STREAM);
+  });
+});
+
+// ─── #2004 — the request-side serving note is OPT-IN; a bare `_NOTE` echo is cut
+// from the assistant history ──────────────────────────────────────────────────
+
+describe("#2004 — the request-side serving note", () => {
+  const STEP = {
+    target: "ds@deepseek-flash",
+    label: "DeepSeek Flash",
+    direction: "degraded" as const,
+  };
+  type TextBlock = { type: string; text: string };
+  type EchoBody = { messages: { role: string; content: TextBlock[] }[] };
+
+  // Before AND after: the pin measures the function's default, not whatever
+  // an earlier file left in the process env — CI runs the whole suite in ONE
+  // process, and a bare `process.env.X = "1"` elsewhere travels (26/12).
+  const clearNoteSwitch = (): void => {
+    Reflect.deleteProperty(process.env, "CLAUDISH_FAILOVER_REQUEST_NOTE");
+    resetFailoverForTests();
+  };
+  beforeEach(clearNoteSwitch);
+  afterEach(clearNoteSwitch);
+
+  test("the default carries no note in `system`: unset is OFF, `1` is the opt-in", () => {
+    // The cascade the note would describe — loaded, so the builder can read the
+    // steps of the role it is asked about.
+    resetFailoverForTests({
+      CLAUDISH_FAILOVER_SONNET: "ds@deepseek-flash",
+      CLAUDISH_FAILOVER_SONNET_LABEL: "DeepSeek Flash",
+    });
+    // Unset — the default every seat carries since #2004: no request-side note
+    // is built at all (a small model copies it, and each copy is an imitation
+    // source — 26/12).
+    expect(requestServingNoteEnabled({} as NodeJS.ProcessEnv)).toBe(false);
+    expect(buildRequestServingNote("sonnet", STEP, 0)).toBeNull();
+    // The walk site (#1515) is under the same gate.
+    expect(buildRequestWalkNote("sonnet", STEP, 0, { triggerStatus: 400 })).toBeNull();
+
+    // `1` — the pre-#2004 behaviour, back on demand.
+    process.env.CLAUDISH_FAILOVER_REQUEST_NOTE = "1";
+    expect(requestServingNoteEnabled()).toBe(true);
+    const note = buildRequestServingNote("sonnet", STEP, 0);
+    expect(note).toContain("You are serving this session as DeepSeek Flash");
+    expect(buildRequestWalkNote("sonnet", STEP, 0, { triggerStatus: 400 })).toContain(
+      "You are serving this session as DeepSeek Flash"
+    );
+
+    // `0` stays the "no note" spelling, and so does any other value.
+    process.env.CLAUDISH_FAILOVER_REQUEST_NOTE = "0";
+    expect(requestServingNoteEnabled()).toBe(false);
+    expect(buildRequestServingNote("sonnet", STEP, 0)).toBeNull();
+    process.env.CLAUDISH_FAILOVER_REQUEST_NOTE = "on";
+    expect(requestServingNoteEnabled()).toBe(false);
+  });
+
+  test("a bare `_NOTE` echo at the head of an assistant block is stripped; the same note mid-text is not", () => {
+    const NOTE = "Extended thinking is disabled on this target.";
+    resetFailoverForTests({
+      CLAUDISH_FAILOVER_SONNET: "ds@deepseek-flash",
+      CLAUDISH_FAILOVER_SONNET_NOTE: NOTE,
+    });
+    // The configured notes are known at startup — that is what makes the cut
+    // possible without guessing the sentence.
+    expect(configuredStepNotes()).toContain(NOTE);
+
+    const body: EchoBody = {
+      messages: [
+        {
+          role: "assistant",
+          content: [
+            { type: "text", text: `${NOTE}\n\nHere is the answer.` },
+            { type: "text", text: `The answer mentions ${NOTE} in the middle.` },
+          ],
+        },
+      ],
+    };
+    stripServingNoticesFromRequestBody(body);
+
+    const blocks = body.messages[0].content;
+    // The echo at the HEAD is cut, with the whitespace that separated it.
+    expect(blocks[0].text).toBe("Here is the answer.");
+    // The same sentence in the middle is content, not an echo.
+    expect(blocks[1].text).toBe(`The answer mentions ${NOTE} in the middle.`);
+  });
+
+  test("a note that is only a PREFIX of a word is not an echo, and the strip never throws", () => {
+    // No trailing period on purpose: `Continue` IS a prefix of `Continued`, so
+    // this note reaches the word-boundary check (a first draft used
+    // `Continue.`, which is a prefix of nothing — the pin was green with the
+    // check deleted; caught by the #2004 mutation campaign).
+    const NOTE = "Continue";
+    resetFailoverForTests({
+      CLAUDISH_FAILOVER_SONNET: "ds@deepseek-flash",
+      CLAUDISH_FAILOVER_SONNET_NOTE: NOTE,
+    });
+    const body: EchoBody = {
+      messages: [
+        {
+          role: "assistant",
+          content: [{ type: "text", text: "Continued work on the plan." }],
+        },
+        {
+          role: "assistant",
+          content: [{ type: "text", text: ` ${NOTE}\nthe plan is unchanged.` }],
+        },
+      ],
+    };
+    stripServingNoticesFromRequestBody(body);
+    // Prefix of a longer word: content, not an echo.
+    expect(body.messages[0].content[0].text).toBe("Continued work on the plan.");
+    // Positive control — the same note followed by a whitespace IS an echo,
+    // even behind leading whitespace.
+    expect(body.messages[1].content[0].text).toBe("the plan is unchanged.");
+
+    // A body the strip cannot understand forwards as-is — never throws.
+    const weird = { messages: [{ role: "assistant", content: 42 }] };
+    expect(() => stripServingNoticesFromRequestBody(weird)).not.toThrow();
+    expect(weird.messages[0].content).toBe(42);
   });
 });

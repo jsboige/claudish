@@ -71,6 +71,9 @@ const SANDBOX_ENV_KEYS = [
   "CLAUDISH_PROXY_KEY",
   "CLAUDISH_PROXY_KEY_PREVIOUS",
   "CLAUDISH_CAPTURE_DIR",
+  // #2004: the streaming-with-header pin opts the request-side note in; the
+  // sandbox restores it (in one process a bare assignment would leak it).
+  "CLAUDISH_FAILOVER_REQUEST_NOTE",
 ];
 const savedEnv: Record<string, string | undefined> = {};
 
@@ -232,6 +235,8 @@ async function askMessages(
 describe("#1875 — /v1/messages honours `x-claudish-notice: header`", () => {
   test("streaming with the header: content is the model's own, byte for byte; the notice decodes from the header", async () => {
     await spinArmed();
+    // #2004: the request-side note is OPT-IN — this pin reads it upstream.
+    process.env.CLAUDISH_FAILOVER_REQUEST_NOTE = "1";
 
     // Reference: the same endpoint asked DIRECTLY — roleFromModelName resolves
     // null on `notice-ep@fake-flash`, so no substitution and no notice.
