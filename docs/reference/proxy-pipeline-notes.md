@@ -15,10 +15,30 @@ Every adapter's `buildPayload` hardcodes `stream: true` (the proxy always drives
 
 ## Inline system message handling
 
-Claude Code v2.1.153+ injects `role: "system"` messages inline (e.g. system-reminders). Anthropic-compatible providers (Z.AI, MiniMax, Kimi) reject these — only "user"/"assistant" accepted. The fix:
+Claude Code v2.1.153+ injects `role: "system"` messages inline (e.g. system-reminders). Anthropic-compatible providers (Z.AI, MiniMax, Kimi) reject these — only "user"/"assistant" accepted. The role is changed and the position is kept, because one of these messages carries what the user typed while the turn was running:
 
-- `composed-handler.ts`: strips inline system messages from `requestPayload.messages` for `anthropic-sse` transport, merges into top-level `system` field
-- `openai-messages.ts`: same strip for the OpenAI format path
+- `handlers/shared/format/inline-system.ts` (Anthropic wire): folded into the user turn just before it, or emitted as a user turn of its own. The one exception is a system message at index 0, which is ours (a fallback notice) and joins the top-level `system` field.
+- `handlers/shared/format/openai-messages.ts` (OpenAI and Codex wires): held, then folded into the next user turn, so that it never splits a tool call from its result.
+
+## What the proxy changes in a request, compared with a direct call
+
+Measured on 2026-12-26 (#2010) by replaying six recorded client requests on seven lanes with a stubbed network. On the **native Anthropic lane** the system prompt, the messages and the tools leave exactly as the client sent them. On the other lanes:
+
+| Difference between what the client sent and what the provider receives | Lanes | Why it stays |
+|---|---|---|
+| The client's billing line is removed from `system` | all non-native | its per-turn hash broke prefix caching |
+| Inline `role: "system"` messages become user turns, in place | all non-native | several providers reject the role |
+| The opener « You are Claude Code, Anthropic's official CLI » becomes « This is Claude Code, an AI-powered CLI tool » (`filterIdentity`) | OpenAI-shaped, Gemini | the model answers as itself |
+| Tool arguments are re-encoded as a JSON string | OpenAI, Codex | wire format |
+| `format: "uri"` is removed from tool schemas | all non-native | wire compatibility |
+| `thinking` and `output_config.effort` are replaced by the operator's setting | per lane | operator lever (#1302, `CLAUDISH_QWEN_THINKING`, `CLAUDISH_GLM_THINKING`) |
+| Past `thinking` blocks are not replayed | MiniMax, Kimi, default settings | documented chain (#295, #324) |
+| `context_management` and `cache_control` are not forwarded | all non-native | Anthropic-only fields |
+| A constant note ends the instructions | models listed in `CLAUDISH_PERSISTENCE_NOTE_MODELS` | #1751 — the only constant text the proxy adds |
+
+Tool names and descriptions are unchanged everywhere. **The proxy adds nothing at the top of the system prompt**: a middleware that empties a block must not leave a trace of it, and no line about the model's identity is added. `proxy-server-system-prompt-route.test.ts` compares the whole system text on the OpenAI-shaped, Anthropic-shaped, Codex and native wires, so any text added at the top turns it red.
+
+One known gap: on MiniMax and Kimi, a tool loaded by `ToolSearch` reads `[unsupported tool references omitted]` (#2011).
 
 ## Diagnostic body capture
 

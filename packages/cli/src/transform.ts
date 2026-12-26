@@ -397,6 +397,13 @@ export function transformOpenAIToClaude(claudeRequestInput: any): {
           if (item.type === "text" && item.content) {
             return item.content;
           }
+          // #2010 — a text block with nothing in it is NOTHING, not an unknown
+          // shape: the ingress strip (fork/middleware/billing-header-strip.ts)
+          // empties Claude Code's billing block and leaves it in the array, and
+          // the fallback below then wrote the serialized block into the prompt.
+          if (item.type === "text") {
+            return "";
+          }
           if (item.text) {
             return item.text;
           }

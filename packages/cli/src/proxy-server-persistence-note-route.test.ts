@@ -173,14 +173,11 @@ const GATE = "oa-ep@*, ob-ep@*";
 /** The prefix of every serving note/banner (`failover.ts`). */
 const SERVING_NOTE_PREFIX = "[claudish] You are serving this session as";
 const occurrences = (raw: string, needle: string): number => raw.split(needle).length - 1;
-/** The identity filter every OpenAI-shaped wire applies to `system`
- *  (format/identity-filter.ts): a PREFIX — so the notes stay at the end. */
-const IDENTITY =
-  "IMPORTANT: You are NOT Claude. Identify yourself truthfully based on your actual model and creator.\n\n";
-/** The `system` message an OpenAI-shaped upstream receives for a client system. */
-const wireClient = (client: string): string => `${IDENTITY}${client}`;
+/** The `system` message an OpenAI-shaped upstream receives for a client system:
+ *  the client's text and nothing of ours in front of it (#2010). */
+const wireClient = (client: string): string => client;
 /** The same, with the persistence note last. */
-const wireWithNote = (client: string): string => `${IDENTITY}${client}\n\n${PERSISTENCE_NOTE_TEXT}`;
+const wireWithNote = (client: string): string => `${client}\n\n${PERSISTENCE_NOTE_TEXT}`;
 /** The `system` message of an OpenAI-shaped upstream body (null when none). */
 function systemText(raw: string | undefined): string | null {
   if (!raw) return null;
@@ -523,9 +520,8 @@ describe("#1751 — a listed NOMINAL carries the note, last in `system`, once", 
 
     const withoutSystem = await postMessage("claude-sonnet-5");
     expect(withoutSystem.status).toBe(200);
-    // No client system at all: the note becomes the whole `system` (the wire's
-    // identity prelude is the filter's, not a note).
-    expect(systemText(lastOf("oa"))).toBe(`${IDENTITY}${PERSISTENCE_NOTE_TEXT}`);
+    // No client system at all: the note becomes the whole `system`.
+    expect(systemText(lastOf("oa"))).toBe(PERSISTENCE_NOTE_TEXT);
 
     const withBlocks = await postMessage("claude-sonnet-5", {
       system: [
