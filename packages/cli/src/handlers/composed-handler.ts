@@ -77,7 +77,11 @@ import {
   countMediaBlocks,
 } from "./shared/context-overflow.js";
 import { classifyMediaCap, mediaCapRefusalText, mediaCapSkipDetail } from "./shared/media-cap.js";
-import { exactCountDisabled, inExactCountBand, readExactCountBand } from "./shared/exact-count.js";
+import {
+  exactCountDisabled,
+  inExactCountBand,
+  readExactCountBand,
+} from "./shared/exact-count.js";
 import type { ExactPromptCount } from "../providers/transport/types.js";
 import {
   STEP_SKIP_HEADER,
@@ -101,11 +105,7 @@ import {
   contentSkipDisabled,
   logContentRefusal,
 } from "./shared/content-refusal.js";
-import {
-  isClientGoneError,
-  ProbeNoSlotError,
-  StepBusyError,
-} from "./shared/concurrency-limiter.js";
+import { isClientGoneError, ProbeNoSlotError, StepBusyError } from "./shared/concurrency-limiter.js";
 import { extractSessionKey, isQuotaExhaustion } from "../fork/failover.js";
 import { parseModelSpec } from "../providers/model-parser.js";
 import {
@@ -203,10 +203,7 @@ export function sanitizeVisionAuthHeaders(auth: VisionProxyAuthHeaders): void {
     return; // swapped or dropped — the operator's own choice, nothing left to check
   }
   if (stripForeignVisionApiKey(auth)) {
-    log(
-      "[VisionProxy] dropped non-Anthropic client x-api-key (#315) — describing without a credential",
-      true
-    );
+    log("[VisionProxy] dropped non-Anthropic client x-api-key (#315) — describing without a credential", true);
   }
 }
 
@@ -279,7 +276,8 @@ async function retryConnectError(
  * States the fact (count, actor, reason) — never instructions (doctrine 2026-08-23).
  */
 export function strippedMediaNotice(count: number): string {
-  const subject = count === 1 ? "1 image/document part was" : `${count} image/document parts were`;
+  const subject =
+    count === 1 ? "1 image/document part was" : `${count} image/document parts were`;
   return `[${subject} present in this message but removed by the proxy: this model is not flagged as accepting image input.]`;
 }
 
@@ -293,7 +291,10 @@ export function strippedMediaNotice(count: number): string {
  * silent (#222: [text, image] collapsed to bare text and vision agents
  * answered blind with zero signal).
  */
-export function stripImageBlocksFromMessages(messages: any[], partTypes: string[]): void {
+export function stripImageBlocksFromMessages(
+  messages: any[],
+  partTypes: string[]
+): void {
   for (const msg of messages) {
     if (Array.isArray(msg.content)) {
       const kept: any[] = [];
@@ -641,7 +642,9 @@ export class ComposedHandler implements ModelHandler {
     }
     this.middlewareManager
       .initialize()
-      .catch((err) => log(`[ComposedHandler:${this.bareModelName}] Middleware init error: ${err}`));
+      .catch((err) =>
+        log(`[ComposedHandler:${this.bareModelName}] Middleware init error: ${err}`)
+      );
 
     // Initialize token tracker — model adapter knows the real context window
     this.tokenTracker = new TokenTracker(port, {
@@ -672,8 +675,7 @@ export class ComposedHandler implements ModelHandler {
   private resolveStreamFormat(): StreamFormat {
     return (
       this.provider.overrideStreamFormat?.() ??
-      this.explicitAdapter?.getStreamFormat() ??
-      this.modelAdapter?.getStreamFormat() ??
+      (this.explicitAdapter?.getStreamFormat() ?? this.modelAdapter?.getStreamFormat()) ??
       this.getAdapter().getStreamFormat()
     );
   }
@@ -823,7 +825,7 @@ export class ComposedHandler implements ModelHandler {
     // gate just above: same capability, opposite direction.
     const reasoningRoundtrip = !!this.modelAdapter?.preserveThinkingInHistory?.();
     let tools = adapter.convertTools(claudeRequest, this.options.summarizeTools);
-    // OpenAI Chat Completions rejects more than 128 tools. Preserve the head:
+    // OpenAI Chat Completions rejects the whole request with HTTP 400 above 128 tools. Preserve the head:
     // Claude Code puts its built-ins before the tail-most MCP tools. OpenAI-shaped
     // converters preserve order, so the same slice identifies original names.
     const maxToolCount = adapter.getMaxToolCount(this.resolveStreamFormat());
@@ -988,7 +990,8 @@ export class ComposedHandler implements ModelHandler {
       // the clamp would turn a recoverable upstream refusal into a truncated
       // 200 — the exact shape #431 closed (SKIP reason=context must stay
       // reachable on a non-last step; on /compact a truncated "summary").
-      const asked = typeof claudeRequest.max_tokens === "number" ? claudeRequest.max_tokens : 4096;
+      const asked =
+        typeof claudeRequest.max_tokens === "number" ? claudeRequest.max_tokens : 4096;
       const floor = Math.min(asked, 4096);
       if (dynamicCap >= floor && (outputCap === undefined || dynamicCap < outputCap)) {
         outputCap = dynamicCap;
@@ -1030,7 +1033,11 @@ export class ComposedHandler implements ModelHandler {
     // Gated on `fallbackMeta.attempts > 0` so DIRECT calls to the same model are
     // unaffected (explicit qwen usage keeps full capability). Generalize the
     // model match to a configurable set if more economy-fallback models are added.
-    if (fallbackMeta && fallbackMeta.attempts > 0 && this.bareModelName === "qwen3.6-35b-a3b") {
+    if (
+      fallbackMeta &&
+      fallbackMeta.attempts > 0 &&
+      this.bareModelName === "qwen3.6-35b-a3b"
+    ) {
       const FALLBACK_NOTICE =
         "You are operating in TEMPORARY FALLBACK mode because the primary model is temporarily unavailable (the proxy fell back to you after all upstream providers failed). Behave conservatively: avoid complex multi-step reasoning, risky operations, destructive commands, and large refactors. Prioritize keeping the session alive with a safe, simple response. Do NOT attempt ambitious work — the primary model will resume shortly and any complex work you start would need to be redone. If a task is too complex for conservative execution, say so briefly rather than attempting it.";
       const msgs = requestPayload.messages;
@@ -1101,14 +1108,10 @@ export class ComposedHandler implements ModelHandler {
         }
       }
       if (stripped > 0) {
-        log(
-          `[ComposedHandler] Stripped ${stripped} thinking block(s) from message history for ${this.provider.displayName}`
-        );
+        log(`[ComposedHandler] Stripped ${stripped} thinking block(s) from message history for ${this.provider.displayName}`);
       }
       if (preserved > 0) {
-        log(
-          `[ComposedHandler] Preserved ${preserved} own thinking block(s) in history for ${this.provider.displayName} (dialect exempted them from the strip)`
-        );
+        log(`[ComposedHandler] Preserved ${preserved} own thinking block(s) in history for ${this.provider.displayName} (dialect exempted them from the strip)`);
       }
     }
 
@@ -1325,7 +1328,10 @@ export class ComposedHandler implements ModelHandler {
         // Return 401 (auth failure) so FallbackHandler treats this as retryable and
         // moves to the next provider in the chain. 503 (connection error) would stop
         // the fallback chain since it is not retryable by design.
-        return c.json(wrapAnthropicError(401, err.message, "authentication_error"), 401 as any);
+        return c.json(
+          wrapAnthropicError(401, err.message, "authentication_error"),
+          401 as any
+        );
       }
     }
     // Update context window if provider dynamically discovered it
@@ -1452,14 +1458,7 @@ export class ComposedHandler implements ModelHandler {
                   `est=${est} exact=${exact.exact} window=${measuredWindow} (learned cap ${overflowCap}) — no upstream call`,
                 true
               );
-              return this.buildOverflowRecoveryResponse(
-                c,
-                payload,
-                est,
-                undefined,
-                measuredWindow,
-                exact.exact
-              );
+              return this.buildOverflowRecoveryResponse(c, payload, est, undefined, measuredWindow, exact.exact);
             }
             log(
               `[ExactCount] fits provider=${this.provider.displayName} model=${this.targetModel} ` +
@@ -1468,10 +1467,7 @@ export class ComposedHandler implements ModelHandler {
           }
         }
       }
-    } else if (
-      this.options.derivedContextLimit !== undefined &&
-      this.options.derivedContextLimit > 0
-    ) {
+    } else if (this.options.derivedContextLimit !== undefined && this.options.derivedContextLimit > 0) {
       // #651 — a window MEASURED from the engine's own `/v1/models` pre-seeds
       // the cap, so a recreate no longer reopens the band between that limit and
       // the reported floor (measured 24/10: 229 645 learned in memory, lost by
@@ -1538,14 +1534,7 @@ export class ComposedHandler implements ModelHandler {
                 `est=${est} exact=${exact.exact} window=${window} — no upstream call`,
               true
             );
-            return this.buildOverflowRecoveryResponse(
-              c,
-              payload,
-              est,
-              undefined,
-              window,
-              exact.exact
-            );
+            return this.buildOverflowRecoveryResponse(c, payload, est, undefined, window, exact.exact);
           }
           log(
             `[ExactCount] fits provider=${this.provider.displayName} model=${this.targetModel} ` +
@@ -1802,7 +1791,9 @@ export class ComposedHandler implements ModelHandler {
               this.bareModelName,
               connKind,
               retryPolicy,
-              this.provider.enqueueRequest ? () => this.provider.enqueueRequest!(doFetch) : doFetch,
+              this.provider.enqueueRequest
+                ? () => this.provider.enqueueRequest!(doFetch)
+                : doFetch,
               error,
               clientGone
             )
@@ -1931,9 +1922,8 @@ export class ComposedHandler implements ModelHandler {
       // a non-last target is servable; otherwise wait on the nominal. The
       // kill switch preserves the previous unconditional walk eligibility.
       walkOwnsIt =
-        concurrencyRefusal &&
-        isCascadeWalkEligible(c as unknown as object) &&
-        (concurrencyPatienceDisabled() || (await hasNonLastWalkTarget(c as unknown as object)));
+        concurrencyRefusal && isCascadeWalkEligible(c as unknown as object) &&
+        (concurrencyPatienceDisabled() || await hasNonLastWalkTarget(c as unknown as object));
       // #1239 — a liveness probe does not wait. The provider HAS answered busy;
       // that is what opened this branch. The patience exists so a real turn
       // outlives a busy minute, and a probe's caller carries a bound of its own
@@ -1941,7 +1931,12 @@ export class ComposedHandler implements ModelHandler {
       // ~305 s here): two probes dying inside this wait restarted a healthy
       // sidecar on myia-po-2026, 2026-12-06 00:21Z. The branch below answers the
       // probe instead; every other request keeps the full ladder.
-      if (transientContention && !stepConcurrencyRefusal && !walkOwnsIt && !isLivenessProbe(c)) {
+      if (
+        transientContention &&
+        !stepConcurrencyRefusal &&
+        !walkOwnsIt &&
+        !isLivenessProbe(c)
+      ) {
         // #1545 — a cumulative bound on the #1477 patience, and on that one
         // only: read per request, applied only to the walk-eligible 1302 the
         // gate above selected. A non-1302 overload keeps the whole ladder, as
@@ -1953,23 +1948,15 @@ export class ComposedHandler implements ModelHandler {
         // The ladder's full height, read once: what "the bound removed a rung"
         // is measured against when the patience returns.
         const ladderHeight = patientBackoffTimings.maxRetries;
-        const rungsWithin =
-          patienceBoundMs > 0 ? patientRungsWithin(patienceBoundMs) : ladderHeight;
+        const rungsWithin = patienceBoundMs > 0 ? patientRungsWithin(patienceBoundMs) : ladderHeight;
         // #1646 — the bound is also a wall-clock DEADLINE from this attempt's
         // start: the FIFO admission, the transport's own 429 ladder and each
         // retry's queue wait all count, not only the ladder's nominal sleeps
         // (measured 11/12: a 155000 bound held the request 340 s, then the
         // walk was skipped by its 300 s budget and the freed rung never served).
         const patienceDeadline: PatienceDeadline | undefined =
-          patienceBoundMs > 0
-            ? { atMs: startTime + patienceBoundMs, cut: false, issued: 0 }
-            : undefined;
-        const recovered = await this.patientOverloadBackoff(
-          gatedFetch,
-          clientGone,
-          rungsWithin,
-          patienceDeadline
-        );
+          patienceBoundMs > 0 ? { atMs: startTime + patienceBoundMs, cut: false, issued: 0 } : undefined;
+        const recovered = await this.patientOverloadBackoff(gatedFetch, clientGone, rungsWithin, patienceDeadline);
         // #1209 (2/2) — the client left during the patience. The overload was
         // real and was logged as such; but a 529 answered here would walk the
         // cascade onto a paid step (and move the session pin) for a client
@@ -2229,9 +2216,15 @@ export class ComposedHandler implements ModelHandler {
             } catch {
               // not JSON — the raw text is what we have (SSE frames unwrap inside)
             }
-            const retryEnvelope = ensureAnthropicErrorFormat(retryResp.status, parsedRetryBody);
+            const retryEnvelope = ensureAnthropicErrorFormat(
+              retryResp.status,
+              parsedRetryBody
+            );
             const retryProviderSentence = extractProviderMessage(parsedRetryBody);
-            if (retryProviderSentence && retryProviderSentence !== retryEnvelope.error.message) {
+            if (
+              retryProviderSentence &&
+              retryProviderSentence !== retryEnvelope.error.message
+            ) {
               retryEnvelope.error.provider_message = retryProviderSentence;
             }
             const retryEnveloped = c.json(retryEnvelope, retryResp.status as any);
@@ -2293,7 +2286,10 @@ export class ComposedHandler implements ModelHandler {
           } catch {
             // Stats must never crash claudish
           }
-          return c.json(wrapAnthropicError(401, err.message, "authentication_error"), 401 as any);
+          return c.json(
+            wrapAnthropicError(401, err.message, "authentication_error"),
+            401 as any
+          );
         }
       } else {
         const errorText = await response.text();
@@ -2316,9 +2312,7 @@ export class ComposedHandler implements ModelHandler {
         // c.req, never the bare Context: Hono's Context has no `.raw`, so passing
         // it whole falls back to the global counter and mislabels the wall line
         // under concurrency (review #632) — the keyed carrier is the HonoRequest.
-        logStderr(
-          wallMarkerLine(this.provider.displayName, response.status, requestNumberFor(c.req), hint)
-        );
+        logStderr(wallMarkerLine(this.provider.displayName, response.status, requestNumberFor(c.req), hint));
 
         // Extract structured error type from provider response body if present
         let providerErrorType: string | undefined;
@@ -2426,10 +2420,7 @@ export class ComposedHandler implements ModelHandler {
         // annotated 529 here; the walk site reads that annotation and
         // withholds the last rung.
         const walkOwnsRefusal = concurrencyRefusal && walkOwnsIt;
-        if (
-          isTransientOverload(response.status, errorText) ||
-          (concurrencyRefusal && !walkOwnsRefusal)
-        ) {
+        if (isTransientOverload(response.status, errorText) || (concurrencyRefusal && !walkOwnsRefusal)) {
           logStderr(
             isLivenessProbe(c)
               ? `[Overload] [${this.provider.displayName}] HTTP ${response.status} transient overload → returning 529 overloaded_error at once (liveness probe, patience skipped #1239)`
@@ -2522,11 +2513,7 @@ export class ComposedHandler implements ModelHandler {
               `request-shape incapacity, not a step failure`
           );
           const out = c.json(
-            wrapAnthropicError(
-              400,
-              mediaCapRefusalText(mediaCap.max, carried),
-              "invalid_request_error"
-            ),
+            wrapAnthropicError(400, mediaCapRefusalText(mediaCap.max, carried), "invalid_request_error"),
             400 as any
           );
           out.headers.set(
@@ -2897,12 +2884,7 @@ export class ComposedHandler implements ModelHandler {
     // nominated the probe in the first place.
     const shown = exact ?? est;
     const inputTokens = overflowReportedTokens(used ?? exact, shown, overflowReportFloor());
-    const text = overflowRecoveryText(
-      this.provider.displayName,
-      this.targetModel,
-      shown,
-      exact !== undefined
-    );
+    const text = overflowRecoveryText(this.provider.displayName, this.targetModel, shown, exact !== undefined);
     let response: Response;
     if (payload?.stream === true) {
       response = buildOverflowRecoveryStream(text, inputTokens, this.bareModelName);
@@ -2969,7 +2951,11 @@ export class ComposedHandler implements ModelHandler {
    * handleWithCascade — a policy flag is not a quota wall and must not burn a
    * failover step (asserted by test).
    */
-  private buildPolicyRefusalResponse(c: Context, payload: any, message: string): Response {
+  private buildPolicyRefusalResponse(
+    c: Context,
+    payload: any,
+    message: string
+  ): Response {
     const text = policyRefusalNotice(message);
     if (payload?.stream === true) {
       return buildOverflowRecoveryStream(text, 0, this.bareModelName);
