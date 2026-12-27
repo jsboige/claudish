@@ -71,6 +71,7 @@ import { createProxyServer } from "../../proxy-server.js";
 import { claimSignalExit } from "../../signal-owner.js";
 import { type RelayState, createRelayState, startUpstreamProber } from "./relay.js";
 import { emitShutdownDieLine } from "./shutdown-die-log.js";
+import { startStoredKeyProbe } from "./stored-key-probe.js";
 // #641 G10 / row 3 (#219): the watch attaches HERE. The earlier note deferred it
 // with the routing/adapters grain because the fork's catalog-resolver stack
 // (DiskCacheV2 + SlimModelEntry.sources) was absent; that blocker is gone on
@@ -134,6 +135,15 @@ const server = await createProxyServer(
 console.log(`[claudish-proxy] Standalone proxy running on http://${hostname}:${port}`);
 console.log("[claudish-proxy] Config: ~/.claudish/config.json");
 console.log("[claudish-proxy] Press Ctrl+C to stop");
+
+// #1963 (C) — a stored key its issuer REFUSES is said at startup, on the
+// [KeyProbe] line and /health, instead of sitting armed until an AUTONOMOUS
+// episode exercises it. Opt-in (CLAUDISH_STORED_KEY_PROBE=1), bounded per key,
+// AFTER the server is listening, fire-and-forget: a start never waits on an
+// issuer, and nothing is removed or rerouted — an observation, not an actuator.
+// v15 port: `loadStoredApiKeys()` (#1525's module on main) lives inline above
+// on this base; it fills the same environment the probe reads.
+startStoredKeyProbe();
 
 // stats-buffer.ts registers SIGTERM/SIGINT listeners while the import graph
 // above is being evaluated — i.e. before this line runs — and they exit the

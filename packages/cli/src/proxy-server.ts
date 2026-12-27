@@ -96,6 +96,7 @@ import {
   relayHealthFields,
   requestLoopedBack,
 } from "./fork/server/relay.js";
+import { storedKeyProbeHealth } from "./fork/server/stored-key-probe.js";
 // #641 G2 — fork/server re-attachment (relay shell). The stream registry feeds
 // /health's liveness fields and bounds shutdown by consumable work; relay.ts is
 // the sidecar forward path. Both are fork extensions carried onto the branch
@@ -220,6 +221,14 @@ import {
   previousKeyHitsSnapshot,
 } from "./handlers/shared/proxy-key-rotation.js";
 import { matchesProxyKey, resolveProxyKeys } from "./handlers/shared/proxy-keys.js";
+import {
+  type RelayLocalMode,
+  labelRelayLocalError,
+  markRelayLocalAnswer,
+  relayLocalAnswerMode,
+  relayLocalMode,
+  relayLocalWhy,
+} from "./handlers/shared/relay-local-answer.js";
 import { isContextOverflowError } from "./handlers/shared/request-shape.js";
 // #1128 — the concrete that served, published as `x-claudish-served-model`.
 // The handler records it on its own Response (composed-handler), the route
@@ -239,6 +248,12 @@ import {
   stepSkipDisabled,
 } from "./handlers/shared/step-skip.js";
 import { clearTokenFileTotals } from "./handlers/shared/token-tracker.js";
+import {
+  carryUpstreamAuthRefusal,
+  isUpstreamAuthRefusal,
+  relayLocalAuthRefusalMessage,
+  upstreamAuthRefusalHop,
+} from "./handlers/shared/upstream-auth-refusal.js";
 // #1214 — a provider 5xx RELAYED by the hub carries this marker, so a
 // relaying sidecar passes it through instead of reading it as the hub's own
 // death and replaying locally.
@@ -330,6 +345,29 @@ import { REVISION, VERSION } from "./version.js";
 export const lagProbeWindows = { maxMs: 60_000, blockedMs: 300_000 };
 
 /**
+ * #1634 — WHICH no-route class this RoutingError is. The message alone cannot
+ * tell the explicit no-credential branch from the unknown-provider one (#1534)
+ * without re-parsing prose, and on a relay seat that difference is
+ * load-bearing: a KNOWN provider without a credential is a fact about WHICH
+ * PIPELINE answered (retryable 503, the hub holds the credential), while an
+ * UNKNOWN provider name is a wiring fact about the request (terminal 400, a
+ * retry-after would send the client back into a request no hub can serve
+ * either). Set at the throw sites; the default is the chain-miss class,
+ * which `relayLocalRefusal` still matches on the router's own words (#1405).
+ *
+ * v15 port: this base's §6b has one no-route branch main does not have — the
+ * REASON an endpoint recorder left (`getEndpointUnavailableReason`: a malformed
+ * base-URL override, a name collision). It is a wiring fact about the endpoint,
+ * never a missing credential, so it has its own class, `endpoint-unavailable`.
+ */
+type RoutingErrorKind =
+  | "chain-miss"
+  | "explicit-unknown-provider"
+  | "endpoint-unavailable"
+  | "explicit-no-credential"
+  | "url-model";
+
+/**
  * Routing failures are TERMINAL — no provider can serve the request (missing
  * credential, empty chain, unknown model). They must surface to the client as a
  * non-retryable HTTP 400, not a retryable 500: a 500 makes Claude Code loop on
@@ -337,14 +375,189 @@ export const lagProbeWindows = { maxMs: 60_000, blockedMs: 300_000 };
  * error lets the request handlers map it to 400 with the actionable message.
  */
 class RoutingError extends Error {
-  constructor(message: string) {
+  readonly kind: RoutingErrorKind;
+  constructor(message: string, kind: RoutingErrorKind = "chain-miss") {
     super(message);
     this.name = "RoutingError";
+    this.kind = kind;
   }
 }
 
-function isTerminalRoutingFailure(e: unknown): e is Error {
+// #1405 (v15 port) — narrows to RoutingError, not bare Error: the relay-local
+// refusal below reads the error's own class, so the route's catch hands it the
+// typed value (this base's guard is the function; main's is `instanceof`).
+function isTerminalRoutingFailure(e: unknown): e is RoutingError {
   return e instanceof RoutingError;
+}
+
+// #1405/#1634 — a RELAY seat that answers locally (its forward fell through,
+// or the relay is AUTONOMOUS because the hub looked unreachable) holds no
+// credential for a hub-only model BY DESIGN. There, the missing-credential
+// RoutingError is a fact about WHICH PIPELINE answered, not about the
+// client's request: the terminal 400 (bbb448f6) tells the caller its request
+// is invalid, and no Anthropic SDK retries a 400. Answer 503 + retry-after so
+// the client retries against a hub that answers. The 400 stays on a plain
+// seat (no relay configured), and for every OTHER no-route reason even on a
+// relay.
+//
+// Two classes match:
+//   #1405 (chain miss, on the router's own words, `providers/routing-rules.ts`):
+//     No credentialed providers in chain for "<model>" (tried: ...)
+//   #1634 (explicit, typed): an EXPLICIT provider@model spec whose provider
+//     the router KNOWS and this seat holds no credential for — on this fleet
+//     `cx@…` is the documented way to reach the codex-lane models and only
+//     the hub holds that credential, so the 400 said "the request is
+//     invalid" where it meant "the hub did not take this one". Typed on
+//     RoutingError.kind, never prose-matched, so the unknown-provider branch
+//     (#1534 — a typo in a provider name) and a URL model (custom-url is not
+//     a provider name) stay terminal everywhere.
+//
+// Kill switch CLAUDISH_RELAY_LOCAL_REFUSAL_503, read per request like every
+// other switch here: unset = the 503 is ON; "0" = the pre-#1405 terminal 400.
+const RELAY_LOCAL_REFUSAL_RETRY_AFTER_SEC = 30;
+const MISSING_CREDENTIAL_REASON = 'No credentialed providers in chain for "';
+// #1634 — the explicit branch's setup advice is stripped from the reason line a
+// relay seat shows its client: it is for the machine that OWNS the credential
+// (the hub), never for a seat that was never meant to serve the model — the
+// same doctrine as #1421's drop of the "claudish login codex" hint. Main
+// strips the one shape its hint has (`Set <ENV_VAR> (env, config, or 1Password
+// import)`, emitted only for a provider with an API_KEY_MAP entry; a
+// registry-only provider carries no advice).
+//
+// v15 port — this base's §6b appends ONE hint, built by
+// `describeMissingCredential`, with a dual-mode shape main's has not
+// (`providers/provider-definitions.ts`). In each shape the FIRST sentence is
+// the FACT ("No API key for provider …", "No credential for provider …") and
+// what follows is the REMEDY for the machine that owns the credential: `Set
+// <KEYS> (env, config, or 1Password import)`, `Sign in with \`claudish login
+// …\``, `Or set <KEYS> … to use a metered API key instead`, `Get one at
+// <url>`. The prefix names the throw site's own two sentences, so the cut
+// starts inside the hint and never inside the model name an operator quoted.
+// (The function's third shape, a local server "not enabled", never reaches
+// §6b: step 5 builds the local handler whatever the config says.)
+const EXPLICIT_NO_CREDENTIAL_PREFIX =
+  /^Explicit model "[^"]*" could not be routed — its provider has no credential\. /;
+const REMEDY_START = /\.\s+(?=(?:Set |Sign in |Or set ))/;
+
+function relayLocalRefusalEnabled(): boolean {
+  return (process.env.CLAUDISH_RELAY_LOCAL_REFUSAL_503 || "").trim() !== "0";
+}
+
+/**
+ * Decides the #1405 relay-local refusal and builds its message. Returns null
+ * (caller keeps its existing mapping) unless a relay is configured, the switch
+ * is on, and the failure is the missing-credential class. The message names the
+ * model and WHY this seat answered locally, and it deliberately carries no
+ * quota-class word (quota, rate limit, exhausted, credit, billing, plan): a
+ * relayed 5xx that spoke budget vocabulary would read as a wall somewhere up
+ * the chain.
+ */
+function relayLocalRefusal(
+  relay: RelayState | undefined,
+  err: RoutingError,
+  routingMode: RelayLocalMode | null
+): { message: string; model: string; mode: string; retryAfterSec: number } | null {
+  if (!relay?.upstream || !relayLocalRefusalEnabled()) return null;
+  // #1634 — the explicit no-credential class is TYPED (RoutingError.kind), not
+  // prose-matched: the unknown-provider branch (#1534) and a URL model must
+  // stay terminal even on a relay seat, and a prose match could not tell them
+  // apart. The chain-miss class keeps its #1405 match on the router's own
+  // words — it is the only one whose message names the model.
+  const explicit = err.kind === "explicit-no-credential";
+  let model: string;
+  if (explicit) {
+    model = /Explicit model "([^"]+)"/.exec(err.message)?.[1] ?? "this model";
+  } else if (err.kind === "chain-miss" && err.message.includes(MISSING_CREDENTIAL_REASON)) {
+    model =
+      /No credentialed providers in chain for "([^"]+)"/.exec(err.message)?.[1] ?? "this model";
+  } else {
+    return null;
+  }
+  // #279's loop-back path serves locally with NO forward attempt, so it is
+  // neither a fall-through nor AUTONOMOUS — its own label, or an operator reads
+  // a forward that never happened (review 04/12). #1963 moved the three modes
+  // and their sentences into ONE table (relay-local-answer.ts): the label the
+  // same response carries on the wire reads it too.
+  //
+  // The mode is the one DECIDED AT ROUTING, stored with the mark — the ONLY
+  // source here, never a re-read of `relay.alive` (review 24/12): this
+  // sentence and the response header are built from one value, so they cannot
+  // name two different routes. Both call sites sit after the mark; a null
+  // means the request is not a relay-local answer, and there is no refusal.
+  if (!routingMode) return null;
+  const why = relayLocalWhy(routingMode);
+  // The router's own reason, WITHOUT its trailing hint (review 04/12): "Run:
+  // claudish login codex" is the wrong advice on a seat that was never meant to
+  // serve the model. The reason line stays — it names the chain it tried.
+  const reason = relayLocalRefusalReason(err, explicit);
+  const message =
+    `Relay seat answered "${model}" locally because ${why}, and this seat holds no credential for it. ` +
+    `Retry shortly and the hub will serve it. Routing detail: ${reason}`;
+  return { message, model, mode: routingMode, retryAfterSec: RELAY_LOCAL_REFUSAL_RETRY_AFTER_SEC };
+}
+
+// #1963 (A) — the other half of the state #1405 was written for. Its predicate
+// is "this seat holds NO credential for the model"; on 23/12 the seat HELD one
+// for the chain's last hop (a stored key) and the issuer refuses it. The
+// request is answered locally exactly as in #1405, the hop is asked, and its
+// terminal answer leaves as the seat's own status — a verdict on the CALLER's
+// key, for a model the seat was never meant to serve (58 in a row on ai-01).
+//
+// The discriminator is TYPED, never the status: `x-claudish-upstream-auth:
+// refused`, written by the upstream-envelope site on its own Response (on this
+// base the hop's 401 has already been remapped to the terminal 400 — see
+// upstream-auth-refusal.ts). A 401 without it is the seat's own answer about
+// the caller's request (#412's keyless refusal) and stays terminal. So does
+// everything but the marked class: a 403 also carries moderation and region
+// refusals, which are facts about the REQUEST — a retry-after there would
+// promise a hub answer that cannot exist.
+//
+// Same answer as #1405 (503 + retry-after, same switch, same vocabulary rule):
+// a retry sends the client to a hub that holds a live credential. The hub's
+// own 401 — a NOMINAL forward's answer — never passes here: the branch below
+// sits after the relay branch, and a forward that answers returns above it.
+// That 401 is a fact about the HUB's credential, and the hub is its owner.
+function relayLocalAuthRefusal(
+  c: Context,
+  relay: RelayState | undefined,
+  model: string,
+  response: Response
+): { message: string; model: string; mode: string; hop: string; retryAfterSec: number } | null {
+  const mode = relayLocalAnswerMode(c);
+  // On a configured relay `mode` is always set before either call site (both
+  // sit after the mark), so `!mode` can only be reached with `!relay?.upstream`;
+  // dropping the conjunct is an equivalent mutant (review 24/12). Kept as the
+  // function's contract — no mark, no refusal.
+  if (!relay?.upstream || !relayLocalRefusalEnabled() || !mode) return null;
+  if (!isUpstreamAuthRefusal(response)) return null;
+  const hop = upstreamAuthRefusalHop(c);
+  return {
+    message: relayLocalAuthRefusalMessage(model, mode, hop),
+    model,
+    mode,
+    hop: hop ?? "an upstream hop",
+    retryAfterSec: RELAY_LOCAL_REFUSAL_RETRY_AFTER_SEC,
+  };
+}
+
+/**
+ * The router's own reason line for a relay-local refusal — its first line,
+ * never its trailing hint (review 04/12): "Run: claudish login codex" is the
+ * wrong advice on a seat that was never meant to serve the model. The reason
+ * stays — it names the chain it tried.
+ */
+function relayLocalRefusalReason(err: RoutingError, explicit: boolean): string {
+  const reason = err.message.replace(/^\[Route\]\s*/, "").split("\n")[0];
+  if (!explicit) return reason;
+  // The explicit branch carries its hint on the SAME line: the advice is for
+  // the machine that owns the credential — the hub — never this seat (#1421
+  // review 04/12 doctrine). The fact sentence stays; the remedy goes — every
+  // remedy shape this base's hint can take, not the `Set` one alone.
+  const hint = reason.replace(EXPLICIT_NO_CREDENTIAL_PREFIX, "");
+  if (hint === reason) return reason;
+  const remedyAt = REMEDY_START.exec(hint)?.index;
+  const kept = remedyAt === undefined ? hint : hint.slice(0, remedyAt + 1);
+  return `${reason.slice(0, reason.length - hint.length)}${kept}`;
 }
 
 /** #299-B: the overload walk's remaining-patience budget, in ms. Default
@@ -1517,6 +1730,10 @@ export async function createProxyServer(
           const message = plan.hint
             ? `[Route] ${plan.reason}\n${plan.hint}`
             : `[Route] ${plan.reason}`;
+          // #1634 — default kind `chain-miss`: this throw carries ANY plan
+          // reason (a rule miss, an empty chain, the missing-credential one),
+          // and `relayLocalRefusal` keeps only the last, on the router's own
+          // words.
           throw new RoutingError(message);
         }
       }
@@ -1589,8 +1806,15 @@ export async function createProxyServer(
             undefined,
             parsedExplicit.original
           );
+          // #1634 — typed as its OWN class: an unknown provider name is a
+          // wiring fact about the request (a typo, a reversed spec), terminal
+          // 400 on EVERY seat, relay included — a retry-after would send the
+          // client back into a request no hub can serve either. A substring
+          // match on this wording can be forged from a request body (a model
+          // NAME that carries it), which is why the class is typed.
           throw new RoutingError(
-            `Explicit model "${target}" could not be routed — ${reason} ${hint}`
+            `Explicit model "${target}" could not be routed — ${reason} ${hint}`,
+            "explicit-unknown-provider"
           );
         }
         // "No handler" has exactly one default explanation here, and for an
@@ -1601,7 +1825,13 @@ export async function createProxyServer(
         // it; prefer it over the guess.
         const recorded = getEndpointUnavailableReason(parsedExplicit.provider);
         if (recorded) {
-          throw new RoutingError(`Explicit model "${target}" could not be routed — ${recorded}`);
+          // #1634 (v15) — a recorded endpoint reason is a wiring fact about
+          // the ENDPOINT, never a missing credential: its own class, so the
+          // relay-local refusal cannot reach it.
+          throw new RoutingError(
+            `Explicit model "${target}" could not be routed — ${recorded}`,
+            "endpoint-unavailable"
+          );
         }
         // Sourced from the provider DEFINITION (runtime-aware) rather than the
         // hand-maintained builtin-only API_KEY_MAP, which is the same
@@ -1611,8 +1841,19 @@ export async function createProxyServer(
         // shapes it can produce — local-not-enabled, sign-in-or-key, plain key —
         // are explained at the function.
         const hint = describeMissingCredential(parsedExplicit.provider);
+        // #1634 — typed: the provider is KNOWN and this seat holds no
+        // credential for it. On a relay seat answering locally that is a fact
+        // about WHICH PIPELINE answered (the hub holds the credential), so it
+        // becomes a retryable 503 there; on a plain seat it stays the terminal
+        // 400 with the actionable hint.
+        //
+        // `custom-url` is NOT a provider name (#1534): a URL model names a
+        // seat-local endpoint, which no hub can serve either — it keeps the
+        // terminal 400 everywhere (its own class, so the relay branch cannot
+        // reach it by accident).
         throw new RoutingError(
-          `Explicit model "${target}" could not be routed — its provider has no credential. ${hint}`
+          `Explicit model "${target}" could not be routed — its provider has no credential. ${hint}`,
+          parsedExplicit.provider === "custom-url" ? "url-model" : "explicit-no-credential"
         );
       }
     }
@@ -2362,6 +2603,20 @@ export async function createProxyServer(
     // state — this set is the request's ONLY memory of the skip, and it is
     // request-scoped by construction (the next request may fit).
     const skippedSteps = new Set<number>();
+    // #1998: the subset of `skippedSteps` the engine refused on the prompt's
+    // IMAGE COUNT (#575, `reason=media`). Same walk as #431's (the successor
+    // serves this request), another dwell: an image count is a property of the
+    // REQUEST, not of the session, so a walk that skipped a step on this
+    // request's images writes no pin — the session's next image-free request
+    // resolves the skipped step again (and a pin that already sat there is
+    // kept as it was). Measured on the hub 25/12: one image refused step 0
+    // and the ordinary re-pin held the session on the paid successor for 968
+    // requests (9 h 48). A walk that ALSO skipped a step for another reason
+    // (context, busy) writes no pin either: the media-refused step may still
+    // serve this session's image-free requests. v15 port: no `requestOnlySkips`
+    // (#1828 content skip) on this base — `mediaSkips` is the only request-only
+    // set here.
+    const mediaSkips = new Set<number>();
     // #681: set when a context-skip has JUMPED this request into the sonnet
     // cascade. Single jump per request by construction (the target role is
     // always "sonnet", and the jump predicate excludes an already-sonnet walk),
@@ -2425,7 +2680,12 @@ export async function createProxyServer(
                   // CONFIG ARM — walls still divert it, so the request keys on
                   // its real provider bucket. Undefined for every machine-blind
                   // caller: unchanged behavior.
-                  requestedModel
+                  requestedModel,
+                  // #1998: a walk with a media skip writes no pin — the loop's
+                  // resolution must carry the set (v15 port: this base resolves
+                  // ONCE per attempt, at the loop; main threads it to the
+                  // handler swap too).
+                  mediaSkips
                 )
               : { step: null as FailoverStep | null, stepIndex: -1 };
       const { stepIndex } = resolved;
@@ -3541,6 +3801,8 @@ export async function createProxyServer(
                   true // forceConsole — operational event (#681, countable marker)
                 );
                 skippedSteps.clear(); // origin-role indexes must not filter sonnet's steps
+                // #1998: same for a media skip of the origin role's walk.
+                mediaSkips.clear();
                 role = "sonnet";
                 rule = jump.rule;
                 // #1490: on an override machine the jump lands on THAT machine's
@@ -3574,6 +3836,8 @@ export async function createProxyServer(
               // No sonnet lane here (no rule, no steps, or no mapped nominal):
               // fall through to today's local advance.
             }
+            // #1998: a media skip is about the request's images alone.
+            if (skip.reason === "media") mediaSkips.add(stepIndex);
             skippedSteps.add(stepIndex);
             // Main's label (#641 R3c): the fourth skip site rejoins the
             // `[Failover] SKIP <role>[<step>] reason=…` family its three
@@ -3921,6 +4185,17 @@ export async function createProxyServer(
         // process has served no native response yet; on a NOMINAL relay seat
         // the reading an operator wants is the HUB's. Additive; nothing gates.
         anthropicUsage: anthropicUsageHealth(),
+        // #1963 (C) — the stored-key startup probe's verdicts, OPT-IN
+        // (CLAUDISH_STORED_KEY_PROBE=1): one entry per probeable variable whose
+        // key is present, with the issuer's status and a 12-hex SHA-256 prefix
+        // an operator compares across seats. ABSENT when the probe was never
+        // armed — "not measured" must not read as "all keys fine". Armed, a
+        // `phase` says where the pass stands (review 25/12): `probing` (in
+        // flight), `done` (keys holds its rows), `nothing-to-probe` (no
+        // probeable stored key present — keys stays empty for good). Never a
+        // key, never a body. v15 port: no usage-ledger sibling field here (#1697
+        // is main-only).
+        ...storedKeyProbeHealth(),
       },
       stalled ? 503 : 200
     );
@@ -4298,7 +4573,37 @@ export async function createProxyServer(
     }
   });
 
-  app.post("/v1/messages", async (c) => {
+  // #1963 (B) — an ERROR answer of a relay seat's LOCAL SERVING PIPELINE names
+  // why (`x-claudish-relay-local: autonomous|forward-fell-through|loop-back`).
+  // The route marks the request the moment it enters the local serving pipeline
+  // (after the relay branch); this wrapper labels whatever it returned. Answers
+  // returned BEFORE the routing decision (bad-JSON 400, drain freeze, lane stop)
+  // name no skipped route and stay unlabelled. A plain seat — and every NOMINAL
+  // forward, which returns above the mark — is never marked: untouched. A
+  // healthy answer is never rebuilt (relay-local-answer.ts states why).
+  //
+  // v15 port note: main's /v1/messages has a missing-model guard above the
+  // relay branch (#1422) that labels itself; that guard is not on this base
+  // (a model-less body reaches the pipeline here), so there is no in-guard
+  // label to carry.
+  const labelRelayLocalErrorAnswer = async (
+    c: Context,
+    next: () => Promise<void>
+  ): Promise<Response> => {
+    await next();
+    // Assigned to the context, not merely returned: a route that answered with
+    // c.json()/c.body() has FINALIZED it, and Hono's compose keeps `c.res` in
+    // that case — a Response only returned by a middleware is ignored.
+    const res = c.res;
+    // The mode is the one DECIDED AT ROUTING (stored by markRelayLocalAnswer),
+    // never a re-read of `relay.alive` here: a local serve can outlast the hub's
+    // outage, and a late read would relabel it (review 24/12).
+    const labeled = labelRelayLocalError(res, relayLocalAnswerMode(c));
+    if (labeled !== res) c.res = labeled;
+    return labeled;
+  };
+
+  app.post("/v1/messages", labelRelayLocalErrorAnswer, async (c) => {
     // Set when the resolved handler itself threw (not the body parse, not routing):
     // that 500 is marked `UNHANDLED_ERROR_HEADER`, like `app.onError`'s.
     let handlerThrew = false;
@@ -4361,7 +4666,16 @@ export async function createProxyServer(
       // identity cannot see). Serving locally is the only reaction — never a
       // refusal.
       const relay = options.relay;
-      if (relay?.upstream && requestLoopedBack(c)) {
+      // #1963 (review 24/12) — the mode is decided HERE, once, before the relay
+      // branch: `alive` is the liveness this request was ROUTED with. Reading it
+      // later (when the answer is built) would name a route the request did not
+      // take — a serve that outlasts the outage would be labelled
+      // `forward-fell-through` although no forward was ever attempted.
+      const loopedBack = relay?.upstream ? requestLoopedBack(c) : false;
+      const routingMode: RelayLocalMode | null = relay?.upstream
+        ? relayLocalMode(relay, loopedBack)
+        : null;
+      if (relay?.upstream && loopedBack) {
         log(
           `[Relay] request returned via ${HOPS_HEADER} — own id in hop list (boot window or relay cycle) — serving LOCALLY`,
           true
@@ -4370,6 +4684,10 @@ export async function createProxyServer(
         const forwarded = await forwardToUpstream(c, body, relay);
         if (forwarded) return forwarded;
       }
+      // #1963 (B) — from here on this seat ANSWERS LOCALLY: the relay is
+      // AUTONOMOUS, the forward fell through, or the request looped back. The
+      // error answers below carry the label; the (A) conversion reads the mark.
+      if (routingMode) markRelayLocalAnswer(c, routingMode);
 
       // Classifier passthrough (opt-in, default off): Claude Code's auto-mode
       // permission classifier is identified by CONTENT (a marker in its system
@@ -4484,9 +4802,28 @@ export async function createProxyServer(
         // an early set survives to the wire. Unmarked responses (synthetic
         // answers, refusals, cascade-exhaustion errors) return untouched:
         // omitted, never guessed.
-        const response = withServedModelHeader(
-          await handleWithCascade(c, body, body.model, requestBucket)
+        const cascaded = await handleWithCascade(c, body, body.model, requestBucket);
+        // #1963 (A) — a hop's 401 about THIS seat's own credential, on a
+        // request the seat answered locally: the #1405 retryable 503, naming
+        // the model, the mode and the hop. (v15 port: no usage ledger here —
+        // main's `answeredRequest` call has no counterpart on this base.)
+        const authRefusal = relayLocalAuthRefusal(
+          c,
+          options.relay,
+          typeof body.model === "string" ? body.model : "",
+          cascaded
         );
+        if (authRefusal) {
+          logStderr(
+            `[Route] relay local auth refusal -> 503 for "${authRefusal.model}" (${authRefusal.mode}): local hop ${authRefusal.hop} answered HTTP 401 to this seat's credential`
+          );
+          return c.json(
+            wrapAnthropicError(503, redactForClient(authRefusal.message), "overloaded_error"),
+            503,
+            { "retry-after": String(authRefusal.retryAfterSec) }
+          );
+        }
+        const response = withServedModelHeader(cascaded);
         // Inject onset/recovery notices: in-content on this ingress (the
         // Claude Code agent loop), response header on /v1/chat/completions
         // (#229) — and on this ingress too for a request that asks for the
@@ -4513,6 +4850,25 @@ export async function createProxyServer(
       // client shows the real reason (e.g. missing key) instead of looping on
       // "API error · Retrying". Other errors stay 500.
       if (isTerminalRoutingFailure(e)) {
+        // #1405 — a relay seat answering locally has no credential for a
+        // hub-only model by design; a terminal 400 is the wrong status there.
+        // Answer 503 + retry-after so the client retries against the hub.
+        const refusal = relayLocalRefusal(options.relay, e, relayLocalAnswerMode(c));
+        if (refusal) {
+          logStderr(
+            `[Route] relay local refusal -> 503 for "${refusal.model}" (${refusal.mode}): ${e.message}`
+          );
+          // This base's catch redacts the router's text before it reaches the
+          // client (redactForClient); the 503 carries the same text, so the
+          // same pass applies — never a second, unredacted door.
+          return c.json(
+            wrapAnthropicError(503, redactForClient(refusal.message), "overloaded_error"),
+            503,
+            {
+              "retry-after": String(refusal.retryAfterSec),
+            }
+          );
+        }
         return c.json(
           wrapAnthropicError(400, redactForClient(e.message), "invalid_request_error"),
           400
@@ -4551,7 +4907,7 @@ export async function createProxyServer(
   //     route but once, in the cascade loop's attempt-0 block, which both
   //     ingresses funnel through (this route included). keylessNativeRequest
   //     stays not ported.
-  app.post("/v1/chat/completions", async (c) => {
+  app.post("/v1/chat/completions", labelRelayLocalErrorAnswer, async (c) => {
     try {
       // Same client-error terminal 400 as /v1/messages (#548 on main), in this
       // route's OpenAI error envelope: readRequestBody() throws a SyntaxError
@@ -4631,7 +4987,13 @@ export async function createProxyServer(
       // #306: the admission freeze was already applied above, before this
       // branch — a frozen admission is never forwarded.
       const relay = options.relay;
-      if (relay?.upstream && requestLoopedBack(c)) {
+      // #1963 (review 24/12) — same routing-time read as /v1/messages: the mode
+      // is the liveness this request was routed with, stored before any serve.
+      const loopedBack = relay?.upstream ? requestLoopedBack(c) : false;
+      const routingMode: RelayLocalMode | null = relay?.upstream
+        ? relayLocalMode(relay, loopedBack)
+        : null;
+      if (relay?.upstream && loopedBack) {
         log(
           `[Relay] request returned via ${HOPS_HEADER} — own id in hop list (boot window or relay cycle) — serving LOCALLY`,
           true
@@ -4640,6 +5002,9 @@ export async function createProxyServer(
         const forwarded = await forwardToUpstream(c, openaiBody, relay);
         if (forwarded) return forwarded;
       }
+      // #1963 (B) — same mark, same meaning as /v1/messages: from here on this
+      // seat answers locally.
+      if (routingMode) markRelayLocalAnswer(c, routingMode);
 
       if (typeof openaiBody?.model !== "string" || openaiBody.model.length === 0) {
         return c.json(
@@ -4738,9 +5103,33 @@ export async function createProxyServer(
       // is read here like on the other ingress — it cannot move this route OFF
       // the header channel, the call is the same on both for that reason.
       // The wrap never throws.
-      let response = withServedModelHeader(
-        await handleWithCascade(c, anthropicBody, anthropicBody.model, openaiBucket)
+      const cascaded = await handleWithCascade(c, anthropicBody, anthropicBody.model, openaiBucket);
+      // #1963 (A) — same conversion as /v1/messages, built HERE in the OpenAI
+      // wire shape: the error translation below rebuilds its headers from
+      // scratch, so a retry-after set on an Anthropic-shaped 503 would be lost.
+      const authRefusal = relayLocalAuthRefusal(
+        c,
+        options.relay,
+        typeof anthropicBody.model === "string" ? anthropicBody.model : "",
+        cascaded
       );
+      if (authRefusal) {
+        logStderr(
+          `[Route] relay local auth refusal -> 503 for "${authRefusal.model}" (${authRefusal.mode}): local hop ${authRefusal.hop} answered HTTP 401 to this seat's credential`
+        );
+        return c.json(
+          {
+            error: {
+              message: redactForClient(authRefusal.message),
+              type: "overloaded_error",
+              code: null,
+            },
+          },
+          503,
+          { "retry-after": String(authRefusal.retryAfterSec) }
+        );
+      }
+      let response = withServedModelHeader(cascaded);
       response = await applyFailoverNotices(
         response,
         openaiRole,
@@ -4776,7 +5165,13 @@ export async function createProxyServer(
         // marker on the translated error it reads a plain 5xx — the hub's own
         // death — and replays locally (sk-agent and nb_coder ride this ingress).
         // The same carry as the notice and the served-model header below.
-        return carryUpstreamErrorMarker(response, c.json(oaiErr, response.status as any));
+        // #1963 — the upstream-auth marker (#1963) rides the same rebuild, same
+        // site: a plain seat's terminal envelope keeps its typed fact on this
+        // wire too.
+        return carryUpstreamAuthRefusal(
+          response,
+          carryUpstreamErrorMarker(response, c.json(oaiErr, response.status as any))
+        );
       }
 
       if (wantsStream) {
@@ -4810,6 +5205,27 @@ export async function createProxyServer(
       // shape this ingress speaks — this route resolves through the same
       // getHandlerForRequest, so the missing-credential throw reaches it too.
       if (isTerminalRoutingFailure(e)) {
+        // #1405 — same relay-local exception as /v1/messages: a relay seat that
+        // answered locally holds no credential for a hub-only model by design,
+        // so it refuses 503 + retry-after (the client retries) instead of the
+        // terminal 400 a plain seat still earns.
+        const refusal = relayLocalRefusal(options.relay, e, relayLocalAnswerMode(c));
+        if (refusal) {
+          logStderr(
+            `[Route] relay local refusal -> 503 for "${refusal.model}" (${refusal.mode}): ${e.message}`
+          );
+          return c.json(
+            {
+              error: {
+                message: redactForClient(refusal.message),
+                type: "overloaded_error",
+                code: null,
+              },
+            },
+            503,
+            { "retry-after": String(refusal.retryAfterSec) }
+          );
+        }
         return c.json(
           {
             error: {

@@ -23,6 +23,16 @@
  * v14 shape: no `forceTarget` seam exists on this base — `getHandlerForRequest`
  * is single-arg and the loop swaps the step in itself, so the walk serves its
  * concrete through the same construction path a step attempt uses.
+ *
+ * The #261 closure plane (review of #2008): a step the operator closed with a
+ * future config `_RESET` is closed in the step's `resetAt`, and that plane is
+ * read ONLY through `stepTtlBinds(role, fail, step)` — the step is an optional
+ * param, so dropping it compiles and the closure goes inert. The walk reads
+ * it at two places: its own loop in `resolveTransientStep` (W13, main's
+ * title; W42 reads it through the notice), and the armed resolver's loop,
+ * reached through a `role:` step (W13b). Measured on `2f229d68a` before these
+ * two pins: the second read's closure plane could be removed with 0 of 178
+ * tests red.
  */
 
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
@@ -399,6 +409,8 @@ function registerFakeEndpoints(): void {
         "t2-ep": ep("t2"),
         "tr-ep": ep("tr"),
         "op-ep": ep("op"),
+        "q0-ep": ep("q0"),
+        "q1-ep": ep("q1"),
       },
     } as unknown as ClaudishProfileConfig,
     force: true,
@@ -1002,6 +1014,65 @@ describe("#299-B — a nominal overload walks the cascade ONCE, writing zero fai
     expect(r1.status).not.toBe(200);
     expect(calls.s0).toBe(0);
     expect(isFailoverActive("sonnet")).toBe(false);
+  }, 30_000);
+
+  // Review of #326 point 2 — the #261 rebase hazard: resolveTransientStep
+  // called isStepTtlFailed(fails?.[i]) WITHOUT the step. The param is
+  // optional so it compiles, and the #261 closure plane lives in the step's
+  // resetAt, not in the failure record — a HEALTHY step closed by a future
+  // config _RESET therefore read servable here while the armed resolver
+  // would never select it. No rebase conflict could ever surface this; only
+  // the pin can.
+  //
+  // Ported under main's exact title (#1911; review of #2008). This line's
+  // spelling: `resetWalk` carries the cascade env itself.
+  test("W13: step 0 CLOSED by a future _RESET (healthy, never failed) → the walk serves step 1 (#261 rebase)", async () => {
+    await spin();
+    resetWalk({ ...CASCADE_ENV, CLAUDISH_FAILOVER_SONNET_RESET: "2097-01-01T00:00:00Z" });
+    const r1 = await postMessage();
+    expect(r1.status).toBe(200);
+    expect(await r1.text()).toContain("Hello from the cascade.");
+    expect(calls.nm).toBe(1);
+    expect(calls.s0).toBe(0); // closed by _RESET — never selected, failure-free or not
+    expect(calls.s1).toBe(1);
+    expect(isFailoverActive("sonnet")).toBe(false); // a closure is not a wall
+    // The #261 startup attestation fired — proves the env date parsed (an
+    // unparseable one would warn and fall back to open, and s0 would be 1).
+    expect(failoverLog.some((l) => l.includes("[Failover] CLOSED sonnet[0]"))).toBe(true);
+    expect(
+      failoverLog.some((l) => l.includes("[Failover] WALK sonnet one-shot") && l.includes("step 1"))
+    ).toBe(true);
+  }, 30_000);
+
+  // Review of #2008 — the walk's SECOND read of the closure plane. W13 covers
+  // `resolveTransientStep`'s own loop; a `role:` step reaches the armed
+  // resolver's loop through `resolveConcreteTarget` → `resolveRoleStep` →
+  // `resolveSkippingFailed`. A step the operator closed in the TARGET cascade
+  // must not become the walk's landing. Measured on `2f229d68a` without this
+  // pin: removing only that read's closure plane left 0 of 178 tests red, and
+  // W42 cannot see it — its steps are plain models, the delegation is never
+  // entered. Cascade: sonnet = `role:opus`; opus = q0 (CLOSED by a future
+  // `_RESET`) → q1. The walk lands on q1.
+  test("W13b: the walk's role-step skips a step CLOSED by a future _RESET in the TARGET cascade — the delegation reads the same closure plane (#261)", async () => {
+    await spin();
+    resetWalk({
+      CLAUDISH_FAILOVER_SONNET: "role:opus",
+      CLAUDISH_FAILOVER_OPUS: "q0-ep@fake-q0>q1-ep@fake-q1",
+      CLAUDISH_FAILOVER_OPUS_RESET: "2097-01-01T00:00:00Z>",
+    });
+    const r1 = await postMessage();
+    expect(r1.status).toBe(200);
+    expect(await r1.text()).toContain("Hello from the cascade.");
+    expect(calls.nm).toBe(1);
+    expect(calls.q0 ?? 0).toBe(0); // closed in the target cascade — never the landing
+    expect(calls.q1).toBe(1);
+    expect(isFailoverActive("opus")).toBe(false); // a closure arms nothing
+    expect(failoverLog.some((l) => l.includes("[Failover] CLOSED opus[0]"))).toBe(true);
+    expect(
+      failoverLog.some(
+        (l) => l.includes("[Failover] WALK sonnet one-shot") && l.includes("q1-ep@fake-q1")
+      )
+    ).toBe(true);
   }, 30_000);
 });
 

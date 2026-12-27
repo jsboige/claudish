@@ -32,6 +32,8 @@ Only the two serving routes forward (`forwardToUpstream` has exactly two call si
 
 `CLAUDISH_NO_ANTHROPIC=1` (was set on every machine ≠ ai-01; withdrawal in progress since 13/11, see the gotcha in §Relay / Sidecar Mode below) makes `getHandlerForRequest` reroute any bare native (`isNative`) target to the budget `modelMap.sonnet` instead of real `api.anthropic.com`. Depth-guarded recursion + a fail-closed refusal handler prevent both infinite loops and leaks on a misconfigured mapping. See memory `leak-policy-binary-by-machine`.
 
+On this base (`replatform/v15`), **the reroute is not landed and the flag is inert** — coordinator decision of 21/12 (#1361, comment of 21/12 23:56Z): the base lands without the reroute because the flag is being withdrawn seat by seat (#1259, Q56 b), and re-attaching it would carry forward code that is being removed. `git grep CLAUDISH_NO_ANTHROPIC -- packages/cli/src` finds comments only (no source reads it at run time); the compose passthrough and its comment stay until the last seat has withdrawn, and leave at that landing cleanup. So on a v15 image every reroute sentence in this file (the `count_tokens` consequence, the deep-probe role-shaped id, the gotcha in §Relay / Sidecar Mode) describes **main's line**: a v15 AUTONOMOUS seat's native request goes to `api.anthropic.com` with the client's own credential, or is refused locally by #296 when there is none — the target state of #1259. Main keeps the reroute and announces it (#1259 C, PR #1615, `dd33f6c0`); that fix does not port here — it announces a branch this base does not have.
+
 ## Compression (Phase B, WAN only)
 
 LAN sidecars do **not** compress (the hub decompresses to proxy anyway; the LAN isn't the bottleneck). WAN externals (po-2025, web1 → models.myia.io) set `CLAUDISH_RELAY_COMPRESS=1` → native `Content-Encoding: gzip` on the **request body only** (never the SSE response — gzip buffering would risk a hang). The uplink (system + history + tools) is the constrained asymmetric direction.
@@ -750,6 +752,234 @@ vs `claudish-sidecar`); `scripts/install-sidecar.ps1` sets it per machine. Pass-
 **per-variable** in compose — a variable absent from the list silently never reaches the container,
 which is how `CLAUDISH_FAILOVER_*_RESET` was inert until `ffb7f39`.
 
+## A hub-only model refused by a seat that answered locally (#1405)
+
+A relay seat holds no credential for a model only the hub serves. That is by design, and it stays
+invisible while the forward succeeds. When the seat answers locally instead (AUTONOMOUS after two
+heartbeat failures, or a forward that fell through), the local router used to throw the plain-seat
+`RoutingError`, and the client got a **terminal 400** `No credentialed providers in chain for "…"`
+with a `claudish login …` hint meant for a machine that owns the routing. No SDK retries a 400.
+Measured on po-2028, 03/12: three flips, each followed 20 to 32 s later by a 400 on `gpt-6.1-terra`,
+and a 4 s probe timeout was enough to buy about 110 s of AUTONOMOUS.
+
+Since #1405, on a seat where `options.relay?.upstream` is set and **only** for that
+missing-credential class, both ingresses answer **503 `overloaded_error` + `retry-after: 30`**, naming
+the model and why the seat answered locally (`autonomous` or `forward-fell-through`), with one
+`[Route] relay local refusal -> 503 for "<model>" (<mode>)` line. The 400 stays on the hub, on a
+plain seat, and on a relay seat for every other no-route reason. `count_tokens` keeps the 400.
+
+- **Kill switch** `CLAUDISH_RELAY_LOCAL_REFUSAL_503`: unset or empty = the 503, `0` = the old 400.
+  Read per request, but it is in the compose list for the #310 reason above. It governs both
+  classes below.
+- **The budget cascade never walks this refusal.** The walk (#299-B) needs a handler that answered
+  with an overload. A `RoutingError` is thrown before any handler exists, and the cascade's catch
+  rethrows it on the nominal attempt (`stepIndex < 0`). The issue's "to arbitrate" section assumed
+  the opposite. `CLAUDISH_FAILOVER_OVERLOAD_WALK=0` governs the walk where it does apply.
+- **It becomes live at each seat's next recreate**, with the image that carries it. A seat on the
+  previous image still answers the 400.
+- **Not covered:** the flip aborts the forwards already in flight (`aborted-on-autonomous`), which
+  discards paid generations on the hub. That is a probe-budget question, not a status question.
+
+### The explicit `provider@model` variant joins the class (#1634)
+
+The #1405 change kept an EXPLICIT spec terminal everywhere ("an operator named a provider this seat
+was asked to serve"). On this fleet the premise does not hold: `cx@…` is the documented way for a client seat to
+reach the codex-lane models (the `terra` / `sol` / `luna` agent definitions pin it), and every relay
+seat lacks that credential by construction — only the hub holds it. On a seat answering locally the
+400 said "the request is invalid" where it meant "the hub did not take this one", and one per-request
+fall-through (`[Relay] forward failed (…) → this request served LOCALLY`) turned a transient forward
+failure into a failed sub-agent turn. No SDK retries a 400.
+
+Since #1634 two classes earn the 503 on a relay seat:
+
+- the chain miss (#1405), matched on the router's own words;
+- an explicit spec whose provider the router **knows** and this seat holds no credential for
+  (`Explicit model "…" could not be routed — its provider has no credential.`): same 503, same
+  `retry-after`, same message shape. The router's reason stays; its advice does not — `Set … (env,
+  config, or 1Password import)`, `Sign in with \`claudish login …\``, `Or set … to use a metered API
+  key instead`, `Get one at …` are for the hub. On this base the missing-credential hint has a
+  dual-mode shape main's has not, so the cut keeps the hint's FIRST sentence (the fact) and drops
+  every remedy that follows it.
+
+**The discriminator is typed, never prose-matched.** `RoutingError.kind` is set at each throw site
+(`explicit-no-credential`, `explicit-unknown-provider`, `url-model`, and on this base
+`endpoint-unavailable`; the default is `chain-miss`).
+A substring match on the wording can be forged from a request body: a model NAME that carries the
+sentence would buy the 503 for an unknown provider (pinned, for both classes).
+
+Still a terminal 400 on a relay seat:
+
+- an **unknown** provider (#1534; worded `Unknown provider shortcut "…" in "…"` on this base): a
+  typo or a reversed spec is a wiring fact, and a `retry-after` would send the client back into a
+  request no hub can serve either;
+- a **URL model**: `custom-url` is not a provider name — it names an endpoint no hub serves on this
+  seat's behalf;
+- on this base, an explicit spec whose endpoint left a **recorded reason** (a malformed base-URL
+  override, a name collision — `getEndpointUnavailableReason`): a wiring fact about the endpoint,
+  never a missing credential.
+
+A plain seat keeps both 400s with their advice, and `count_tokens` keeps the 400 for both classes.
+
+- **No cascade interaction** — the same path as #1405: the error is thrown before any handler exists
+  and the cascade's catch rethrows it on the nominal attempt (`stepIndex < 0`), so the 503 is built
+  downstream of the walk. Pinned: no `[Failover]` or `[Nominal]` line on the journal,
+  `getActiveFailovers()` empty, and `isQuotaExhaustion(429, <message>)` false.
+- **Live at each seat's next recreate**, like #1405. The post-deploy read on a relay seat: the next
+  fall-through of a `cx@` request answers 503 in the client transcript, with one
+  `[Route] relay local refusal -> 503 for "cx@…" (forward-fell-through)` line in the sidecar log.
+
+On this base (`replatform/v15`, port of 26/12): the route's catch redacts the router's text with
+`redactForClient` before it reaches the client, so the 503's message takes the same pass — never a
+second, unredacted door for the same text.
+
+### The hop that refuses the seat's OWN credential joins the class (#1963, ported 26/12)
+
+The #1405/#1634 gate fires only while the seat has **no** credential for the route. A credential
+that is present but **dead** keeps the route open and fails one request later, one wire further out.
+Measured on ai-01, 23/12 21:30Z: during a 64.8 s AUTONOMOUS episode (`forward-connect`), a bare
+`gpt-6-luna` resolved through the `gpt-*` chain to its only credentialed hop (OpenRouter — the
+seat's own key, refused by its issuer), and the caller received the issuer's own `401
+{"error":{"message":"User not found.","code":401}}` — a sentence that reads as *the caller's* key
+being unknown, on a turn retried for over a minute. #1405's refusal never fired: the seat held a
+credential, it was dead.
+
+On a seat where `options.relay?.upstream` is set, a hop answer that is a refusal of the credential
+this proxy presented is answered by **the same #1405 wire** — 503 `overloaded_error` +
+`retry-after: 30`, `isQuotaExhaustion` false — naming the model, why the seat answered locally,
+and the hop that refused. Three properties make it safe:
+
+- **The discriminator is TYPED, never a status and never prose.** A bare status cannot separate the
+  three 401s a proxy can hold: an upstream hop's refusal (this class), the seat's OWN 401 to a keyless
+  client (#412 — terminal, must reach that client unchanged), and the **hub's** 401 passed through on
+  a NOMINAL forward (a fact about the hub's credential; the hub owns it). Only the first is marked,
+  at the single site that builds the terminal envelope of an upstream error in `ComposedHandler`:
+  **`x-claudish-upstream-auth: refused`** (exact value, the #1213 convention), plus the hop name held
+  in-process per request (a WeakMap on the Context). The conversion gate reads **both** the typed
+  marker and the local-answer mark below, so a plain seat keeps its answer verbatim — it merely
+  *gains* the header, which is how a caller can now tell "my key was refused" from "the proxy's key
+  was refused". Rebuilt responses carry the marker across explicitly (`carryUpstreamAuthRefusal` —
+  a rebuild loses response identity while keeping headers, #1142's `withBudgetRelease`).
+  **On this base**, a hop's 401 is remapped to the terminal 400 `invalid_request_error` envelope
+  before it leaves `ComposedHandler` (`isTerminalError(401)` → `terminalOut`), so the marker rides
+  that 400 and the predicate's status conjunct names 400 here; main keeps the hop's 401.
+- **The wording carries no issuer sentence and no quota vocabulary.** `relayLocalAuthRefusalMessage`
+  shares #1405's mode sentences verbatim (`relay-local-answer.ts` is the single table), adds the hop
+  in the seat's own routing spelling, and never repeats "User not found." — the issuer's sentence
+  stays in the hop's own log line and the route's journal line
+  `[Route] relay local auth refusal -> 503 for "<model>" (<mode>): local hop <hop> answered HTTP 401
+  to this seat's credential`.
+- **The kill switch is #1405's own** — `CLAUDISH_RELAY_LOCAL_REFUSAL_503` governs both classes; with
+  `0` the terminal envelope passes through, still typed by the marker. A non-401 upstream error
+  (403, 429…) is never converted: a 403 about scope is not a credential the hub could replace.
+
+v15 has no usage ledger (#1697 is main-only): the durable trace here is the route's journal line
+and the hop's own `Error [OpenRouter]: HTTP 401` line.
+
+**An error answer of the local serving pipeline names its route (#1963 B).** An answer the seat
+produced itself after the routing decision carries **`x-claudish-relay-local: autonomous |
+forward-fell-through | loop-back`** — one vocabulary shared with the #1405 message, so a header and
+a sentence never disagree. Only answers with status ≥ 400: a healthy locally-served 200 is NOT
+labelled, deliberately — that label would mean rebuilding a live SSE stream on the path that runs
+while the hub is down. The mark is set right after the relay branch decides not to forward, and the
+label is applied by a route middleware (`labelRelayLocalErrorAnswer`, on both ingresses: Hono — a
+middleware must assign `c.res`, not return a response, when the route has already finalised). A
+forward that the hub answered — including the hub's own 401 — carries no label.
+
+Stated coverage: answers returned **before** the routing decision carry no label (the bad-JSON
+400, the drain-freeze 503 and the lane-stop refusal return above the relay branch). On `/v1/messages`
+this base has no `missing required field: model` guard above the branch (#1422 is main-only), so
+there is no in-guard label to carry; on `/v1/chat/completions` that guard sits after the branch and
+the mark, so the middleware labels it with the stored mode.
+
+A pin added with #1977's follow-up (review 25/12, #2000): on `/v1/chat/completions` a **hub error
+answer carries no label** — the forward that ANSWERED returns above the mark, so a refactor that
+marked the request BEFORE the forward would label the hub's own error as a local answer. (Main's
+sibling pin — the usage ledger writes the OpenAI ingress's answer before the rebuild — does not
+travel: this base has no usage ledger.)
+
+**The mode is the one DECIDED AT ROUTING, not the relay state at the answer (review 24/12).** The
+route reads `relay.alive` once, before its relay branch, and stores the resulting mode with the mark
+(`markRelayLocalAnswer(c, mode)`); the label, the #1405 sentence and the #1963 (A) conversion all
+read that stored mode. Reading the liveness later names a route the request did not take: a request
+routed while AUTONOMOUS whose local serve outlasts the hub's recovery was labelled
+`forward-fell-through`, i.e. a forward that never happened. The mirror case: the forward that fails
+and *is* the failure that flips the seat — the route was a fall-through.
+
+Not covered, stated: the native lane's own 401s (#296 is a 403) are not marked; the marker is
+per-process, so it does not survive a hub hop — exactly what the NOMINAL-forward rule needs. The
+OAuth-refresh 401 (the auth-retry path of `composed-handler.ts`) is not marked either — and NOT
+because no hop answered: the provider answered twice and refused the refreshed credential too. The
+reason is the SITE: the marker is written at one place (the main non-ok answer) and that path
+builds its own response object, so that 401 is neither typed nor converted — named here rather than
+hidden. A 403 is terminal on this base too and leaves as the 400 remap, still unmarked. And when a
+multi-hop chain fails entirely — two credentialed hops both answering 401, or any chain whose
+candidates all refuse — what the caller receives is the fallback handler's OWN answer, built
+without the upstream-auth marker, so (A) does not apply there.
+
+### The stored-key startup probe (C) — opt-in, an observation, never an actuator
+
+(Ported 26/12.) (A) and (B) make a dead stored key *survivable*; they do not say it is
+dead. The third measure is the one that would have surfaced the root cause before a caller hit it:
+a **bounded probe of the stored keys against their issuer's own free read-only auth endpoint**, run
+once at startup.
+
+- **Off unless asked.** `CLAUDISH_STORED_KEY_PROBE=1` (or `true`/`yes`) arms it; unset, empty, `0`
+  or anything else = no fetch, no line beyond the stored-key load's, and `/health` carries **no**
+  `storedKeyProbe` field at all — "not measured" must never read as "all keys fine". Both names are
+  in the compose pass-through list (`${VAR:-}` makes *empty* the fleet default, which is off).
+- **Bounded, after the server listens, fire-and-forget.** `standalone-proxy.ts` calls
+  `startStoredKeyProbe()` after `createProxyServer` resolves; a start never waits on an issuer. One
+  pass at a time, sequential (a start is the wrong moment for a burst of egress), each key bounded
+  by `CLAUDISH_STORED_KEY_PROBE_TIMEOUT_MS` (default 5 000 ms, floor 500, ceiling 30 000; empty,
+  garbage, `0` or out-of-range fall back to the default — a bound must never be unbounded).
+- **Only providers that publish a free read-only auth endpoint are probed** (today:
+  `OPENROUTER_API_KEY` → `GET https://openrouter.ai/api/v1/auth/key`, Bearer). A provider without
+  one is not approximated by a paid call. Adding one is one row in `KEY_PROBE_SPECS` plus a test.
+- **Never a credential in a line or on /health.** The verdict names the VARIABLE and the issuer's
+  HTTP status, and carries a **12-hex SHA-256 prefix of the key** — the same fingerprint the
+  coordinator and ai-01 compared by hand on 24/12 to establish that both seats hold the same refused
+  key. The issuer's *body* is never read into a line: it can quote what was sent, and its
+  "User not found." is the exact sentence that read as the caller's own key being unknown.
+- **The vocabulary separates a verdict ON THE KEY from everything else** (review 24/12): `ok` — the
+  issuer answered **2xx**, nothing else; `refused` — 401/403; `inconclusive` — the issuer (or
+  something in front of it) answered *without saying anything about the key*: a 429, a 5xx, a 4xx
+  that is not 401/403, a 3xx — carrying the status; `unreachable` · `timeout` — nobody answered. A
+  probe built to stop a dead key from passing for a live one must not vouch for a key it did not look
+  at: a 503 reads `[KeyProbe] <VAR>: inconclusive HTTP 503 (key sha256:<fp>) — no verdict on this
+  key: the issuer answered, but not about it`, never `ok`. A **403 can come from an intermediary**
+  (a WAF, a geo block) rather than from the key: the status is on the line, so it reads as "refused
+  by something on the way" until confirmed against the issuer's own console. The probe never follows
+  a redirect (`redirect: "manual"`): on a followed one `Authorization` is dropped across origins,
+  while an `x-api-key` header is not guaranteed to be — the 3xx comes back as the answer and is
+  `inconclusive`. A refusal adds one `[KeyProbe] <VAR>: refused HTTP 401 (key sha256:<fp>) — the
+  issuer refuses this stored key; it stays in the chain until removed` line.
+- **It decides nothing.** No key is removed, no route changed, no failover armed: whether a refused
+  key is replaced or removed is the registry question `Q-OR-CLE-AI01`, and (A) already gives the
+  caller a retryable answer while it stands. On `/health` an armed probe reports where the pass
+  stands — `storedKeyProbe: { enabled: true, phase, keys }`: `phase: "probing"` (a pass is in
+  flight; before the first call the whole field is absent, it is never read as `probing`),
+  `"done"` (`keys` holds the rows), `"nothing-to-probe"` (armed, but
+  no probeable stored key is present: `keys` stays empty for good). An empty `keys` alone read
+  "still in flight" forever on such a seat (review 25/12).
+- **v15 port notes:** `loadStoredApiKeys()` is inline in `standalone-proxy.ts` here (#1525's module
+  is main-only); the probe reads the environment it filled, nothing else changes. This base has no
+  #791 `CLAUDISH_CONFIG_PATH` override and no usage-ledger field on `/health` (#1697 is main-only):
+  the route pins run against the sandboxed home, and `/health` gains `storedKeyProbe` alone.
+
+Pins: `fork/server/stored-key-probe.test.ts` (26: opt-in grammar, bound grammar, target selection,
+fingerprint shape, the five verdicts and their edges (2xx only is `ok`, 401/403 `refused`, every
+other status `inconclusive` with its status), the redirect never followed, the never-leak assertions
+on both the line and the serialized /health field, the phase vocabulary (probing → done with a
+probeable key; nothing-to-probe with none; the whole field absent before the first call, switch
+and key present in the environment), no-double-egress, three route pins on the real proxy —
+field absent with the switch off, verdict published with it on, and an issuer's 503 published as
+`inconclusive`, never `ok` — and the structural wiring pin on `standalone-proxy.ts`: the import and
+exactly one top-level `startStoredKeyProbe();` call, AFTER `createProxyServer` resolves. Removing
+the call left every behavioural pin green with the feature silently off (review 25/12)). The bound
+pin is awaited through `settleWithin` with a keep-alive interval: on bun 1.3.13 an abort-only wait
+neither aborts nor times the test out (#1487's trap, met here — the first version of this pin
+wedged the run with no `(fail)` line).
+
 
 ---
 
@@ -783,6 +1013,8 @@ Gotchas:
 - **An armed cascade is always hand-added, so it can live only in the container record (#141, fixed).** `install-sidecar.ps1` generates the per-machine `.env` with exactly `CLAUDISH_PROXY_KEY` / `CLAUDISH_RELAY_UPSTREAM` / `CLAUDISH_MACHINE` (#345, from `-Machine`) / `CLAUDISH_CONFIG_DIR` / `CLAUDISH_CAPTURE_HOST_DIR` / `CLAUDISH_HOST_PORT` / `CLAUDISH_CONTAINER_NAME` (+ optional `COMPRESS`/`NO_ANTHROPIC`/`CAPTURE_DIR=`) and **never a single `CLAUDISH_FAILOVER_*`** — arming is a provisioning act, not an install one. Until #141 the rewrite also **dropped** any that were there, so an armed state survived on `unless-stopped` luck alone; since #141 the installer carries runtime-policy lines over verbatim, **exits non-zero before writing** an `.env` that would gut a live armed cascade (`claudish-drain.ps1 -Recreate` refuses the same condition), and `-RebuildEnvFromContainer` recovers a state that exists only in the container. The 07/09 hub wipe was therefore not an operator slip but the tool's default outcome — the hub only survives because po-2025 maintains `D:\claudish-shadow\.env` by hand, and that file carries **17 armed** of the 23. **Before any sidecar recreate: diff the target env file against `docker inspect`'s `.Config.Env` on NON-EMPTY assignments, and reconstruct the file first** (its output carries `CLAUDISH_PROXY_KEY` — local file only, never committed, never printed). ⚠ **Diff by value, not by name**: every container shows all 23 names whatever its state, so a name diff answers a different question than the one asked — it was wrong about ai-01 (reported armed, actually **0 non-empty**, 2026-09-19), and it is what makes a partially-filled file deceptive (po-203: 16 lines in the file look recreatable, and whether the 7 absent names matter depends entirely on whether they hold values). `install-sidecar.ps1 -RebuildEnvFromContainer` does this correctly and is the tool to use rather than a hand-rolled grep.
 - **The relay branch must stay before `interceptWebTools` / `getHandlerForRequest` / `logRequest`** in the `/v1/messages` route — that ordering is what makes capture mode-aware for free.
 - **A forward connect failure gets exactly one retry (+250 ms) before falling through (#80 part 2)** — the container → `host.docker.internal` tunnel resets chronically (~1 per 8 min measured over 12 h, 87 failures). A connect failure fails in milliseconds, so the retry absorbs the blip at no perceptible cost, and an **absorbed retry does not `markFail`** — the chronic blips no longer feed the AUTONOMOUS hysteresis nor divert requests to the local cascades (invisible to the central capture, and potentially PAYG where the hub's subscriptions would have served). A header deadline is never retried (that would double the budgeted stall), nor is an HTTP 5xx (the hub answered; hysteresis owns it). `[Relay] forward connect failed (…) — retrying 1/1` is the countable marker.
+- **A forward's header wait is bounded by the relay alone since #1590** — both forward legs (`forwardToUpstream` and the #170 re-forward) pass Bun's `timeout: false`. Measured on bun 1.4.5: the runtime's own fetch timeout is a **≈300 s wait-for-headers bound enforced by a sweep about every 60 s** that kills every expired fetch at the same millisecond, so it fired *before* the 360 s `FORWARD_HEADERS_TIMEOUT_MS`; its `TimeoutError` was caught as a connect failure, the request was POSTed to the hub a second time, and the fallthrough arrived at the 360 s deadline instead of ~300 s (38 retries in 8 one-instant batches on the ai-01 sidecar, 08/12 — 37 duplicate forwards, none of them liveness evidence). A `TimeoutError` is now a header deadline exactly like an `AbortError`: **no retry, no `markFail`**, labelled `header-timeout after <elapsed>ms (runtime fetch timeout)` — the wait the request actually spent, never the configured 360 000. `bun-types` 1.3.x does not know `timeout`, hence the `RequestInit & { timeout?: number | false }` annotation. ⚠ A lone probe that idles < 300 s cannot see the bound — a lone fetch dies at 360.3 s (the first sweep finds it a few ms short), and staggering is what exposes the sweep. The bound is on the **headers** only: a body that streams for 420 s after a 5 s header wait is not cut. Pins: `relay.test.ts` "a runtime fetch timeout is a header deadline (#1590)" — 4 tests, one mutant per guard (break, `markFail`, each leg's `timeout: false`). **v15 port (main `175362aa`, #1594):** same two legs (the line numbers differ; this base has no separate buffered-forward leg — `forwardToUpstream` owns the `stream:false` answer too).
+- **That bound sits on every bare `fetch` in the process — the hub's provider calls included — but on the hub no provider call has been seen to die of it.** The mechanism is **measured in the image against a loopback sink** (08/12, bun 1.4.5, no provider reached): a fetch that withholds its headers past ~300 s dies on `TimeoutError` (`code=23`), and `classifyConnectionError` does not recognise it. **Read in code, not observed:** that death is rethrown — the route's 500 on a solo handler, `[Fallback] … error: The operation timed out., trying next provider...` in a chain — and no transport under `providers/` sets `timeout`, so nothing shields a provider call from it. **On the hub, its own journal for 08/12 03:45→23:40Z shows no provider call ending this way**: 0 `[Proxy] ERROR 500 on POST`, 0 `operation timed out` on a provider call, and the 7 `TimeoutError` lines are all `[ClientGone] … (OpenAITimeoutError)` — `stream:false` clients leaving, 16:01–16:09Z. **The client's departure is wired into that fetch for `stream:false` only** (`syncClientAbortSignal` returns `undefined` for `stream:true`, the #1209 scoping): in-image, a `stream:false` client leaving at +3.243 s had its provider call cancelled 17 ms later, while a `stream:true` client leaving at +9.025 s — its request signal aborted 1 ms later by the runtime — left its provider call alive 357.4 s more, until the runtime killed it. The 37 replays of the 08/12 incident were all `stream:true`, so each re-POSTed forward left one such call on the hub — **and the hub then served them late; the runtime is not what killed them**: 95 `[ttft]` lines for glm-5.4 between 16:06:41Z and 16:26:44Z, `headers=` from 204 s to 623 s. `headers=` counts from `handle()` entry, so it includes the `enqueueRequest` queue and any in-handler retry — it is not the age of one fetch, and 623 s does not contradict the ~300 s bound. **The local transport now passes `timeout: false`** (`LocalTransport.getRequestInit()`): Bun does not honour the undici agent's 10-minute `headersTimeout` (that init verbatim died at 360 458 ms; with `timeout: false` the headers arrived at 420 006 ms), so the 10-minute signal is the only bound left — and it stays in force: on a 5 s stand-in, a withheld-header call was cut at 5 011 ms, a trickled body at 5 001 ms (the 10 minutes are a **total** for the call), and a client-gone signal combined by `combineAbortSignals` at 2 008 ms. Signal and runtime bound die with the same shape (`TimeoutError`, `code=23`, `The operation timed out.`), so the elapsed time, not the name, tells which one fired. **Scope:** `LocalTransport` serves only the prefix-resolved local providers (`ollama`/`lmstudio`/`vllm`/`mlx`) and URL models (`proxy-server.ts:877`, `:899`); the hub's own self-hosted models (`vllm-myia`, `frognano`, `mellum`, `voltron-harness`) are `customEndpoints` with `format`, riding `OpenAIProviderTransport` (`custom-endpoints-loader.ts:176`), a bare fetch — **this change does not reach them**, and the day's journal shows no `Created local provider handler` line. **Trade-off, stated:** a local `stream:true` call whose client has left can now hold its slot or KV cache up to 600 s instead of ~360 s — accepted, the undici ten minutes were the intent for a slow prefill; neither the benefit nor the risk shows on today's traffic (largest `headers=` among the self-hosted models on 08/12: 9.5 s swift, n=3 683; 5.1 s frognano, n=1 238; 0.5 s mellum, n=773). The cloud transports are unchanged on purpose — lifting their bound without wiring the streaming departure would make the orphaned calls live longer; the hub owner keeps it until #1209 is wired (08/12). Pins: `providers/transport/local.test.ts`. **v15 port (main `1cff20a8e`, #1598):** the bullet is main's record; its line numbers are main's. Same one-line change on this base (`LocalTransport.getRequestInit()`: `timeout: false`), pinned by the same three titles in `providers/transport/local.test.ts` (the file already existed here for Ollama-backend detection).
 - **A relayed non-OK response left NO local trace before #763, so the emitting seat could not answer "did it pass through me?" from its own logs.** By construction: `[ttft]` is written on the first USEFUL event (a 4xx has none), `[Request]` comes from `logRequest` — never reached on the relay branch — and a nominal relay writes no capture on purpose (the hub captures centrally). A burst of rejected requests therefore looked exactly like a burst that bypassed the sidecar; measured 29/10 on po-2024, 26 `POST /v1/chat/completions` rejected 400 before inference (bodies 890 524 → 1 002 085 bytes) left **zero** lines naming the route in 112 log lines. Since #763 every non-OK that is passed through emits **one bounded line**, `[relay] upstream-nonok status=… route=… bytes_in=… bytes_out=…` — never a body, never a header value (the docker log is readable by the whole hub, the same discipline as #761's STEP-ADVANCE marker), and `bytes_in` is the **pre-gzip** request size so a compressing WAN external and a LAN sidecar stay comparable. A 529 and a marked drain-freeze 503 keep their own single line (a different fact: "no local replay") and emit no marker — one event, one line. Instrumentation only: no new retry, no capture, no behavior change on any path.
 - ⚠ **Two upstream failure signatures — only one is a client-side transport artifact.** A **connect** failure (fails in ms, absorbed by the +250 ms retry above) is client-side transport **only under #80's precondition — the hub independently reachable at the same moment**; a refusal with the hub down is the hub, not the transport. **TCP accepted with an invalid response** is *hub-end unavailability on that window*, and it **is client-visible on the WAN entry** — generalising the #80 sentence to every relay flap is how the fleet ledger kept writing *"impact client nul"* beside episodes that cost real client requests. A flap reads hub *reachability from the relay*, never cause location. Count WAN client impact from the **ingress IIS log** (`W3SVC49`, status/substatus/win32 columns — its own ingress only), **never from the relay's own tally** — its 2-consecutive-failure heartbeat is blind to single-minute blips. Evidence and day-scale correlation — the 08:50:56Z replacement is **corroborated hub-side and attributed to a Docker Desktop engine recovery** (same container id restarted, no `create` in the window; the earlier `com.docker.compose.replace` hypothesis is refuted; #419 reconciled 10/10): `docs/reference/relay-internals.md` § *The two upstream failure signatures*.
 - **`hub HTTP 500` is the *relay's* reading, and until #212 the hub could not corroborate it — read the hub's own stall signature before hunting a provider.** `relay.ts` maps `res.status >= 500` to `markFail(forward-http-${status})` and so arms the AUTONOMOUS hysteresis on the status alone, whatever produced it — with **two carve-outs, both pass-throughs because in both the hub answered and is alive**: a relayed **529** (a provider's overload, #299 A) and a **503 marked `x-claudish-drain-freeze: 1`** (the hub's own drain window, #318) reach the client with no `markFail` and no local replay; every other 5xx, and an unmarked 503, keeps the fallthrough. The same rebuild now also relays `retry-after` on **every** non-streaming error (a hub-relayed 429 reaches the client with its `Retry-After`, which Claude Code honors) and re-emits the drain-freeze marker so the pass-through composes across A→B→hub chains. Measured 2026-09-22 `03:18:02→03:19:48Z` (hub po-2025, 106 s): **18 requests across 6 machines (po-2023…po-2027, ai-01) and 4 models** got no response at all, the hub logged **nothing** for any of them — no `[ttft]`, so no upstream was ever reached — while its per-minute throughput collapsed `32 → 4 → 1 → 24`. Two exclusions to reuse rather than re-derive: the compaction (its `compaction.log` is **UTC**: `01:50:15Z→02:43:22Z`, ended **35 min before**) and the drained restart (`02:03:01Z`, **1h15 before**, 0 streams cut). The decisive evidence was the **host's** log, not the proxy's: `Tcpip` **4231 ephemeral-port exhaustion** (1×/day on 4 of the last 7 days, dynamic range at the Windows default 16384, `TcpTimedWaitDelay` unset) and `DNS-Client` **1014**. The general instrument rule this leaves behind: the hub's `/v1/messages` and `/count_tokens` 500 branches logged through `log()` — **file-only, a no-op with debug off, which is how a hub runs** — so *an empty hub log was never evidence of a healthy hub*; since #212 both branches emit `[Proxy] ERROR 500 on POST <path>` via `logStderr`.
