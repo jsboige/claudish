@@ -285,7 +285,7 @@ describe("#1953 withPinnedSearchBackend: the guard itself", () => {
     }
   });
 
-  test("an env var that was UNSET is deleted again, never the string \"undefined\"", async () => {
+  test('an env var that was UNSET is deleted again, never the string "undefined"', async () => {
     const before = snapshot();
     try {
       for (const n of NAMES) delete process.env[n];
@@ -3710,31 +3710,31 @@ describe("Regression: web search remap to client WebSearch tool_use", () => {
   // is what their assertions discriminate on.
   test("web_search tool call WITHOUT WebSearch declared → suppression fallback, stop_reason=end_turn", async () => {
     await withPinnedSearchBackend(async () => {
-    const createStreamingResponseHandler = await getParser();
-    const adapter = await getDefaultAdapter();
-    const ctx = createMockContext();
+      const createStreamingResponseHandler = await getParser();
+      const adapter = await getDefaultAdapter();
+      const ctx = createMockContext();
 
-    const response = createStreamingResponseHandler(
-      ctx,
-      sseToResponse(WEB_SEARCH_TOOLCALL_SSE),
-      adapter,
-      "glm-5.1",
-      null,
-      undefined,
-      [READ_SCHEMA] // no WebSearch in the request
-    );
+      const response = createStreamingResponseHandler(
+        ctx,
+        sseToResponse(WEB_SEARCH_TOOLCALL_SSE),
+        adapter,
+        "glm-5.1",
+        null,
+        undefined,
+        [READ_SCHEMA] // no WebSearch in the request
+      );
 
-    const events = await parseClaudeSseStream(response);
+      const events = await parseClaudeSseStream(response);
 
-    // No tool_use leaks through (web_search must not reach the client)
-    expect(extractToolNames(events)).toHaveLength(0);
+      // No tool_use leaks through (web_search must not reach the client)
+      expect(extractToolNames(events)).toHaveLength(0);
 
-    // Results (or a graceful degradation notice) are injected as text
-    expect(extractText(events)).toContain("[Web search");
+      // Results (or a graceful degradation notice) are injected as text
+      expect(extractText(events)).toContain("[Web search");
 
-    // Legitimate end_turn: without WebSearch declared the client could not
-    // execute a remapped tool anyway (e.g. sub-agents without web tools).
-    expect(extractStopReason(events)).toBe("end_turn");
+      // Legitimate end_turn: without WebSearch declared the client could not
+      // execute a remapped tool anyway (e.g. sub-agents without web tools).
+      expect(extractStopReason(events)).toBe("end_turn");
     });
   });
 
@@ -3747,9 +3747,9 @@ describe("Regression: web search remap to client WebSearch tool_use", () => {
   // of range. The search itself was also silently dropped on this ending.
   test("web_search call + <searchWeb> tag + finish=stop → contiguous indices, no hole (Hermes IndexError 15/10)", async () => {
     await withPinnedSearchBackend(async () => {
-    const createStreamingResponseHandler = await getParser();
-    const adapter = await getDefaultAdapter();
-    const ctx = createMockContext();
+      const createStreamingResponseHandler = await getParser();
+      const adapter = await getDefaultAdapter();
+      const ctx = createMockContext();
 
       const raw = [
         `data: {"id":"c1","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"role":"assistant","reasoning_content":"checking"},"finish_reason":null}]}`,
@@ -3795,7 +3795,7 @@ describe("Regression: web search remap to client WebSearch tool_use", () => {
         .map((e) => e.data.index);
       expect(starts).toEqual([0, 1, 2]);
 
-    expect(extractStopReason(events)).toBe("end_turn");
+      expect(extractStopReason(events)).toBe("end_turn");
     });
   });
 
@@ -3809,51 +3809,51 @@ describe("Regression: web search remap to client WebSearch tool_use", () => {
   // as injected text.
   test("suppressed web_search first + buffered real tool + finish=stop → [0,1] exact, structured query injected (review #485 probe)", async () => {
     await withPinnedSearchBackend(async () => {
-    const createStreamingResponseHandler = await getParser();
-    const adapter = await getDefaultAdapter();
-    const ctx = createMockContext();
+      const createStreamingResponseHandler = await getParser();
+      const adapter = await getDefaultAdapter();
+      const ctx = createMockContext();
 
-    const raw = [
-      `data: {"id":"c1","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_ws_first","type":"function","function":{"name":"web_search","arguments":"{\\"query\\":\\"shapley 1967 balanced sets\\"}"}}]},"finish_reason":null}]}`,
-      "",
-      `data: {"id":"c1","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"content":"Checking sources."},"finish_reason":null}]}`,
-      "",
-      `data: {"id":"c1","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"tool_calls":[{"index":1,"id":"call_rd","type":"function","function":{"name":"Read","arguments":"{\\"file_path\\":\\"notes.txt\\"}"}}]},"finish_reason":null}]}`,
-      "",
-      `data: {"id":"c1","object":"chat.completion.chunk","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":15,"completion_tokens":9}}`,
-      "",
-      "data: [DONE]",
-      "",
-    ].join("\n");
+      const raw = [
+        `data: {"id":"c1","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_ws_first","type":"function","function":{"name":"web_search","arguments":"{\\"query\\":\\"shapley 1967 balanced sets\\"}"}}]},"finish_reason":null}]}`,
+        "",
+        `data: {"id":"c1","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"content":"Checking sources."},"finish_reason":null}]}`,
+        "",
+        `data: {"id":"c1","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"tool_calls":[{"index":1,"id":"call_rd","type":"function","function":{"name":"Read","arguments":"{\\"file_path\\":\\"notes.txt\\"}"}}]},"finish_reason":null}]}`,
+        "",
+        `data: {"id":"c1","object":"chat.completion.chunk","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":15,"completion_tokens":9}}`,
+        "",
+        "data: [DONE]",
+        "",
+      ].join("\n");
 
-    const response = createStreamingResponseHandler(
-      ctx,
-      sseToResponse(raw),
-      adapter,
-      "glm-5.3",
-      null,
-      undefined,
-      [READ_SCHEMA] // no WebSearch in the request
-    );
+      const response = createStreamingResponseHandler(
+        ctx,
+        sseToResponse(raw),
+        adapter,
+        "glm-5.3",
+        null,
+        undefined,
+        [READ_SCHEMA] // no WebSearch in the request
+      );
 
-    const events = await parseClaudeSseStream(response);
+      const events = await parseClaudeSseStream(response);
 
-    // The real buffered tool ships (buffered-flush on a "stop" ending)
-    expect(extractToolNames(events)).toContain("Read");
+      // The real buffered tool ships (buffered-flush on a "stop" ending)
+      expect(extractToolNames(events)).toContain("Read");
 
-    // The suppressed call's query reaches the client as injected text
-    const text = extractText(events);
-    expect(text).toContain("shapley 1967");
+      // The suppressed call's query reaches the client as injected text
+      const text = extractText(events);
+      expect(text).toContain("shapley 1967");
 
-    // Exact coverage — the hole IS the crash. Measured on origin/main with
-    // this exact wire: the suppressed call's reservation puts the text at
-    // index 1 and the tool at 2, i.e. starts [1,2] with a HOLE at index 0 —
-    // the Anthropic SDK dies on the gap. The fix reserves nothing for a
-    // suppressed call: starts [0,1], no hole.
-    const starts = events
-      .filter((e) => e.data?.type === "content_block_start")
-      .map((e) => e.data.index);
-    expect(starts).toEqual([0, 1]);
+      // Exact coverage — the hole IS the crash. Measured on origin/main with
+      // this exact wire: the suppressed call's reservation puts the text at
+      // index 1 and the tool at 2, i.e. starts [1,2] with a HOLE at index 0 —
+      // the Anthropic SDK dies on the gap. The fix reserves nothing for a
+      // suppressed call: starts [0,1], no hole.
+      const starts = events
+        .filter((e) => e.data?.type === "content_block_start")
+        .map((e) => e.data.index);
+      expect(starts).toEqual([0, 1]);
     });
   });
 });
@@ -3997,47 +3997,47 @@ describe("Regression: three-way web-tool disposition (Hermes fix #2)", () => {
 
   test("three-way lane 3 twin: nothing declared → suppressed, injected, end_turn", async () => {
     await withPinnedSearchBackend(async () => {
-    const createStreamingResponseHandler = await getParser();
-    const adapter = await getDefaultAdapter();
-    const ctx = createMockContext();
+      const createStreamingResponseHandler = await getParser();
+      const adapter = await getDefaultAdapter();
+      const ctx = createMockContext();
 
-    const raw = [
-      `data: {"id":"c9","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_ws_sup","type":"function","function":{"name":"web_search","arguments":"{\\"query\\":\\"core 1962\\"}"}}]},"finish_reason":null}]}`,
-      "",
-      `data: {"id":"c9","object":"chat.completion.chunk","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":11,"completion_tokens":6}}`,
-      "",
-      "data: [DONE]",
-      "",
-    ].join("\n");
+      const raw = [
+        `data: {"id":"c9","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_ws_sup","type":"function","function":{"name":"web_search","arguments":"{\\"query\\":\\"core 1962\\"}"}}]},"finish_reason":null}]}`,
+        "",
+        `data: {"id":"c9","object":"chat.completion.chunk","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":11,"completion_tokens":6}}`,
+        "",
+        "data: [DONE]",
+        "",
+      ].join("\n");
 
-    const response = createStreamingResponseHandler(
-      ctx,
-      sseToResponse(raw),
-      adapter,
-      "glm-5.3",
-      null,
-      undefined,
-      [
-        // a tool is declared, but no web tool — lane 3
-        {
-          name: "Read",
-          description: "Read a file",
-          input_schema: {
-            type: "object",
-            properties: { file_path: { type: "string" } },
-            required: ["file_path"],
+      const response = createStreamingResponseHandler(
+        ctx,
+        sseToResponse(raw),
+        adapter,
+        "glm-5.3",
+        null,
+        undefined,
+        [
+          // a tool is declared, but no web tool — lane 3
+          {
+            name: "Read",
+            description: "Read a file",
+            input_schema: {
+              type: "object",
+              properties: { file_path: { type: "string" } },
+              required: ["file_path"],
+            },
           },
-        },
-      ]
-    );
+        ]
+      );
 
-    const events = await parseClaudeSseStream(response);
+      const events = await parseClaudeSseStream(response);
 
-    // Suppressed and injected (SearXNG unavailable here → the degradation
-    // notice carries the query), the turn ends — subagent semantics unchanged
-    expect(extractToolNames(events)).toHaveLength(0);
-    expect(extractText(events)).toContain("core 1962");
-    expect(extractStopReason(events)).toBe("end_turn");
+      // Suppressed and injected (SearXNG unavailable here → the degradation
+      // notice carries the query), the turn ends — subagent semantics unchanged
+      expect(extractToolNames(events)).toHaveLength(0);
+      expect(extractText(events)).toContain("core 1962");
+      expect(extractStopReason(events)).toBe("end_turn");
     });
   });
 });
