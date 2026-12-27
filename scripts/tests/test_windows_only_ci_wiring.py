@@ -405,6 +405,18 @@ def main():
     # ---- 3. the Pester gate of the readers exists, and runs in both lanes ----
     check("the Pester gate of the readers is a file of the suite the legs walk", os.path.isfile(GATE), GATE)
 
+    # ---- 4. the two shebang files stay LF on every checkout ----
+    # Measured on the windows-latest runner (PR #2048, 2026-12-27): with the
+    # runner's core.autocrlf=true, launch-env.test.ts read line 1 of these two
+    # files as "#!/usr/bin/env -S bun --no-env-file\r" and 2 of its 16 tests
+    # failed. That group runs on THAT runner; without the eol=lf attribute the
+    # checkout is CRLF and the shebang read is red again.
+    attrs = read(os.path.join(_ROOT, ".gitattributes"))
+    for shebang in ("packages/cli/src/index.ts", "packages/cli/bin/claudish.cjs"):
+        check(".gitattributes pins %s to LF (eol=lf)" % shebang,
+              re.search(r"^%s\s+text\s+eol=lf\s*$" % re.escape(shebang), attrs, re.M) is not None,
+              "the windows-only bun leg reads its shebang line byte-exact")
+
     print()
     if FAILS:
         print("FAILED: %d -> %s" % (len(FAILS), FAILS))

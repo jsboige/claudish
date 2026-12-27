@@ -10,3 +10,13 @@
 # fixture is committed, so it cannot enter history in the first place.
 # Keep them LF on every platform.
 *.sse text eol=lf
+
+# Shebang lines must end in LF on every platform. Under core.autocrlf=true (the
+# Windows runner default) these two files check out CRLF, line 1 reads
+# "#!/usr/bin/env -S bun --no-env-file\r", and the kernel would hand that \r to
+# bun in the argument. launch-env.test.ts reads line 1 byte-exact (lines 116 and
+# 126): measured on windows-latest in PR #2048 (2026-12-27), the windows-only
+# bun leg ran it and 2 of 16 tests failed on exactly these two reads. `text`
+# also normalizes a CRLF commit back to LF before it enters history.
+packages/cli/src/index.ts text eol=lf
+packages/cli/bin/claudish.cjs text eol=lf
