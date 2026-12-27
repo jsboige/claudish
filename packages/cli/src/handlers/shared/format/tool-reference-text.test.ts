@@ -46,7 +46,12 @@ describe("toolReferencesAsText", () => {
     const assistant = { role: "assistant", content: [{ type: "tool_reference", tool_name: "X" }] };
     const user = {
       role: "user",
-      content: [{ type: "tool_result", content: [{ type: "tool_reference" }] }],
+      content: [
+        {
+          type: "tool_result",
+          content: [{ type: "tool_reference" }, { type: "tool_reference", tool_name: "" }],
+        },
+      ],
     };
     expect(toolReferencesAsText([assistant], new Set())[0]).toBe(assistant);
     expect(toolReferencesAsText([user], new Set())[0].content[0].content).toEqual([]);

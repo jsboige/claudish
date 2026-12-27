@@ -587,13 +587,20 @@ describe("#2011 — deferred references on the messages route", () => {
   async function sendMessages(
     model: string,
     headers: Record<string, string> = {},
-    inputMessages: unknown = messages
+    inputMessages: unknown = messages,
+    inputTools: unknown = tools
   ) {
     hits = [];
     const res = await realFetch(`http://127.0.0.1:${proxyPort}/v1/messages`, {
       method: "POST",
       headers: { "content-type": "application/json", connection: "close", ...headers },
-      body: JSON.stringify({ model, max_tokens: 64, stream: true, messages: inputMessages, tools }),
+      body: JSON.stringify({
+        model,
+        max_tokens: 64,
+        stream: true,
+        messages: inputMessages,
+        tools: inputTools,
+      }),
     });
     await res.text();
     expect(res.status).toBe(200);
@@ -612,6 +619,32 @@ describe("#2011 — deferred references on the messages route", () => {
       expect(serialized).not.toContain("unsupported tool references omitted");
     }, 30_000);
   }
+  test("OpenAI cap: references name only tools surviving the 128-tool slice", async () => {
+    await spin({ "ref-ep": simple("oa", "openai") });
+    const many = Array.from({ length: 129 }, (_, i) => ({
+      name: i === 128 ? "CronList" : `tool_${i}`,
+      description: "test",
+      input_schema: { type: "object", properties: {} },
+    }));
+    const history = [
+      {
+        role: "user",
+        content: [
+          {
+            type: "tool_result",
+            tool_use_id: "t1",
+            content: [reference("tool_127"), reference("CronList")],
+          },
+        ],
+      },
+    ];
+    const wire = await sendMessages("ref-ep@fake-model", {}, history, many);
+    expect(wire.tools).toHaveLength(128);
+    const serialized = JSON.stringify(wire.messages);
+    expect(serialized).toContain("Loaded: tool_127. It is in your tool list now.");
+    expect(serialized).toContain("Not loaded: CronList. It is not in your tool list.");
+    expect(JSON.stringify(wire.tools)).not.toContain("CronList");
+  }, 30_000);
   test("an invalid nameless pointer still produces nonempty Anthropic result text", async () => {
     await spin({ "ref-ep": simple("anthropic", "anthropic") });
     const invalid = [
