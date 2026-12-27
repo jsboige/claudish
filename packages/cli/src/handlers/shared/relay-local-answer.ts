@@ -31,8 +31,9 @@
  * the very path that runs while the hub is down, where a rebuild defect would
  * leave the seat unable to serve at all (the never-hang constraint). An error
  * answer is a JSON body: rebuilding it costs nothing. A healthy local answer's
- * trace is the seat's journal line — this base (`replatform/v15`) has no usage
- * ledger (#1697 is main-only).
+ * trace is the seat's journal line: main's per-attempt ledger (#1697) and its
+ * `relay` field are not on this base, and upstream's own ledger
+ * (`native-ledger.ts`) says nothing about the relay.
  *
  * Leaf module — no env var, no import: the handlers layer must not reach the
  * fork server (the three-layer architecture), so the relay state arrives as a
