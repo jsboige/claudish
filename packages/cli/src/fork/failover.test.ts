@@ -60,6 +60,7 @@ import {
   isFailoverActive,
   isQuotaExhaustion,
   isRecovering,
+  isWiringError,
   machineArmBucket,
   markStepFailed,
   namedStreamNoticeTextForHeader,
@@ -3542,5 +3543,386 @@ describe("#609 — the in-request walk recurses into a nested delegation", () =>
       owner: { role: "sonnet", nominal: false, stepIndex: 1 },
     });
     // Same mutation: `null` — the test goes red at this assert.
+  });
+});
+
+// ── #1911, the classifier lot: `main`'s quota/wiring family, exact titles ─────
+//
+// The four describes `main`'s `fork/failover.test.ts` keeps for the two pure
+// classifiers — `isQuotaExhaustion — narrow on purpose`, `isWiringError — what
+// must never be advanced over`, `isQuotaExhaustion — captured production bodies
+// (7d, 6 providers)` and `isQuotaExhaustion — #140: per-minute bursts speaking
+// quota vocabulary` (24 pins). Ported test-only from `main` under its exact
+// titles: on this line the same two functions (`fork/failover.ts`) already
+// carry `main`'s bodies — `isQuotaExhaustion` byte-identical, `isWiringError`
+// and `burstRetryAfterMs` differing only in formatting. Comments are `main`'s,
+// with the S4-0 paragraphs re-written for this line, where upstream's
+// `handlers/shared/quota-exhaustion.ts` coexists with ours.
+//
+describe("isQuotaExhaustion — narrow on purpose", () => {
+  // #140: this body CONTAINS a wall keyword ("quota") — the old case matched no
+  // keyword at all and passed trivially, giving apparent coverage on exactly
+  // the property that was broken. The window, not the vocabulary, is what
+  // disqualifies it.
+  it("treats a per-minute burst that names 'quota' as NOT exhaustion", () => {
+    expect(
+      isQuotaExhaustion(
+        429,
+        "Quota exceeded for quota metric 'Generate requests per minute' and limit 'GenerateRequests per minute per project'"
+      )
+    ).toBe(false);
+  });
+
+  it("recognizes plan/quota exhaustion behind a 429", () => {
+    expect(isQuotaExhaustion(429, "weekly usage limit reached")).toBe(true);
+    expect(isQuotaExhaustion(429, '{"code":"insufficient_quota"}')).toBe(true);
+    expect(isQuotaExhaustion(429, "Throttling.AllocationQuota")).toBe(true);
+  });
+
+  it("recognizes 402 payment-required on status alone", () => {
+    expect(isQuotaExhaustion(402, "")).toBe(true);
+  });
+
+  it("recognizes provider-specific balance errors", () => {
+    expect(isQuotaExhaustion(400, '{"error":{"message":"Insufficient Balance"}}')).toBe(true);
+    expect(isQuotaExhaustion(500, "insufficient credit for this request")).toBe(true);
+  });
+
+  it("does NOT treat wiring mistakes as exhaustion", () => {
+    expect(isQuotaExhaustion(401, "invalid api key")).toBe(false);
+    expect(isQuotaExhaustion(404, "model not found")).toBe(false);
+    expect(isQuotaExhaustion(500, "internal server error")).toBe(false);
+  });
+
+  // S4-0 boundary pin (#28): the upstream twin predicate lives HERE on this line
+  // (`handlers/shared/quota-exhaustion.ts` — `isQuotaExhaustionError`) and gates
+  // on 401|403|429 because it feeds user-facing hints and chain-advance
+  // warnings. OURS decides model substitution, where 401 is a wiring
+  // mistake: substituting would hide a bad key behind a plausible-looking
+  // answer. A wall-worded 401 must still never arm here — pinned so any
+  // future unification "upward" fails on this line first.
+  it("401 NEVER arms, even when the body carries wall wording (S4-0 asymmetry pin)", () => {
+    expect(isQuotaExhaustion(401, "You've reached your usage limit for this billing cycle")).toBe(
+      false
+    );
+    expect(isQuotaExhaustion(401, '{"error":{"message":"quota exceeded for this plan"}}')).toBe(
+      false
+    );
+  });
+});
+
+// ── isWiringError ──────────────────────────────────────────────────────────────
+//
+// The gate on fail-forward. These cases are the ones that decide whether a
+// misconfigured cascade step surfaces or becomes permanently invisible, so each
+// assertion below is load-bearing rather than illustrative.
+
+describe("isWiringError — what must never be advanced over", () => {
+  it("treats auth/endpoint faults as wiring on status alone", () => {
+    expect(isWiringError(401, "")).toBe(true);
+    expect(isWiringError(403, "forbidden")).toBe(true);
+    expect(isWiringError(404, "")).toBe(true);
+  });
+
+  it("recognizes a mistyped model id behind a 400 (GLM code 1500, real body)", () => {
+    // Verbatim shape captured from GLM Coding. This is the case ai-01 raised:
+    // pure wiring, and neither 401 nor 404.
+    expect(
+      isWiringError(
+        400,
+        '{"object":"error","message":"Invalid model: gc@glm-5.4","type":"invalid_model","code":"1500"}'
+      )
+    ).toBe(true);
+  });
+
+  it("recognizes the same fault however the provider words it", () => {
+    expect(isWiringError(400, '{"error":{"message":"model not found"}}')).toBe(true);
+    expect(isWiringError(400, "Unknown model: foo")).toBe(true);
+  });
+
+  it("does NOT claim a payload-shape 400 — those are worth advancing over", () => {
+    // DeepSeek's real 400 (fixed in 911f426). Another provider may accept the same
+    // payload, so this must fail-forward rather than surface.
+    expect(
+      isWiringError(400, '{"error":{"message":"reasoning_content must be passed back"}}')
+    ).toBe(false);
+  });
+
+  it("does NOT claim transient upstream failures", () => {
+    expect(isWiringError(500, "internal server error")).toBe(false);
+    expect(isWiringError(502, "bad gateway")).toBe(false);
+    expect(isWiringError(429, "rate limited")).toBe(false);
+  });
+
+  it("is disjoint from isQuotaExhaustion on every real wall body", () => {
+    // A body must never be classified as both — quota is checked first in the
+    // cascade, but an overlap would mean one of the two matchers is too broad.
+    const walls = [
+      [429, "Usage limit reached for 5 hour. Your limit will reset at 2026-08-19 16:47:38"],
+      [
+        429,
+        "Token Plan usage limit reached: Upgrade your Token Plan or purchase Credits for more usage. (2056)",
+      ],
+      [
+        429,
+        "Your token-plan 1-week quota has been exhausted. The quota will reset at 08-18 10:07:00 UTC.",
+      ],
+    ] as const;
+    for (const [status, body] of walls) {
+      expect(isQuotaExhaustion(status, body)).toBe(true);
+      expect(isWiringError(status, body)).toBe(false);
+    }
+  });
+});
+
+// ── isQuotaExhaustion — CHARACTERIZATION against captured production bodies ────
+//
+// The cases above are synthetic: they state what we INTENDED the matcher to do.
+// The cases below are what six providers actually sent the production hub over
+// the seven days ending 2026-08-19, with their occurrence counts.
+//
+// This block passes by construction today. That is the point. It is a
+// characterization harness, not a bug report: when an upstream sync or a
+// refactor moves the matcher, it says whether the cascade still classifies
+// REAL walls the same way — and names the provider that moved, instead of
+// letting the cascade degrade in silence.
+//
+// Both predicates coexist on this line: `handlers/shared/quota-exhaustion.ts`
+// (upstream's `isQuotaExhaustionError`, feeding user-facing hints and
+// chain-advance warnings) and `fork/failover.ts`'s `isQuotaExhaustion` (ours,
+// deciding MODEL SUBSTITUTION — the costliest decision, hence the narrowness:
+// 401/404 never arm, and the #140 window guard keeps a per-minute burst from
+// burning the weekly switch). Do NOT unify them (#28, decided 2026-09-19):
+// the upstream twin carries bare "quota" with no window guard and a 401 in its
+// status gate, so a body like Google's per-minute 429 — or a wall-worded 401 —
+// would arm if it were the one consulted on an arming path.
+//
+// Deliberately NOT pinned: the only 402 in the capture store is a
+// `"provider":"Mockwall"` simulated record. No real 402 exists on any production
+// path — every wall across all six providers arrives as 429. Pinning a 402 as
+// "real" would encode a fiction. Likewise there is no DeepSeek or Mistral wall
+// here, and that is structural rather than a gap: DeepSeek is PAYG (it debits,
+// it does not wall) and Mistral sits last in the sonnet cascade with credit
+// remaining, so it receives no traffic. We invent neither.
+
+/** GLM Coding Plan — 5-hour window wall. 978× / 7d. Verbatim. MUST arm. */
+const GLM_1308_WINDOW_WALL =
+  '{"error":{"code":"1308","message":"Usage limit reached for 5 hour. Your limit will reset at 2026-08-12 18:58:34"}}';
+
+/** GLM Coding Plan — transient overload. 59× / 7d. Captured `error.message`. MUST NOT arm. */
+const GLM_1305_OVERLOAD = "The service may be temporarily overloaded, please try again later";
+
+/** GLM Coding Plan — plain per-request rate limit. 60× / 7d. Captured `error.message`. MUST NOT arm. */
+const GLM_1302_RATE_LIMIT = "Rate limit reached for requests";
+
+/** GLM Coding Plan — Fair Usage throttle. 1262× / 7d, the single most frequent. Captured `error.message`. MUST NOT arm. */
+const GLM_1313_FAIR_USAGE =
+  "Your account's current usage pattern does not comply with the Fair Usage Policy, and your request frequency has been limited";
+
+/** MiniMax Coding (haiku lane) — Token Plan wall. 666× / 7d. Verbatim. MUST arm. */
+const MINIMAX_PLAN_WALL =
+  '{"type":"error","error":{"type":"rate_limit_error","message":"Token Plan usage limit reached: Upgrade your Token Plan or purchase Credits for more usage. (2056)"},"request_id":"06cd2b0d6d5bff0be2821ef3b318dccd"}';
+
+/** MiniMax Coding — cluster overload. 5× / 7d, arrives as 529. Verbatim. MUST NOT arm. */
+const MINIMAX_OVERLOAD =
+  '{"type":"error","error":{"type":"overloaded_error","message":"The server cluster is currently under high load. Please retry after a short wait and thank you for your patience. (2064) (529)"},"request_id":"06cb511dd91128863d7ca1fbdedade75"}';
+
+/** Qwen Token Plan — weekly quota wall. 51× / 7d. Verbatim. DashScope envelope. MUST arm. */
+const QWEN_WEEKLY_WALL =
+  '{"code":"Throttling.AllocationQuota","message":"Your token-plan 1-week quota has been exhausted. The quota will reset at 08-18 10:07:00 UTC.","request_id":"fb4c609e-73a3-419f-8a3a-b4dbea11889e"}';
+
+/**
+ * Kimi Coding (kc@k3) — 5-hour rolling window spent. 2026-09-15, user-reported.
+ * Verbatim upstream message; the client renders the 403 as "Failed to
+ * authenticate", and a blanket `403 → wiring` rule compounded it, so the
+ * cascade surfaced the error instead of advancing to DeepSeek Flash beneath.
+ * MUST arm — a spent 5-hour window is a wall like any other.
+ */
+const KIMI_5H_WALL =
+  '{"error":{"type":"invalid_request_error","message":"You\'ve reached your 5-hour usage limit. Your quota will reset when the current 5-hour window ends. To continue now, purchase extra usage or upgrade your plan: https://www.kimi.com/membership/subscription?tab=quota"}}';
+
+/** A genuine auth 403 — no quota vocabulary. MUST NOT arm: swapping the model
+ *  would hide a bad key behind a plausible-looking answer. */
+const GENUINE_AUTH_403 = '{"error":{"type":"forbidden","message":"Invalid API key provided"}}';
+
+/**
+ * Anthropic — weekly usage cap on the subscription account. 2026-08-20, the
+ * full opus exhaustion window (reset landed the next morning). The client
+ * rendered: "Server is temporarily limiting requests (not your usage limit) ·
+ * This request would exceed your account's rate limit. Please try again
+ * later." — CC itself misread the cap as transient, and so did the cascade:
+ * no quota keyword matched, the opus role never armed, and every session saw
+ * the raw 429 instead of Qwen step 0. Verbatim upstream message. MUST arm.
+ */
+const ANTHROPIC_WEEKLY_CAP =
+  '{"type":"error","error":{"type":"rate_limit_error","message":"This request would exceed your account\'s rate limit. Please try again later."}}';
+
+/**
+ * Anthropic — genuine per-minute limit. Same error.type as the weekly cap
+ * above (see Trap 2), same "rate limit" vocabulary; the discriminator is the
+ * named WINDOW ("tokens per minute"). MUST NOT arm — a burst must never burn
+ * the weekly switch. Shape per Anthropic's documented rate-limit errors.
+ */
+const ANTHROPIC_PER_MINUTE =
+  '{"type":"error","error":{"type":"rate_limit_error","message":"Rate limit reached for claude-opus-5 on tokens per minute (TPM): Limit 400000, Used 398800, Requested 3500. The limit will reset at 2026-08-21T09:00:00Z."}}';
+
+describe("isQuotaExhaustion — captured production bodies (7d, 6 providers)", () => {
+  it("ARMS on the four real plan walls", () => {
+    expect(isQuotaExhaustion(429, GLM_1308_WINDOW_WALL)).toBe(true);
+    expect(isQuotaExhaustion(429, MINIMAX_PLAN_WALL)).toBe(true);
+    expect(isQuotaExhaustion(429, QWEN_WEEKLY_WALL)).toBe(true);
+    expect(isQuotaExhaustion(429, ANTHROPIC_WEEKLY_CAP)).toBe(true);
+  });
+
+  it("does NOT arm on the five real transient bursts", () => {
+    expect(isQuotaExhaustion(429, GLM_1305_OVERLOAD)).toBe(false);
+    expect(isQuotaExhaustion(429, GLM_1302_RATE_LIMIT)).toBe(false);
+    expect(isQuotaExhaustion(429, GLM_1313_FAIR_USAGE)).toBe(false);
+    expect(isQuotaExhaustion(529, MINIMAX_OVERLOAD)).toBe(false);
+    expect(isQuotaExhaustion(429, ANTHROPIC_PER_MINUTE)).toBe(false);
+  });
+
+  // ── Trap 3: the Anthropic cap shares vocabulary with its bursts ──
+  //
+  // "This request would exceed your account's rate limit" says "rate limit",
+  // the one word the 429 branch exists to distrust. A future cleanup that
+  // drops the account-vs-window clause as redundant would re-break the opus
+  // cascade exactly as it broke on 2026-08-20. The two bodies differ ONLY in
+  // account-vs-window phrasing — assert the matcher keys on that and nothing
+  // looser ("exceed", "rate limit") that would sweep the per-minute body in.
+  it("TRAP — the Anthropic cap and its per-minute burst share error.type and 'rate limit'; only the account-vs-window phrasing separates them", () => {
+    expect(JSON.parse(ANTHROPIC_WEEKLY_CAP).error.type).toBe("rate_limit_error");
+    expect(JSON.parse(ANTHROPIC_PER_MINUTE).error.type).toBe("rate_limit_error");
+    expect(ANTHROPIC_WEEKLY_CAP.toLowerCase()).not.toContain("per minute");
+    expect(ANTHROPIC_PER_MINUTE.toLowerCase()).toContain("per minute");
+    // Sanity on the negative guards: a hypothetical body naming BOTH the
+    // account and a window stays a burst — window wins.
+    expect(
+      isQuotaExhaustion(
+        429,
+        "This request would exceed your account's rate limit on tokens per minute"
+      )
+    ).toBe(false);
+  });
+
+  // ── Trap 1: broadening the matcher ──
+  //
+  // `usage limit` looks like it could safely be shortened to `usage`. It cannot:
+  // GLM's Fair Usage throttle says "usage pattern" and "Fair Usage Policy", and
+  // it fired 1262 times in seven days. Broadening would have burned the sonnet
+  // budget switch 1262× on a throttle that clears on its own.
+  it("TRAP — a real burst body contains 'usage' and must still NOT arm", () => {
+    expect(GLM_1313_FAIR_USAGE.toLowerCase()).toContain("usage");
+    expect(GLM_1313_FAIR_USAGE.toLowerCase()).not.toContain("usage limit");
+    expect(isQuotaExhaustion(429, GLM_1313_FAIR_USAGE)).toBe(false);
+  });
+
+  // ── Trap 2: "cleaning up" to a structured criterion ──
+  //
+  // Substring matching on a message looks sloppy next to reading `error.type`.
+  // But MiniMax labels its PLAN WALL `rate_limit_error` and its TRANSIENT
+  // OVERLOAD `overloaded_error` — the structured field is not merely unhelpful
+  // here, it points the wrong way. Keying on it would silently stop arming the
+  // haiku failover, which is the lane MiniMax serves.
+  it("TRAP — MiniMax labels its plan wall `rate_limit_error`, so error.type must not be the criterion", () => {
+    expect(JSON.parse(MINIMAX_PLAN_WALL).error.type).toBe("rate_limit_error");
+    expect(JSON.parse(MINIMAX_OVERLOAD).error.type).toBe("overloaded_error");
+    // The verdicts are the opposite of what those labels suggest.
+    expect(isQuotaExhaustion(429, MINIMAX_PLAN_WALL)).toBe(true);
+    expect(isQuotaExhaustion(529, MINIMAX_OVERLOAD)).toBe(false);
+  });
+
+  // Documents why `allocationquota` sits in the 400/403/500 branch: the DashScope
+  // envelope is the same whatever status carries it. Production sends it on 429;
+  // this asserts the other branch would still recognize the same real body.
+  it("recognizes the real Qwen envelope on the 400/403/500 branch too", () => {
+    expect(isQuotaExhaustion(400, QWEN_WEEKLY_WALL)).toBe(true);
+    expect(isQuotaExhaustion(403, QWEN_WEEKLY_WALL)).toBe(true);
+  });
+
+  // Kimi Coding's 5-hour window arrives as a 403 that ALSO matches isWiringError's
+  // blanket `403 → wiring` rule. The cascade checks quota FIRST (proxy-server
+  // handleWithCascade), so recognizing the wall here is what makes the step
+  // advance to DeepSeek Flash within the same request instead of surfacing
+  // "Failed to authenticate" to the client.
+  it("arms on Kimi's 5-hour 403 wall, and keeps genuine auth 403s as wiring", () => {
+    expect(isQuotaExhaustion(403, KIMI_5H_WALL)).toBe(true);
+    // Both predicates fire on the spent window — the ORDER is the safety property.
+    expect(isWiringError(403, KIMI_5H_WALL)).toBe(true);
+    // A bare auth 403 names no quota: it must stay wiring (never advance).
+    expect(isQuotaExhaustion(403, GENUINE_AUTH_403)).toBe(false);
+    expect(isWiringError(403, GENUINE_AUTH_403)).toBe(true);
+    expect(isQuotaExhaustion(403, "forbidden")).toBe(false);
+  });
+});
+
+// ── #140: a per-minute burst that speaks quota vocabulary ──────────────────────
+//
+// Google's per-minute 429 bodies contain the word "quota", so the bare-keyword
+// branch armed the weekly budget switch on a transient burst. Measured with a
+// disposable probe by ai-01 (2026-09-18), control positives included: the four
+// real walls still arm — the keywords carry their weight, the fix is a guard,
+// not an amputation.
+
+/** Google — per-minute request burst, verbatim probe body. Names "quota" AND a
+ *  window; the window wins. MUST NOT arm. */
+const GOOGLE_RPM_QUOTA_BURST =
+  "Quota exceeded for quota metric 'Generate requests per minute' and limit 'GenerateRequests per minute per project'";
+
+/**
+ * Google — the #140 residue, pinned ON PURPOSE as arming. The same wording
+ * serves per-minute AND per-day limits, so the body names NO window and is
+ * structurally ambiguous: disambiguating it inside the classifier would
+ * reproduce the original defect in the other direction (matching wide to catch
+ * right is how the bare "quota" bug happened). The live protection sits one
+ * layer up — Google sends `Retry-After` in seconds on its per-minute 429s, and
+ * burstRetryAfterMs never lets a sub-ceiling retry-after arm (asserted below).
+ */
+const GOOGLE_RESOURCE_EXHAUSTED = "Resource has been exhausted (e.g. check quota).";
+
+describe("isQuotaExhaustion — #140: per-minute bursts speaking quota vocabulary", () => {
+  it("does NOT arm on Google's per-minute body — it names a window, the window wins", () => {
+    expect(GOOGLE_RPM_QUOTA_BURST.toLowerCase()).toContain("quota");
+    expect(GOOGLE_RPM_QUOTA_BURST.toLowerCase()).toContain("per minute");
+    expect(isQuotaExhaustion(429, GOOGLE_RPM_QUOTA_BURST)).toBe(false);
+  });
+
+  it("the window guard covers every keyword of the branch, not just 'quota'", () => {
+    expect(isQuotaExhaustion(429, "weekly usage limit reached on requests per minute")).toBe(false);
+    expect(
+      isQuotaExhaustion(
+        429,
+        "Your token-plan quota has been exhausted; requests per second limit hit"
+      )
+    ).toBe(false);
+    expect(isQuotaExhaustion(429, "credit balance too low while calls per minute exceeded")).toBe(
+      false
+    );
+    expect(isQuotaExhaustion(429, "plan limit reached — requests per hour")).toBe(false);
+  });
+
+  it("still arms on the four real walls: none of them names a window", () => {
+    expect(isQuotaExhaustion(429, GLM_1308_WINDOW_WALL)).toBe(true);
+    expect(isQuotaExhaustion(429, MINIMAX_PLAN_WALL)).toBe(true);
+    expect(isQuotaExhaustion(429, QWEN_WEEKLY_WALL)).toBe(true);
+    expect(isQuotaExhaustion(429, ANTHROPIC_WEEKLY_CAP)).toBe(true);
+  });
+
+  it("RESIDUE (pinned deliberately): the windowless Google body still arms in the classifier", () => {
+    expect(GOOGLE_RESOURCE_EXHAUSTED.toLowerCase()).not.toMatch(/per (minute|second|hour)/);
+    expect(isQuotaExhaustion(429, GOOGLE_RESOURCE_EXHAUSTED)).toBe(true);
+  });
+
+  it("RESIDUE covered one layer up: a sub-ceiling Retry-After keeps the ambiguous body from arming (#91 gate)", () => {
+    initFailover({
+      ...OPUS_TO_QWEN,
+      CLAUDISH_FAILOVER_AUTO: "1",
+      CLAUDISH_FAILOVER_ARM_AFTER: "1",
+    });
+    for (let i = 0; i < 3; i++) {
+      const v = onNominalRefusal("opus", "HTTP 429", "30", GOOGLE_RESOURCE_EXHAUSTED);
+      expect(v.outcome).toBe("burst");
+    }
+    expect(isFailoverActive("opus")).toBe(false);
   });
 });
