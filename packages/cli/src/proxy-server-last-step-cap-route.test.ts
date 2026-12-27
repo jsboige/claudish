@@ -69,7 +69,7 @@ import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node
 import net from "node:net";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { probeClientGoneDetection } from "./fork/client-gone-detect.js";
+import { gateActive, probeClientGoneDetection } from "./fork/client-gone-detect.js";
 import { isQuotaExhaustion, resetFailoverForTests } from "./fork/failover.js";
 import {
   type CapLookup,
@@ -594,10 +594,9 @@ describe("#1505 — LAST-step throughput cap, through the real cascade loop", ()
   envDescribe(
     {
       id: C5_GATE_ID,
-      // "detected" = the capability is there, the test runs. An instrument error
-      // ("error:*") is NOT a licence to skip: it runs the class, so a broken
-      // probe can never hide a red.
-      active: CLIENT_GONE_CAPABILITY === "detected",
+      // gateActive: only a MEASURED absence ("undetected") skips the class; an
+      // instrument error ("error:*") runs it, so a broken probe can never hide a red.
+      active: gateActive(CLIENT_GONE_CAPABILITY),
       reason: `this runtime does not surface a stream:false client's departure before the first write — the probe answers "${CLIENT_GONE_CAPABILITY}" on ${CLIENT_GONE_RUNTIME} (@hono/node-server, the proxy's adapter): the request signal never aborts, so the cap's wait never learns that the client left`,
       activation:
         "a runtime whose departure IS visible before the first write on this adapter (measured: bun >= 1.4 — 1.4.0 win32; CI pins 1.4.0) — or an adapter fix that surfaces the departure without that signal",
@@ -779,7 +778,16 @@ test("the gated C5 class registers its one test on the measurement — a top-lev
   ).__claudishEnvGate;
   const entry = registry?.find((e) => e.cls.id === C5_GATE_ID);
   expect(entry?.testNames).toEqual([C5_TITLE]);
-  expect(entry?.cls.active).toBe(CLIENT_GONE_CAPABILITY === "detected");
+  expect(entry?.cls.active).toBe(gateActive(CLIENT_GONE_CAPABILITY));
+});
+
+// The rule itself, pinned on its three cases: only a MEASURED absence skips a
+// gated class. A probe error is not a licence to skip — the class must run, so
+// a broken instrument can never turn a red into a silent skip (review 27/12).
+test("gateActive: only a measured 'undetected' skips a gated class — an error runs it", () => {
+  expect(gateActive("detected")).toBe(true);
+  expect(gateActive("undetected")).toBe(false);
+  expect(gateActive("error:x")).toBe(true);
 });
 
 // ---- the module: shape, placement, per-request read --------------------------
