@@ -289,12 +289,14 @@ export class CodexAPIFormat extends BaseAPIFormat {
       payload.tools = tools.map((tool: any) => {
         if (tool.type !== "function") return tool;
         if (tool.function) {
+          // A client may set strict inside `function` (Chat Completions) or on the envelope.
+          const own = [tool.function, tool].find((level) => Object.hasOwn(level, "strict"));
           return {
             type: "function",
             name: tool.function.name,
             description: tool.function.description,
             parameters: tool.function.parameters,
-            ...(defaultNonStrict ? { strict: false } : {}),
+            ...(defaultNonStrict ? { strict: own ? own.strict : false } : {}),
           };
         }
         return defaultNonStrict && !Object.hasOwn(tool, "strict")

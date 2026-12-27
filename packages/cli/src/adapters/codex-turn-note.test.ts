@@ -66,8 +66,19 @@ describe("#2027 Responses function tools", () => {
     expect(tools[2]).toBe(custom);
   });
 
+  test("strict default: a wrapped tool keeps the strict it carries, inside function first", () => {
+    const { tools } = buildTools([
+      { ...wrapped, function: { ...wrapped.function, strict: true } },
+      { ...wrapped, strict: true },
+      { type: "function", strict: true, function: { ...wrapped.function, strict: false } },
+      { type: "function", strict: false, function: { ...wrapped.function, strict: true } },
+    ]);
+    expect(tools).toEqual([true, true, false, true].map((strict) => ({ ...flat, strict })));
+  });
+
   test("strict switch: 0 is byte-identical to legacy, empty is on", () => {
-    const tools = [wrapped, flat, explicit, search];
+    // The legacy wire dropped the strict of a wrapped tool: `0` restores that too.
+    const tools = [{ ...wrapped, strict: true }, flat, explicit, search];
     const enabled = JSON.stringify(buildTools(tools));
     process.env[strictEnv] = "0";
     const legacy = { ...buildTools([]), tools: [flat, flat, explicit, search] };

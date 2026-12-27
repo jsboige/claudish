@@ -624,8 +624,9 @@ The opt-in serving note stays in `instructions`.
 **Responses switches** (read per request; unset or empty keeps the fix enabled):
 
 - `CLAUDISH_CODEX_TURN_NOTE=0`: keep the persistence note in `instructions`.
-- `CLAUDISH_CODEX_TOOL_STRICT_FALSE=0`: restore the previous tool wire. By default, wrapped
-  function tools and flat function tools without their own `strict` are sent with `strict: false`.
+- `CLAUDISH_CODEX_TOOL_STRICT_FALSE=0`: restore the previous tool wire. By default, a
+  function tool without its own `strict` is sent with `strict: false`; one that carries it
+  (inside `function` first, else at the top level) keeps its value.
   The Responses backend otherwise normalized Bash's five fields to required, including
   `run_in_background`.
 
