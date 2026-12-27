@@ -17,9 +17,11 @@
  *   - `RELAY_LOCAL_HEADER` — the label: `x-claudish-relay-local: <mode>` rides
  *     the ERROR answers (status >= 400) of the LOCAL SERVING PIPELINE. An
  *     answer returned before any routing decision (bad-JSON 400, drain freeze,
- *     lane stop) names no skipped route and stays unlabelled; the missing-model
- *     400 of /v1/messages, above the relay branch, is labelled by its own
- *     guard only when a loop-back or a dead relay skipped the forward.
+ *     lane stop) names no skipped route and stays unlabelled. On this base
+ *     (`replatform/v15`) no guard above the relay branch labels a missing-model
+ *     400: that answer is built by the route's own error path, which sits after
+ *     the relay branch and reads the mark — it names a route only when a
+ *     loop-back or a dead relay skipped the forward.
  *   - `markRelayLocalAnswer(c, mode)` / `relayLocalAnswerMode(c) /
  *     `isRelayLocalAnswer` — per request: did it enter the local serving
  *     pipeline (i.e. no forward answered it), and WHY, as decided at routing.
@@ -29,7 +31,8 @@
  * the very path that runs while the hub is down, where a rebuild defect would
  * leave the seat unable to serve at all (the never-hang constraint). An error
  * answer is a JSON body: rebuilding it costs nothing. A healthy local answer's
- * trace stays the ledger's `relay` field and the seat's journal line.
+ * trace is the seat's journal line — this base (`replatform/v15`) has no usage
+ * ledger (#1697 is main-only).
  *
  * Leaf module — no env var, no import: the handlers layer must not reach the
  * fork server (the three-layer architecture), so the relay state arrives as a
