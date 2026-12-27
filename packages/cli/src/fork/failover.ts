@@ -3434,11 +3434,12 @@ export function configArmHolding(
  * on the fixed sentences, never on the first `.`. The apostrophe in
  * "nominal's" is matched with `.` — models re-type it as U+2019 when forging.
  *
- * Deliberately NOT covered: the operator `..._NOTE` tail (free-form text, a
- * wrong cut would mangle real content; no fleet step carries one today), the
- * recovery banner ("You are back on the nominal") and the condensation notice
- * (`**[claudish] Failover model active.**`) — different shapes, never the
- * observed imitation source (#747 evidence).
+ * Deliberately NOT covered by this regex: the operator `..._NOTE` tail when it
+ * FOLLOWS a banner (free-form text, a wrong cut would mangle real content —
+ * since #2004 a note at the HEAD of a text is cut by exact match instead, see
+ * `stripLeadingStepNoteEcho`), the recovery banner ("You are back on the
+ * nominal") and the condensation notice (`**[claudish] Failover model active.**`)
+ * — different shapes, never the observed imitation source (#747 evidence).
  */
 // Plain double-quoted fragments (not template literals): identical escape
 // semantics here — no ` or ${ rides the pattern — and this base's biome keeps
@@ -3463,6 +3464,80 @@ export function stripServingNoticeSegments(text: string): string {
 }
 
 /**
+ * #2004: every operator note CONFIGURED at startup — the free-form
+ * `CLAUDISH_FAILOVER_<ROLE>_NOTE` tails the serving notice used to carry.
+ *
+ * A small model that copies such a note at the head of its answer leaves it in
+ * the assistant history, and every copy is one more example to imitate: on
+ * 26/12 a local haiku lane opened EVERY assistant message with its step's
+ * `_NOTE` (the note was the last sentence of `system`, the most imitable
+ * place there is). The notes are known at startup — they come from the loaded
+ * rules — so the history can be cleaned of the echoes.
+ *
+ * Longest first: a note that is a prefix of another must win the cut.
+ */
+export function configuredStepNotes(): string[] {
+  // Every configured note is listed — the length floor below bounds the CUT,
+  // never the listing.
+  const out: string[] = [];
+  for (const rule of rules.values()) {
+    for (const step of rule.steps) {
+      if (step.note) out.push(step.note);
+    }
+  }
+  out.sort((a, b) => b.length - a.length);
+  return out;
+}
+
+/**
+ * #2004 (review follow-up): a configured note shorter than this never cuts.
+ *
+ * The cut is an exact HEAD match, blind to meaning: a two-word note would eat
+ * the opening of any legitimate answer that happens to start with the same two
+ * words. The shortest note in service measures 34 characters (coordinator's
+ * reading of the fleet, 26/12), so the floor changes nothing today — it bounds
+ * what a future short note can do. Counted on the note as configured (it is
+ * trimmed at load), in the units the head match itself uses (`String.length`).
+ */
+const STEP_NOTE_ECHO_MIN_LENGTH = 24;
+
+/**
+ * #2004: remove a LEADING echo of a configured operator note from a text.
+ *
+ * Exact match only: the note must sit at the HEAD of the text (after its
+ * leading whitespace), character for character. A note that merely APPEARS in
+ * the text is left alone — the imitation trigger is the turn-opening pattern,
+ * not the sentence itself. The character right after the note must be the end
+ * of the text or a whitespace: a note that is the prefix of a longer word is
+ * not an echo. The whitespace that separated the note from the rest goes with
+ * it; the text that follows is untouched.
+ *
+ * A note UNDER `STEP_NOTE_ECHO_MIN_LENGTH` cuts nothing, even at the head: an
+ * exact match that short is as likely to be the start of a real sentence as an
+ * echo.
+ *
+ * The order of `notes` is trusted — the first note that matches wins, so the
+ * caller lists them longest first (`configuredStepNotes`): when one note is
+ * the prefix of another, only that order leaves nothing of the longer one
+ * behind.
+ *
+ * Never throws (pure string work).
+ */
+export function stripLeadingStepNoteEcho(text: string, notes: string[]): string {
+  if (!text || !Array.isArray(notes) || notes.length === 0) return text;
+  const lead = text.length - text.trimStart().length;
+  const rest = text.slice(lead);
+  for (const note of notes) {
+    // Too short to cut safely, or not at the head of the text.
+    if (!note || note.length < STEP_NOTE_ECHO_MIN_LENGTH || !rest.startsWith(note)) continue;
+    const after = rest.charAt(note.length);
+    if (after !== "" && !/\s/.test(after)) continue; // a prefix of a longer word
+    return rest.slice(note.length).replace(/^\s+/, "");
+  }
+  return text;
+}
+
+/**
  * #747 (b): strip serving banners from the ASSISTANT history of an
  * Anthropic-shaped request body, in place, before it is forwarded upstream.
  *
@@ -3481,16 +3556,24 @@ export function stripServingNoticeSegments(text: string): string {
  * loses the segment only. If stripping would empty a message entirely (a
  * pathological banner-only turn our injection never produces), the message is
  * left untouched — structure preservation beats completeness. Never throws.
+ *
+ * #2004: a LEADING echo of a configured operator note (`..._NOTE`) is cut the
+ * same way, after the banner pass — a small model copied the note at the head
+ * of every answer and each copy fed the next (see `configuredStepNotes`). Same
+ * switch: this function runs only while `CLAUDISH_FAILOVER_NOTICE_STRIP` is on.
  */
 export function stripServingNoticesFromRequestBody(body: any): void {
   try {
     const messages = body?.messages;
     if (!Array.isArray(messages)) return;
+    const notes = configuredStepNotes();
+    const strip = (text: string): string =>
+      stripLeadingStepNoteEcho(stripServingNoticeSegments(text), notes);
     for (const message of messages) {
       if (!message || message.role !== "assistant") continue;
       const content = message.content;
       if (typeof content === "string") {
-        const stripped = stripServingNoticeSegments(content);
+        const stripped = strip(content);
         if (stripped !== content && stripped.trim() !== "") message.content = stripped;
         continue;
       }
@@ -3499,7 +3582,7 @@ export function stripServingNoticesFromRequestBody(body: any): void {
       const kept: any[] = [];
       for (const block of content) {
         if (block && block.type === "text" && typeof block.text === "string") {
-          const stripped = stripServingNoticeSegments(block.text);
+          const stripped = strip(block.text);
           if (stripped.trim() === "" && stripped !== block.text) {
             changed = true; // banner-only block (the stream notice's own block) — drop it
             continue;
@@ -3517,6 +3600,25 @@ export function stripServingNoticesFromRequestBody(body: any): void {
   } catch {
     // Never throws — a malformed body forwards as-is (never-hang priority).
   }
+}
+
+/**
+ * #2004: is the REQUEST-side serving note armed? OPT-IN — the default is OFF.
+ *
+ * The note used to ride every substitute-served request (unset = on, `0` = off).
+ * A small model that reads it copies it: on 26/12 a local haiku lane opened
+ * EVERY assistant message with the step's `_NOTE`, because the note was the
+ * LAST sentence of `system` — the most imitable place there is — and the copy
+ * in the history became one more example to imitate. The operator's ruling
+ * (26/12): the reminder of which model serves belongs at CONDENSATION only.
+ *
+ * So a seat without the env line now behaves as the hub does since 26/12
+ * 00:16Z (`CLAUDISH_FAILOVER_REQUEST_NOTE=0` there); `1` brings the
+ * pre-#2004 behaviour back for a seat that measured a need for it. Read per
+ * request, like every switch of this family.
+ */
+export function requestServingNoteEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
+  return (env.CLAUDISH_FAILOVER_REQUEST_NOTE || "").trim() === "1";
 }
 
 /**
@@ -3542,6 +3644,40 @@ export function buildServingNoteForRequest(
     configArmHolding(role, bucket),
     machineNominal
   );
+}
+
+/**
+ * #2004: the request-side note of an ARMED cascade serve — the #747 text, or
+ * null when the opt-in is off (the default). One gate for the two request-side
+ * sites of `handleWithCascade` (`proxy-server.ts`): the client-visible banner
+ * and the condensation notice are NOT built here and never depend on the gate.
+ */
+export function buildRequestServingNote(
+  role: FailoverRole,
+  step: FailoverStep,
+  stepIndex: number,
+  bucket?: string,
+  machineNominal?: { target: string; label: string }
+): string | null {
+  if (!requestServingNoteEnabled()) return null;
+  return buildServingNoteForRequest(role, step, stepIndex, bucket, machineNominal);
+}
+
+/**
+ * #2004: the request-side note of a WALK-served turn (#1515) — the walk's own
+ * text, or null when the opt-in is off (the default). The walk's banner,
+ * header and non-streamed append are built by OTHER callers of
+ * `buildWalkNoticeText` and are unchanged by the gate.
+ */
+export function buildRequestWalkNote(
+  role: FailoverRole,
+  step: FailoverStep,
+  stepIndex: number,
+  walk: NonNullable<ServedStepRecord["walk"]>,
+  via?: FailoverRole
+): string | null {
+  if (!requestServingNoteEnabled()) return null;
+  return buildWalkNoticeText(role, step, stepIndex, walk, via);
 }
 
 /**
