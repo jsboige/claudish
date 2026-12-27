@@ -109,6 +109,36 @@ reasoning absent** — the 37→3 shape of the 2026-08-20 probe of record, end t
 ingress. Pins: `openai-request-to-anthropic.test.ts` (mapping matrix),
 `qwen-model-dialect.test.ts` + `glm-model-dialect.test.ts` (dialect ends).
 
+## A tool's `strict` (#2027)
+
+Two halves, ported from `main`: the default (#2028) and its carriage through this ingress (#2038).
+
+**The default.** The Responses backend normalizes an absent `strict` to strict mode, and Bash then
+comes back with every optional field required, so the model fills in `run_in_background`. A function
+tool that carries none of its own now leaves with `strict: false`; one that carries a value keeps it
+(inside `function` first, else on the envelope). `CLAUDISH_CODEX_TOOL_STRICT_FALSE=0` restores the
+previous wire, with no `strict` key; read per request. Measured on `main` for #2027, on paired
+`response.created` captures: omitting `strict` yielded 19/23 strict tools and five required Bash
+fields; `strict: false` yielded 0/23 and only `command`.
+
+**The carriage.** The Anthropic tool shape has no `strict`, so the converter drops it: on
+`/v1/chat/completions` the default alone turned a tool the client had marked strict into a lax one
+(measured 27/12 on `main`, `60f04e2a7`). Same carriage as the `response_format` field below: the
+route puts the client's `tools` in the Hono Context (`CLIENT_TOOLS_CONTEXT_KEY`), `ComposedHandler`
+hands them to the adapter beside the body under a Symbol key (`CLIENT_OPENAI_TOOLS` — never
+serialized), and the Responses adapter uses the value the client wrote for a rebuilt tool that
+carries none of its own: by name, inside `function` first, else on the envelope, by presence. A
+rebuilt tool's own value wins, and no other wire changes. The hand-off is read from the Context
+AFTER the raw `providerRequest` hook stage (step 3b), not before: that stage commits a
+`structuredClone` copy of the request, and a clone drops Symbol keys — a stage v15 has and `main`
+does not (a no-op hook committed would otherwise turn a `strict` the client wrote into the default).
+
+Pins: `proxy-server-codex-tool-strict-route.test.ts` (T1–T7 both ingresses; the native lane carries
+no trace; T8 the committed raw hook), `codex-tool-strict.test.ts` and
+`openai-request-to-anthropic.test.ts`. The turn-note half of main's #2028
+(`CLAUDISH_CODEX_TURN_NOTE`) is not on this base: it carries no persistence note (#1751 is
+main-only).
+
 ## Structured outputs: `response_format` (#1993)
 
 Until #1993 the converter never read `response_format`: a `json_schema` ask was answered in free

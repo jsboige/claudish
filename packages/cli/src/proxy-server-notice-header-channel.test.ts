@@ -33,6 +33,12 @@
  * (`walkNoticeTextForAnonymous`) — the walk record is the only licence there.
  * The armed cascade and a recovery stay silent for an anonymous streamed
  * request, pinned below as the negative control, next to the positive walk pin.
+ *
+ * #2004 (main's #2007, ported here by #2041): the request-side note is OPT-IN. The walk pin
+ * opts in for the one thing it reads in the model's body (the walk's note);
+ * its twin right after runs the same walk with the switch unset — the shape
+ * production runs — and pins the header announcement there, with no note
+ * reaching any upstream body.
  */
 
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
@@ -493,6 +499,60 @@ describe("#1875 — /v1/messages honours `x-claudish-notice: header`", () => {
       expect(stepCalls[1]!.body).toContain("for this request only.");
       expect(stepCalls[2]!.body).toContain("for this request only.");
       for (const call of overloadCalls) expect(call.body).not.toContain("[claudish]");
+    } finally {
+      restoreFamily();
+    }
+  }, 30_000);
+
+  // ── the twin, request note at its DEFAULT (off): the shape production runs ────
+  test("#1515 × #1875 (default): anonymous, STREAMED, header — the WALK is announced with CLAUDISH_FAILOVER_REQUEST_NOTE unset, and no request-side note reaches the step", async () => {
+    const restoreFamily = await spinWalk();
+    try {
+      // #2004: the request-side note is OPT-IN; this is the shape production
+      // runs. The walk's HEADER notice is not gated by that switch — only the
+      // note the model receives is — so the announcement must not depend on it.
+      expect(process.env.CLAUDISH_FAILOVER_REQUEST_NOTE).toBeUndefined();
+      // Reference: the step asked DIRECTLY — no role, no walk, no notice.
+      const refRes = await askMessages(true, { model: STEP_MODEL });
+      expect(refRes.status).toBe(200);
+      expect(refRes.headers.get(NOTICE_HEADER)).toBeNull();
+      const refText = await refRes.text();
+
+      const res = await askMessages(true, { notice: "header" });
+      expect(res.status).toBe(200);
+      const header = res.headers.get(NOTICE_HEADER);
+      expect(header).toBeTruthy();
+      const notice = noticeFromHeaderValue(header!);
+      expect(notice).toContain(STEP_MODEL);
+      expect(notice).toContain("for this request only.");
+      expect(notice).toContain("(HTTP 529 on the nominal attempt).");
+      expect(notice).not.toContain("requests that follow it");
+      const text = await res.text();
+      expect(text).not.toContain("[claudish]");
+      expect(normalizeMessageId(text)).toBe(normalizeMessageId(refText));
+
+      // Without the header, the anonymous streamed request is still silent
+      // everywhere: no header, and the in-content banner keeps its no-session skip.
+      const plainRes = await askMessages(true, {});
+      expect(plainRes.status).toBe(200);
+      expect(plainRes.headers.get(NOTICE_HEADER)).toBeNull();
+      const plainText = await plainRes.text();
+      expect(plainText).not.toContain("[claudish]");
+      expect(normalizeMessageId(plainText)).toBe(normalizeMessageId(refText));
+
+      // Each role request paid the nominal's 529, then the step; with the
+      // switch unset the walk's note reaches NO upstream body — the default is
+      // the silent one on the model's side, and the header is the only reader.
+      const overloadCalls = upstreamCalls.filter((call) =>
+        call.url.startsWith(NOMINAL_OVERLOAD_URL)
+      );
+      expect(overloadCalls).toHaveLength(2);
+      const stepCalls = upstreamCalls.filter((call) => !call.url.startsWith(NOMINAL_OVERLOAD_URL));
+      expect(stepCalls).toHaveLength(3);
+      for (const call of [...overloadCalls, ...stepCalls]) {
+        expect(call.body).not.toContain("[claudish]");
+        expect(call.body).not.toContain("for this request only.");
+      }
     } finally {
       restoreFamily();
     }

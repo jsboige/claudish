@@ -408,6 +408,14 @@ services:
       # wire on the cx@ lane (a fresh x-session-id per request, no session-id
       # header, no prompt_cache_key). Empty = affinity ON. Read per request.
       - CLAUDISH_CODEX_SESSION_AFFINITY=${CLAUDISH_CODEX_SESSION_AFFINITY:-}
+      # #2027 — Codex Responses wire default, ported with main's #2028 / #2038:
+      # "0" restores the wire that sent no `strict` on a function tool (Responses
+      # otherwise normalizes an absent strict to strict mode, and Bash comes back
+      # with every optional field required). Empty = fix ON. Read per request.
+      - CLAUDISH_CODEX_TOOL_STRICT_FALSE=${CLAUDISH_CODEX_TOOL_STRICT_FALSE:-}
+      # #2027 — the turn-note half (CLAUDISH_CODEX_TURN_NOTE): NOT PORTED to v15
+      # (this base carries no persistence note — #1751 is main-only — so the
+      # switch has nothing to switch), so the knob is not declared here.
       # Anthropic-compatible wire — "0" forwards Claude Code's `defer_loading`
       # flags untouched. Empty = flags dropped (every tool visible), because the
       # tool_reference blocks that would load a deferred tool are stripped on this

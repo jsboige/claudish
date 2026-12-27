@@ -11,6 +11,10 @@
  * This format handles Codex models only. All other OpenAI models use OpenAIAPIFormat.
  */
 
+import {
+  CLIENT_OPENAI_TOOLS,
+  clientToolStrict,
+} from "../handlers/shared/format/openai-request-to-anthropic.js";
 import { mapToolChoiceToResponsesAPI } from "../handlers/shared/format/openai-tools.js";
 import { log } from "../logger.js";
 import type { StreamFormat } from "../providers/transport/types.js";
@@ -125,16 +129,34 @@ export class CodexAPIFormat extends BaseAPIFormat {
     }
 
     if (tools.length > 0) {
+      // #2027 (port of main's #2028, the tool half) — Responses normalizes an
+      // absent strict to strict mode. Bash then echoes all five fields as
+      // required, so the model fills in run_in_background. Read per request.
+      const defaultNonStrict = process.env.CLAUDISH_CODEX_TOOL_STRICT_FALSE !== "0";
+      // The OpenAI ingress rebuilds its tools on the Anthropic shape, which has
+      // no `strict`: what the client wrote sits beside the body (#2027, port of
+      // main's #2038).
+      const clientTools = claudeRequest?.[CLIENT_OPENAI_TOOLS];
       payload.tools = tools.map((tool: any) => {
-        if (tool.type === "function" && tool.function) {
+        if (tool.type !== "function") return tool;
+        if (tool.function) {
+          // A client may set strict inside `function` (Chat Completions) or on the envelope.
+          let own = [tool.function, tool].find((level) => Object.hasOwn(level, "strict"));
+          if (!own && clientTools) {
+            const carried = clientToolStrict(clientTools, tool.function.name);
+            if (carried.has) own = { strict: carried.value };
+          }
           return {
             type: "function",
             name: tool.function.name,
             description: tool.function.description,
             parameters: tool.function.parameters,
+            ...(defaultNonStrict ? { strict: own ? own.strict : false } : {}),
           };
         }
-        return tool;
+        return defaultNonStrict && !Object.hasOwn(tool, "strict")
+          ? { ...tool, strict: false }
+          : tool;
       });
 
       // The Responses API spells tool_choice as Chat Completions does, except

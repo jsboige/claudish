@@ -196,8 +196,10 @@ import {
 } from "./handlers/shared/failover-stream-notice.js";
 import {
   CLIENT_RESPONSE_FORMAT_CONTEXT_KEY,
+  CLIENT_TOOLS_CONTEXT_KEY,
   convertOpenAIRequestToAnthropic,
   readClientResponseFormat,
+  readClientTools,
 } from "./handlers/shared/format/openai-request-to-anthropic.js";
 import { UNHANDLED_ERROR_HEADER } from "./handlers/shared/hop-decision.js";
 import { resolveInboundKeys } from "./handlers/shared/inbound-keys.js";
@@ -5022,6 +5024,17 @@ export async function createProxyServer(
       }
 
       const anthropicBody = convertOpenAIRequestToAnthropic(openaiBody);
+      // #2027 (port of main's #2038) — same carriage for the `strict` a client
+      // wrote on its tools: the Anthropic tool shape has no room for it.
+      // ComposedHandler hands the client's `tools` to the adapter beside the
+      // body.
+      const clientTools = readClientTools(openaiBody);
+      if (clientTools !== undefined) {
+        (c as { set: (key: string, value: unknown) => void }).set(
+          CLIENT_TOOLS_CONTEXT_KEY,
+          clientTools
+        );
+      }
       // #1993 — the converted (Anthropic) body cannot express
       // `response_format`: it rides the Hono Context and ComposedHandler's
       // step 5a-quater writes it back.
