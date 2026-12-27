@@ -1,9 +1,10 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { homedir } from "node:os";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { gunzipSync } from "node:zlib";
 import { resetFailoverForTests } from "./fork/failover.js";
+import { resetHookEngineForTests } from "./hooks/index.js";
 import { createProxyServer } from "./proxy-server.js";
 import { sandboxedHomePath } from "./test-support/sandboxed-home-path.js";
 import { installStubFetch } from "./test-support/stub-fetch.js";
@@ -11,7 +12,7 @@ import type { ProxyServer } from "./types.js";
 
 // #2027 on `replatform/v15` — a function tool's `strict` on the Codex Responses
 // wire, read at route level on BOTH ingresses. Port of main's #2028 (tool half)
-// and #2038 (its carriage through /v1/chat/completions); the seven tests below
+// and #2038 (its carriage through /v1/chat/completions); the seven tests T1–T7
 // are main's, verbatim. Main pins them beside its persistence-note route suite
 // (R9b, a `cx@` cascade step); this base carries no persistence note (#1751 is
 // main-only), so the wire pin lives here, on the plain `cx@` lane.
@@ -32,7 +33,11 @@ import type { ProxyServer } from "./types.js";
 //  - T6 what carries it between the two shapes reaches no wire: served by the
 //    native lane, the request leaves for api.anthropic.com without a trace of
 //    `strict`;
-//  - T7 unstreamed, the wire is the same.
+//  - T7 unstreamed, the wire is the same;
+//  - T8 v15-only (#2039 review): a no-op raw `providerRequest` hook committed
+//    (step 3b) must not cost the carried `strict` — that stage commits a
+//    `structuredClone` copy, which drops Symbol keys, so the hand-off is read
+//    from the Context AFTER 3b.
 //
 // No fixed port is claimed here (same contract as #1702): the proxy listens on
 // an ephemeral port and every upstream is a fetch stub — nothing reaches a
@@ -329,5 +334,45 @@ describe("#2027 Responses function tools on the wire, both ingresses", () => {
     expect(nativeRaw).toContain('"name":"Bash"');
     expect(nativeRaw).not.toContain("strict");
     expect(nativeRaw).not.toContain("clientOpenAITools");
+  }, 30_000);
+
+  test("T8 /v1/chat/completions with a no-op raw providerRequest hook committed: strict true still reaches the wire", async () => {
+    // #2039 review — step 3b commits a `structuredClone` copy of `claudeRequest`
+    // whenever a raw hook succeeds, even one that changes nothing, and a clone
+    // drops Symbol keys. The hand-off is read from the Context AFTER 3b, so the
+    // hook neither sees it nor loses it.
+    const dir = mkdtempSync(join(tmpdir(), "claudish-noop-hook-"));
+    const hookPath = join(dir, "noop-raw.ts");
+    writeFileSync(
+      hookPath,
+      'export default { apiVersion: 1, id: "noop-raw", unsafe: true, raw: { providerRequest: () => {} } };',
+      "utf-8"
+    );
+    writeFileSync(
+      configPath,
+      JSON.stringify({ customEndpoints: {}, hooks: { modules: [hookPath] } }),
+      "utf-8"
+    );
+    try {
+      // The engine is loaded once per process: forget the earlier one so THIS
+      // config (with the module) is the one the proxy loads.
+      resetHookEngineForTests();
+      proxy = await createProxyServer(
+        0,
+        undefined,
+        undefined,
+        false,
+        undefined,
+        {},
+        { quiet: true }
+      );
+      resetFailoverForTests({});
+      const payload = await wireOf("/v1/chat/completions", chatBody({ strict: true }));
+      expect(payload.tools).toHaveLength(1);
+      expect(payload.tools[0]).toMatchObject({ type: "function", name: "Bash", strict: true });
+    } finally {
+      resetHookEngineForTests();
+      rmSync(dir, { recursive: true, force: true });
+    }
   }, 30_000);
 });

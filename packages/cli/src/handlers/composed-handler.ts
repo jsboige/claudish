@@ -2077,17 +2077,6 @@ export class ComposedHandler implements ModelHandler {
     // The WHOLE request: `extractSessionId` reads `metadata.user_id` itself.
     ledger.session = extractHarnessSessionId(claudeRequest) ?? null;
 
-    // #2027 (port of main's #2038) — the `strict` a client wrote on its tools
-    // at the OpenAI ingress. The route carries the client's `tools` in the
-    // Context: the Anthropic tool shape has no room for the field, so neither
-    // the converted body nor this transform copy holds it. They are handed to
-    // the adapter beside the body, and only the Responses adapter reads them —
-    // an absent `strict` leaves as `false` there (the default this change
-    // ports with it), so an explicit one must arrive. Inert on
-    // `/v1/messages`: that route sets no key.
-    const clientTools = (c as { get?: (key: string) => unknown })?.get?.(CLIENT_TOOLS_CONTEXT_KEY);
-    if (clientTools !== undefined) claudeRequest[CLIENT_OPENAI_TOOLS] = clientTools;
-
     // 1a. Hook request stage A, on this attempt's own deep copy (each
     // FallbackHandler candidate gets a fresh one, so nothing leaks between
     // attempts). Before conversion, so a system note reaches every route:
@@ -2389,6 +2378,20 @@ export class ComposedHandler implements ModelHandler {
         tools,
       }));
     }
+
+    // #2027 (port of main's #2038) — the `strict` a client wrote on its tools
+    // at the OpenAI ingress. The route carries the client's `tools` in the
+    // Context: the Anthropic tool shape has no room for the field, so neither
+    // the converted body nor this transform copy holds it. They are handed to
+    // the adapter beside the body under a Symbol, and only the Responses
+    // adapter reads them — an absent `strict` leaves as `false` there (the
+    // default this change ports with it), so an explicit one must arrive.
+    // AFTER step 3b on purpose: a raw `providerRequest` hook commits a
+    // `structuredClone` copy of `claudeRequest`, and a clone drops Symbol keys
+    // (that stage exists on v15 only). Inert on `/v1/messages`: that route
+    // sets no key.
+    const clientTools = (c as { get?: (key: string) => unknown })?.get?.(CLIENT_TOOLS_CONTEXT_KEY);
+    if (clientTools !== undefined) claudeRequest[CLIENT_OPENAI_TOOLS] = clientTools;
 
     // 4. Build request payload
     let requestPayload = adapter.buildPayload(claudeRequest, messages, tools);

@@ -128,12 +128,16 @@ route puts the client's `tools` in the Hono Context (`CLIENT_TOOLS_CONTEXT_KEY`)
 hands them to the adapter beside the body under a Symbol key (`CLIENT_OPENAI_TOOLS` — never
 serialized), and the Responses adapter uses the value the client wrote for a rebuilt tool that
 carries none of its own: by name, inside `function` first, else on the envelope, by presence. A
-rebuilt tool's own value wins, and no other wire changes.
+rebuilt tool's own value wins, and no other wire changes. The hand-off is read from the Context
+AFTER the raw `providerRequest` hook stage (step 3b), not before: that stage commits a
+`structuredClone` copy of the request, and a clone drops Symbol keys — a stage v15 has and `main`
+does not (a no-op hook committed would otherwise turn a `strict` the client wrote into the default).
 
-Pins: `proxy-server-codex-tool-strict-route.test.ts` (T1–T7, both ingresses; the native lane carries
-no trace), `codex-tool-strict.test.ts` and `openai-request-to-anthropic.test.ts`. The turn-note half
-of main's #2028 (`CLAUDISH_CODEX_TURN_NOTE`) is not on this base: it carries no persistence note
-(#1751 is main-only).
+Pins: `proxy-server-codex-tool-strict-route.test.ts` (T1–T7 both ingresses; the native lane carries
+no trace; T8 the committed raw hook), `codex-tool-strict.test.ts` and
+`openai-request-to-anthropic.test.ts`. The turn-note half of main's #2028
+(`CLAUDISH_CODEX_TURN_NOTE`) is not on this base: it carries no persistence note (#1751 is
+main-only).
 
 ## Structured outputs: `response_format` (#1993)
 
