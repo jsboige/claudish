@@ -219,7 +219,9 @@ import {
 import { inlineSystemAsUserText } from "./shared/format/inline-system.js";
 import { stripReasoningContent } from "./shared/format/openai-messages.js";
 import {
+  CLIENT_OPENAI_TOOLS,
   CLIENT_RESPONSE_FORMAT_CONTEXT_KEY,
+  CLIENT_TOOLS_CONTEXT_KEY,
   responseFormatNotSentLine,
 } from "./shared/format/openai-request-to-anthropic.js";
 import { removeProviderRefusedText } from "./shared/format/provider-refused-text.js";
@@ -2074,6 +2076,17 @@ export class ComposedHandler implements ModelHandler {
     let claudeRequest = transformed.claudeRequest;
     // The WHOLE request: `extractSessionId` reads `metadata.user_id` itself.
     ledger.session = extractHarnessSessionId(claudeRequest) ?? null;
+
+    // #2027 (port of main's #2038) — the `strict` a client wrote on its tools
+    // at the OpenAI ingress. The route carries the client's `tools` in the
+    // Context: the Anthropic tool shape has no room for the field, so neither
+    // the converted body nor this transform copy holds it. They are handed to
+    // the adapter beside the body, and only the Responses adapter reads them —
+    // an absent `strict` leaves as `false` there (the default this change
+    // ports with it), so an explicit one must arrive. Inert on
+    // `/v1/messages`: that route sets no key.
+    const clientTools = (c as { get?: (key: string) => unknown })?.get?.(CLIENT_TOOLS_CONTEXT_KEY);
+    if (clientTools !== undefined) claudeRequest[CLIENT_OPENAI_TOOLS] = clientTools;
 
     // 1a. Hook request stage A, on this attempt's own deep copy (each
     // FallbackHandler candidate gets a fresh one, so nothing leaks between
