@@ -690,6 +690,20 @@ describe("review regressions: identity sentences", () => {
     expect(out).toBe("Be brief.");
   });
 
+  // #2042's `system` pin (main's S7 addition, the #2012 review's note 1), on
+  // this base's own filter: the sentence scan is BOUNDED and never crosses a
+  // line end. A name line with no full stop of its own is left alone — not
+  // eaten up to the NEXT line's full stop (main's `[^\n]` → `[\s\S]` mutant
+  // turns this red: the whole two-line text disappears).
+  test("the model-name bound never crosses a line end (#2012 review, ported with #2042)", () => {
+    const noStop = "You are powered by the model named Opus 5.5\nBe brief.";
+    expect(filterIdentity(noStop)).toBe(noStop);
+    // Positive control: on ONE line the same sentence is removed whole.
+    expect(filterIdentity("You are powered by the model named Opus 5.5. Be brief.")).toBe(
+      "Be brief."
+    );
+  });
+
   test("a prompt with no identity opener gets no header", () => {
     expect(filterIdentity("Be brief.")).toBe("Be brief.");
     expect(filterIdentity("You are a helpful assistant.")).toBe("You are a helpful assistant.");

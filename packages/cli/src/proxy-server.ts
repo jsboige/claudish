@@ -171,6 +171,21 @@ import {
 // CLAUDISH_CAPTURE_DIR (async-refreshed cache, never a sync write here).
 import { captureBindWriteVerdict } from "./handlers/shared/capture-bind-probe.js";
 import { buildClientGoneResponse, isClientGoneResponse } from "./handlers/shared/client-gone.js";
+// #2030 — the compaction note (main's #2036 + #2040, ported here): a
+// `## Compact Instructions` paragraph appended to a CONDENSATION request's last
+// user message — request side only — when the concrete that SERVES is listed in
+// `CLAUDISH_COMPACTION_NOTE_MODELS` (unset = inert). Its pattern grammar is the
+// shared leaf `model-spec-pattern.ts` (#1751's grammar; #1751 itself is not on
+// this base).
+import {
+  COMPACTION_NOTE_TEXT,
+  announceCompactionNote,
+  appendCompactionNoteOnce,
+  compactionNoteAppliesTo,
+  compactionNoteArmed,
+  hasClientCompactInstructions,
+  isCondensationRequest,
+} from "./handlers/shared/compaction-note.js";
 // #565 (port-map row 1) — the admission census and the recoverable-turn
 // constructors its refusal answers with. See handlers/shared/context-overflow.ts.
 import {
@@ -2427,6 +2442,42 @@ export async function createProxyServer(
     }
   };
 
+  /** #2030: the compaction note for the CONCRETE this attempt serves when the
+   * request is a condensation. #1751's gate grammar and key (the served
+   * concrete, never the id the client asked for), its own trigger: the last
+   * user message carries both markers of `is_compaction`. The paragraph goes
+   * at the end of that message's last text block, on a copy. Returns what the
+   * caller restores `body.messages` to, or null when nothing was appended —
+   * gate off, an unlisted target, an ordinary request, or a request that
+   * already carries the client's own `## Compact Instructions` section. Never
+   * throws. Request side only: the routes' `logRequest` (the capture) has
+   * already run when the cascade loop calls this. The `[CompactionNote]` line
+   * (and the one-per-process announcement) follows the append: nothing is
+   * logged, and the concrete stays announceable, when there was nowhere to
+   * put the note. */
+  const applyCompactionNote = (
+    body: { messages?: unknown },
+    concrete: string | undefined
+  ): { restoreTo: unknown } | null => {
+    try {
+      if (!compactionNoteAppliesTo(concrete)) return null;
+      // An ordinary message is never touched, and the user's own text wins.
+      if (!isCondensationRequest(body) || hasClientCompactInstructions(body)) return null;
+      const messagesBefore = body.messages; // read BEFORE the append
+      if (!appendCompactionNoteOnce(body, COMPACTION_NOTE_TEXT)) return null;
+      if (concrete && announceCompactionNote(concrete)) {
+        log(
+          `[CompactionNote] ${concrete} — the compaction note rides the condensation request (#2030)`,
+          true // forceConsole — once per served concrete per process, countable
+        );
+      }
+      return { restoreTo: messagesBefore };
+    } catch {
+      // The note is advisory — never let it fail the request.
+      return null;
+    }
+  };
+
   const handleWithCascade = async (
     c: Context,
     body: any,
@@ -3085,6 +3136,12 @@ export async function createProxyServer(
               : null
           : null;
       const systemBeforeNote = body.system;
+      // #2030: what `messages` was before THIS attempt's compaction note, or
+      // null when it appended none. Iteration-level like the system note: the
+      // attempt's own failure restore below hands the client's messages back
+      // to the next attempt. An object for the same cause as `systemBeforeNote`
+      // (a bare `undefined` messages is a legitimate "before").
+      let compactionNoteRestore: { restoreTo: unknown } | null = null;
       // The budget synth path (nominal → 529 for the walk block) must NOT
       // reach the handler — the engine never sees a refused attempt (AC2).
       // NB: `response` outlives the iteration (declared above the loop), so
@@ -3182,6 +3239,19 @@ export async function createProxyServer(
           }
         }
         if (servingNote) appendSystemNote(body, servingNote);
+        // #2030: the compaction note — a condensation request only, on a listed
+        // served concrete. Same key as the serving note: the concrete this
+        // attempt serves (`serveModel` for a step or a delegation, the mapped
+        // nominal otherwise — the #654 budget prefix's own pair), same
+        // lifetime: restored below when the attempt fails, so the next attempt
+        // never inherits it. It edits the last user message, not `system`,
+        // hence its own restore holder.
+        if (compactionNoteArmed()) {
+          compactionNoteRestore = applyCompactionNote(
+            body,
+            stepIndex >= 0 ? serveModel : nominalLane
+          );
+        }
         if (budgetDecision) releaseBudget = budgetDecision.commit();
         // Upstream v15: a `claude@<id>` target reaches the native passthrough
         // as the bare `<id>` (Anthropic answers a `claude@` string with a 400)
@@ -3303,6 +3373,8 @@ export async function createProxyServer(
         if (pinnedModel && !response.ok) body.model = modelBeforePin;
         if (bareNativeModel && !response.ok) body.model = modelBeforeNativeModel;
         if (servingNote && !response.ok) body.system = systemBeforeNote;
+        // #2030: the compaction note has the same failure restore.
+        if (compactionNoteRestore && !response.ok) body.messages = compactionNoteRestore.restoreTo;
       }
       if (releaseBudget && response) {
         // The lease lives exactly as long as the attempt's bytes: the wrapper
@@ -3629,8 +3701,15 @@ export async function createProxyServer(
                 cascadeRoleJumped ? walkRole : undefined
               );
               if (walkServingNote) appendSystemNote(body, walkServingNote);
+              // #2030: the compaction note on the walk's target too — same key
+              // (the walk's concrete), same trigger (a condensation request),
+              // same lifetime: restored below unless this step served.
+              const messagesBeforeWalkNote = body.messages;
+              const walkCompactionNote = applyCompactionNote(body, target.concrete);
               const restoreWalkNote = (): void => {
                 if (walkServingNote) body.system = systemBeforeWalkNote;
+                // #2030: the compaction note shares that lifetime.
+                if (walkCompactionNote) body.messages = messagesBeforeWalkNote;
               };
               let walkRelease: (() => void) | undefined;
               try {
