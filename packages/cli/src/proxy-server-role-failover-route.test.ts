@@ -51,6 +51,7 @@ import {
   resetFailoverForTests,
   setRoleNominalResolver,
 } from "./fork/failover.js";
+import { setPatientBackoffTimingsForTests } from "./handlers/composed-handler.js";
 import type { ClaudishProfileConfig } from "./profile-config.js";
 import { ensureEndpointsRegistered } from "./providers/endpoint-registration.js";
 import { createProxyServer } from "./proxy-server.js";
@@ -678,14 +679,23 @@ describe("#431 — a step that cannot TAKE this request is skipped, not failed",
     await spin();
     armCascade({ CLAUDISH_FAILOVER_SONNET: "s0-ep@fake-s0" });
     busyEndpoints = new Set(["s0"]);
-
-    const r1 = await postMessage("claude-sonnet-5");
-    expect(r1.status).toBe(429); // the refusal itself, not a synthetic status
-    expect(calls.s0).toBe(1); // one fetch - the ladder exited immediately
-    expect(calls.s1).toBe(0); // nothing else was reachable to walk to
-    // The emitter's annotation rides to the client unchanged (#229 doctrine):
-    // harmless to a client that ignores it, greppable for one that looks.
-    expect(r1.headers.get("x-claudish-step-skip")).toBe("busy; code=1302");
+    // #1477 — the LAST step's 1302 is a no-successor attempt: it pays the
+    // 1302 patience (this base keeps it the 1302 class only), so the ladder is
+    // shrunk to milliseconds here — the production spread is ~305 s. Each
+    // retry is ONE fetch: the transport's 429 ladder still exits immediately
+    // on the code (#679).
+    setPatientBackoffTimingsForTests({ maxRetries: 3, baseDelayMs: 5 });
+    try {
+      const r1 = await postMessage("claude-sonnet-5");
+      expect(r1.status).toBe(429); // the refusal itself, not a synthetic status
+      expect(calls.s0).toBe(4); // 1 + the patience's 3 retries on the SAME step
+      expect(calls.s1).toBe(0); // nothing else was reachable to walk to
+      // The emitter's annotation rides to the client unchanged (#229 doctrine):
+      // harmless to a client that ignores it, greppable for one that looks.
+      expect(r1.headers.get("x-claudish-step-skip")).toBe("busy; code=1302");
+    } finally {
+      setPatientBackoffTimingsForTests(null);
+    }
   }, 30_000);
 });
 

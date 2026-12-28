@@ -242,9 +242,15 @@ import {
   withServedModelHeader,
 } from "./handlers/shared/served-model-header.js";
 import {
+  boundedPatienceExhaustedMs,
+  concurrencyPatienceDisabled,
   encodeStepSkipHeader,
+  isAnnotatedConcurrencyRefusal,
   isConcurrencyRefusalWalk,
   markCascadeStepAttempt,
+  markCascadeWalkEligible,
+  markStepSkipEligible,
+  patienceRanOn1302,
   readStepBusyWaitMs,
   readStepSkip,
   stepSkipDisabled,
@@ -3247,10 +3253,48 @@ export async function createProxyServer(
         if (role && !stepSkipDisabled()) {
           if (stepIndex >= 0 && rule != null && stepIndex < rule.steps.length - 1) {
             markCascadeStepAttempt(c, readStepBusyWaitMs());
+            markStepSkipEligible(c, true); // #679 — 1302-patience exemption
           } else {
             markCascadeStepAttempt(c, 0);
+            markStepSkipEligible(c, false);
           }
+        } else if (role) {
+          // #1477 — switch off: the busy-wire markings stay off (today's
+          // behavior — the refusal MARKS the step), but the patience exemption
+          // still needs the attempt's step-ness. Without it a non-last step's
+          // plain 1302 would pay the whole patient ladder before producing the
+          // very skip the switch was asked to restore. isStepSkipEligible's
+          // only reader is composed-handler's 1302 patience gate; the skip
+          // itself is gated elsewhere, by the switch.
+          markStepSkipEligible(
+            c,
+            rule != null && stepIndex >= 0 && stepIndex < rule.steps.length - 1
+          );
         }
+        // #1477 — a plain 1302 on the nominal of a walk-armed cascade belongs
+        // to the #781 walk (seconds) only when a NON-LAST step is servable
+        // RIGHT NOW: composed-handler's patience gate asks this lazily, and a
+        // "no" makes the nominal wait. The marks mirror the walk's own
+        // structural guards: nominal attempt, steps exist, native and keyless
+        // lanes excluded; kill switches are read by the walk predicate itself.
+        markCascadeWalkEligible(
+          c,
+          role != null &&
+            stepIndex === -1 &&
+            rule != null &&
+            rule.steps.length > 0 &&
+            !keylessNative &&
+            !(attemptBucket ?? "").startsWith(`${NATIVE_BUCKET}/`),
+          async () => {
+            if (!role || !rule) return false;
+            const target = await resolveTransientStep(role, {
+              bucketOf: async (t) => concreteStepBucketOfSync(t),
+              nominalBucket: attemptBucket ?? undefined,
+              machine: machineHeader,
+            }).catch(() => null);
+            return target != null && target.stepIndex < rule.steps.length - 1;
+          }
+        );
         response = await handler.handle(c, body);
         if (pinnedModel && !response.ok) body.model = modelBeforePin;
         if (bareNativeModel && !response.ok) body.model = modelBeforeNativeModel;
@@ -3404,9 +3448,21 @@ export async function createProxyServer(
           // one walk inside the client's own timeout.
           const walkBudgetMs = readWalkBudgetMs();
           const walkElapsedMs = Date.now() - cascadeStartedAtMs;
+          // #1545 — the bound that cut this request's 1302 patience, 0 when
+          // none did (carried by the handler's mark, printed as carried).
+          const boundedPatienceMs = boundedPatienceExhaustedMs(c as unknown as object);
           if (walkBudgetMs > 0 && walkElapsedMs > walkBudgetMs) {
+            // #1477/#1483: at the default timings this is the line a nominal
+            // 1302 prints, not `withheld` — an exhausted patience lasts >= 305 s,
+            // past the 300 s budget. Name the refusal so the deploy stays
+            // countable: "the nominal waited" only when the patience ran.
+            const concurrencyNote = isAnnotatedConcurrencyRefusal(response)
+              ? patienceRanOn1302(c as unknown as object)
+                ? " — concurrency refusal (code 1302), the nominal waited (#1477)"
+                : " — concurrency refusal (code 1302)"
+              : "";
             log(
-              `[Failover] WALK ${role} skipped — budget ${walkElapsedMs}ms > ${walkBudgetMs}ms (HTTP ${response.status} on nominal ${requestedModel})`,
+              `[Failover] WALK ${role} skipped — budget ${walkElapsedMs}ms > ${walkBudgetMs}ms (HTTP ${response.status} on nominal ${requestedModel})${concurrencyNote}`,
               true
             );
             return response;
@@ -3427,9 +3483,33 @@ export async function createProxyServer(
             nominalBucket: attemptBucket ?? undefined,
             machine: machineHeader,
           }).catch(() => null);
+          // #1477 — the withhold: only the last rung is servable and the
+          // nominal's 1302 patience ran whole (no bound cut it). The last rung
+          // is not the walk's to spend for a busy slot; the refusal surfaces.
+          // #1545 — a bound that cut the patience releases the last rung
+          // (`boundedPatienceMs > 0`), and the walk below serves it.
+          if (
+            walk &&
+            !concurrencyPatienceDisabled() &&
+            isAnnotatedConcurrencyRefusal(response) &&
+            walk.stepIndex === rule.steps.length - 1 &&
+            boundedPatienceMs <= 0
+          ) {
+            // #1483 — the clause follows the same rule as the budget line: a
+            // wait is claimed only when the patience ran (on this base the
+            // carrier is the request-scoped mark; main reads it off the 529).
+            const waitedClause = patienceRanOn1302(c as unknown as object)
+              ? "the nominal waited instead"
+              : "no patience ran";
+            log(
+              `[Failover] WALK ${role} withheld — concurrency refusal (code 1302, HTTP ${response.status} on nominal ${requestedModel}), only the last rung is servable; ${waitedClause} (#1477)`,
+              true
+            );
+            return response;
+          }
           if (walk) {
             log(
-              `[Failover] WALK ${role} one-shot (HTTP ${response.status} on nominal ${requestedModel}) → ${walk.concrete} (step ${walk.stepIndex})`,
+              `[Failover] WALK ${role} one-shot (HTTP ${response.status} on nominal ${requestedModel}) → ${walk.concrete} (step ${walk.stepIndex})${boundedPatienceMs > 0 ? ` (#1477 bounded patience ${boundedPatienceMs}ms exhausted)` : ""}`,
               true
             );
             // #681: `role` is `let` (the jump reassigns it mid-request), so the

@@ -17,9 +17,21 @@ import { describe, expect, test } from "bun:test";
 import {
   CONCURRENCY_REFUSAL_SKIP_DETAIL,
   STEP_SKIP_HEADER,
+  boundedPatienceExhaustedMs,
   classifyConcurrencyRefusal,
+  concurrencyPatienceDisabled,
   encodeStepSkipHeader,
+  hasNonLastWalkTarget,
+  isAnnotatedConcurrencyRefusal,
+  isCascadeWalkEligible,
   isConcurrencyRefusalWalk,
+  isStepSkipEligible,
+  mark1302PatienceRan,
+  markBoundedPatienceExhausted,
+  markCascadeWalkEligible,
+  markStepSkipEligible,
+  patienceRanOn1302,
+  read1302PatienceBoundMs,
   readStepSkip,
   stepSkipDisabled,
 } from "./step-skip.js";
@@ -172,5 +184,123 @@ describe("isConcurrencyRefusalWalk (#781) — read from the #679 header, never t
     expect(isConcurrencyRefusalWalk(r(), { CLAUDISH_FAILOVER_1302_WALK: " 0 " })).toBe(false);
     expect(isConcurrencyRefusalWalk(r(), { CLAUDISH_FAILOVER_1302_WALK: "" })).toBe(true);
     expect(isConcurrencyRefusalWalk(r(), { CLAUDISH_FAILOVER_1302_WALK: "1" })).toBe(true);
+  });
+});
+
+// ─── #1477 (v15 port) — the 1302 patience's module surface ───────────────────
+//
+// What only this file can pin: the knobs' strictness, the request-scoped
+// marks (WeakMap/WeakSet — a fresh object per case), and the lazy walk probe
+// `hasNonLastWalkTarget` (a throw reads "no target", never escapes).
+
+describe("#1477 — concurrencyPatienceDisabled: only an explicit 0 disarms", () => {
+  test("unset, empty and anything else leave the patience on", () => {
+    expect(concurrencyPatienceDisabled({})).toBe(false);
+    expect(concurrencyPatienceDisabled({ CLAUDISH_FAILOVER_1302_PATIENCE: "" })).toBe(false);
+    expect(concurrencyPatienceDisabled({ CLAUDISH_FAILOVER_1302_PATIENCE: "1" })).toBe(false);
+    expect(concurrencyPatienceDisabled({ CLAUDISH_FAILOVER_1302_PATIENCE: "false" })).toBe(false);
+  });
+  test("an explicit 0 (surrounding blanks trimmed) disarms it", () => {
+    expect(concurrencyPatienceDisabled({ CLAUDISH_FAILOVER_1302_PATIENCE: "0" })).toBe(true);
+    expect(concurrencyPatienceDisabled({ CLAUDISH_FAILOVER_1302_PATIENCE: " 0 " })).toBe(true);
+  });
+});
+
+describe("#1545 — read1302PatienceBoundMs: off unless a positive number", () => {
+  test("unset, empty, 0, invalid and negative are off (0 = no bound)", () => {
+    expect(read1302PatienceBoundMs({})).toBe(0);
+    expect(read1302PatienceBoundMs({ CLAUDISH_FAILOVER_1302_PATIENCE_MS: "" })).toBe(0);
+    expect(read1302PatienceBoundMs({ CLAUDISH_FAILOVER_1302_PATIENCE_MS: "0" })).toBe(0);
+    expect(read1302PatienceBoundMs({ CLAUDISH_FAILOVER_1302_PATIENCE_MS: "-5" })).toBe(0);
+    expect(read1302PatienceBoundMs({ CLAUDISH_FAILOVER_1302_PATIENCE_MS: "abc" })).toBe(0);
+  });
+  test("a positive number is the bound, blanks trimmed", () => {
+    expect(read1302PatienceBoundMs({ CLAUDISH_FAILOVER_1302_PATIENCE_MS: "155000" })).toBe(155000);
+    expect(read1302PatienceBoundMs({ CLAUDISH_FAILOVER_1302_PATIENCE_MS: " 250 " })).toBe(250);
+  });
+});
+
+describe("#1477 — isAnnotatedConcurrencyRefusal: the busy wire's 1302 token", () => {
+  const resp = (status: number, skip?: string) =>
+    new Response(null, { status, headers: skip ? { [STEP_SKIP_HEADER]: skip } : {} });
+  test("429 and 529 carrying `busy; code=1302` are the annotated refusal", () => {
+    expect(isAnnotatedConcurrencyRefusal(resp(429, "busy; code=1302"))).toBe(true);
+    expect(isAnnotatedConcurrencyRefusal(resp(529, "busy; code=1302"))).toBe(true);
+  });
+  test("another reason, another detail, no header or another status never match", () => {
+    expect(isAnnotatedConcurrencyRefusal(resp(429, "busy; wait=2000"))).toBe(false);
+    expect(isAnnotatedConcurrencyRefusal(resp(429, "busy"))).toBe(false);
+    expect(isAnnotatedConcurrencyRefusal(resp(429, "context; code=1302"))).toBe(false);
+    expect(isAnnotatedConcurrencyRefusal(resp(429))).toBe(false);
+    expect(isAnnotatedConcurrencyRefusal(resp(200, "busy; code=1302"))).toBe(false);
+    expect(isAnnotatedConcurrencyRefusal(resp(503, "busy; code=1302"))).toBe(false);
+  });
+});
+
+describe("#1477 — the walk-eligibility mark and its lazy probe", () => {
+  test("unmarked: not eligible, no non-last target", async () => {
+    const c = {};
+    expect(isCascadeWalkEligible(c)).toBe(false);
+    expect(await hasNonLastWalkTarget(c)).toBe(false);
+  });
+  test("marked with a probe: the probe's answer is the answer, awaited per call", async () => {
+    const c = {};
+    let answer = true;
+    let calls = 0;
+    markCascadeWalkEligible(c, true, async () => {
+      calls++;
+      return answer;
+    });
+    expect(isCascadeWalkEligible(c)).toBe(true);
+    expect(await hasNonLastWalkTarget(c)).toBe(true);
+    answer = false;
+    expect(await hasNonLastWalkTarget(c)).toBe(false);
+    expect(calls).toBe(2);
+  });
+  test("a throwing probe reads false — it never escapes the walk site", async () => {
+    const c = {};
+    markCascadeWalkEligible(c, true, async () => {
+      throw new Error("resolver down");
+    });
+    expect(await hasNonLastWalkTarget(c)).toBe(false);
+  });
+  test("on=false clears the mark; a default mark has no non-last target", async () => {
+    const c = {};
+    markCascadeWalkEligible(c, true, async () => true);
+    markCascadeWalkEligible(c, false);
+    expect(isCascadeWalkEligible(c)).toBe(false);
+    const d = {};
+    markCascadeWalkEligible(d, true);
+    expect(isCascadeWalkEligible(d)).toBe(true);
+    expect(await hasNonLastWalkTarget(d)).toBe(false);
+  });
+});
+
+describe("#1477/#1545 — the request-scoped marks the v15 carrier reads", () => {
+  test("bounded patience: 0 until set, the bound per context, never shared", () => {
+    const a = {};
+    const b = {};
+    expect(boundedPatienceExhaustedMs(a)).toBe(0);
+    markBoundedPatienceExhausted(a, 250);
+    expect(boundedPatienceExhaustedMs(a)).toBe(250);
+    expect(boundedPatienceExhaustedMs(b)).toBe(0);
+  });
+  test("patience ran: false until set, per context", () => {
+    const a = {};
+    const b = {};
+    expect(patienceRanOn1302(a)).toBe(false);
+    mark1302PatienceRan(a);
+    expect(patienceRanOn1302(a)).toBe(true);
+    expect(patienceRanOn1302(b)).toBe(false);
+  });
+  test("step-skip eligibility and the busy-wait mark are per context", () => {
+    const a = {};
+    const b = {};
+    expect(isStepSkipEligible(a)).toBe(false);
+    markStepSkipEligible(a, true);
+    expect(isStepSkipEligible(a)).toBe(true);
+    expect(isStepSkipEligible(b)).toBe(false);
+    markStepSkipEligible(a, false);
+    expect(isStepSkipEligible(a)).toBe(false);
   });
 });
