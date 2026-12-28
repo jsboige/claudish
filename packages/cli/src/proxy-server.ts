@@ -248,10 +248,14 @@ import {
   encodeStepSkipHeader,
   isAnnotatedConcurrencyRefusal,
   isConcurrencyRefusalWalk,
+  isNominalQueueExpiry,
   markCascadeStepAttempt,
   markCascadeWalkEligible,
+  markNominalQueueAttempt,
   markStepSkipEligible,
   patienceRanOn1302,
+  readNominalOverflowMs,
+  readNominalQueueWaitMs,
   readStepBusyWaitMs,
   readStepSkip,
   stepSkipDisabled,
@@ -2700,6 +2704,13 @@ export async function createProxyServer(
                 )
               : { step: null as FailoverStep | null, stepIndex: -1 };
       const { stepIndex } = resolved;
+      // #1808 (b): the OVERFLOW bound THIS attempt's nominal wait was armed
+      // with (0 = not armed). Declared at the iteration's level so the walk
+      // block below, outside the attempt's `else`, reads it after the attempt.
+      // It gates the overflow with the response's own token
+      // (`isNominalQueueExpiry`, review R1): the response must be the queue's
+      // answer, never an upstream's overload reaching the same block.
+      let nominalOverflowMs = 0;
       // #1490: a fleet-nominal serve is nominal-CLASS (no rung, never pinned —
       // its phase is derived from the walls, so every request of the machine
       // flips back the moment the override's bucket reopens). Its bookkeeping
@@ -2952,6 +2963,60 @@ export async function createProxyServer(
           ),
           401
         );
+      }
+      // #1651 — the role NOMINAL's slot wait is bounded by
+      // CLAUDISH_NOMINAL_QUEUE_WAIT_MS (read per request; 0/unset = the
+      // unbounded FIFO). Marked around THIS call only and cleared in the
+      // finally: the #299-B walk below reuses the same Context for its step,
+      // whose bound is #431's (or none), never the nominal's. Role-less
+      // callers keep the unbounded FIFO — a notebook or SDK client with a
+      // long deadline must not start receiving 529s it never asked for.
+      //
+      // #1808 (b) — the OVERFLOW bound, armed only where it can be honoured.
+      // CLAUDISH_FAILOVER_NOMINAL_OVERFLOW_MS (read per request; unset or 0
+      // = off, and nothing differs from today). When set, a ROLE nominal
+      // attempt waits at most that long for a slot, and the busy 529 its
+      // expiry produces (the #431 wire — the mark below carries the bound)
+      // is walked into the first servable step by the walk block below. Two
+      // rules are decided HERE, before the wait is paid, because each must
+      // leave the request exactly as today when it fails:
+      //  - NEVER the last step (PAYG). The read-only probe is the walk's own
+      //    resolver: when the only servable rung is the last one — or none
+      //    is — the bound is NOT armed, and the request waits as it does
+      //    today (the unbounded FIFO, or #1651's bound when that is set).
+      //  - no overflow without a walk to catch it: the walk's own
+      //    pre-response guards are mirrored (its kill switch, the native and
+      //    keyless lanes, a role with more than one step) — a bound with no
+      //    walk behind it would only cut the wait short and hand the client
+      //    a 529 earlier than today.
+      // With both bounds set, the tighter one is armed: #1651's promise
+      // (never wait longer than it says — on the hub, under a relay's
+      // header deadline) must survive the overflow. The probe is one
+      // read-only resolution per nominal attempt, and only while set.
+      const nominalQueueBoundMs = readNominalQueueWaitMs();
+      nominalOverflowMs = 0;
+      if (role && stepIndex === -1) {
+        const overflowAskedMs = readNominalOverflowMs();
+        const stepCount = rule?.steps.length ?? 0;
+        if (
+          overflowAskedMs > 0 &&
+          stepCount > 1 &&
+          !keylessNative &&
+          !(attemptBucket ?? "").startsWith(`${NATIVE_BUCKET}/`) &&
+          (process.env.CLAUDISH_FAILOVER_OVERLOAD_WALK || "").trim() !== "0"
+        ) {
+          const probe = await resolveTransientStep(role, {
+            bucketOf: concreteStepBucketOf,
+            nominalBucket: attemptBucket ?? undefined,
+            machine: machineHeader,
+          }).catch(() => null);
+          if (probe && probe.stepIndex < stepCount - 1) {
+            nominalOverflowMs =
+              nominalQueueBoundMs > 0
+                ? Math.min(overflowAskedMs, nominalQueueBoundMs)
+                : overflowAskedMs;
+          }
+        }
       }
       // #654 — in-flight token budget per endpoint, evaluated BEFORE the
       // upstream call: a local engine saturates on CONTEXT, not request count
@@ -3299,7 +3364,23 @@ export async function createProxyServer(
           }
         );
         attemptStartedAtMs = Date.now();
-        response = await handler.handle(c, body);
+        // #1808 (b): the overflow bound (`nominalOverflowMs`) and #1651's
+        // bound (`nominalQueueBoundMs`) were armed above, ahead of the #654
+        // budget evaluation, so EVERY role-nominal attempt carries them.
+        // The mark below rides the handler call alone.
+        markNominalQueueAttempt(
+          c,
+          role && stepIndex === -1
+            ? nominalOverflowMs > 0
+              ? nominalOverflowMs
+              : nominalQueueBoundMs
+            : 0
+        );
+        try {
+          response = await handler.handle(c, body);
+        } finally {
+          markNominalQueueAttempt(c, 0);
+        }
         if (pinnedModel && !response.ok) body.model = modelBeforePin;
         if (bareNativeModel && !response.ok) body.model = modelBeforeNativeModel;
         if (servingNote && !response.ok) body.system = systemBeforeNote;
@@ -3534,9 +3615,40 @@ export async function createProxyServer(
             );
             return response;
           }
-          if (walk) {
+          // #1808 (b) — the OVERFLOW never takes the last rung. The arming
+          // site above already withheld the bound when only the last step was
+          // servable, so this is the RACE: a non-last rung was servable when
+          // the request was armed and stopped being so while it waited (walled,
+          // benched, excluded, or a delegation that lost its concrete). The
+          // nominal's marked 529 is then the client's answer — retryable, and
+          // a relay passes it through (#1213) — never a paid walk into PAYG.
+          // The same line makes the corner countable.
+          //
+          // #1808 (b) review R1: both overflow branches below apply to the
+          // QUEUE's own 529 ALONE (`isNominalQueueExpiry` — the `nominal=1`
+          // detail token the #1651 branch sets). With the knob armed, an
+          // upstream that overloads on a FREE slot reaches this same block
+          // carrying a 503/529/1302 — no token — and keeps the #299-B walk
+          // untouched: its `WALK … one-shot` line, the last rung included.
+          // Status, reason `busy` and the #1213 marker are each shared with
+          // those upstream shapes; the token is not.
+          const nominalQueueExpiry = nominalOverflowMs > 0 && isNominalQueueExpiry(response);
+          if (walk && nominalQueueExpiry && walk.stepIndex === rule.steps.length - 1) {
             log(
-              `[Failover] WALK ${role} one-shot (HTTP ${response.status} on nominal ${requestedModel}) → ${walk.concrete} (step ${walk.stepIndex})${boundedPatienceMs > 0 ? ` (#1477 bounded patience ${boundedPatienceMs}ms exhausted)` : ""}`,
+              `[Failover] OVERFLOW ${role} withheld — nominal ${requestedModel} gave no concurrency slot within ${nominalOverflowMs}ms, only the last rung is servable now; the 529 is the client's answer (#1808)`,
+              true // forceConsole — operational event, countable marker
+            );
+            return response;
+          }
+          if (walk) {
+            // #1808 (b): the nominal's OVERFLOW walks under the walk's whole
+            // contract — no arm, no mark, no wall, no pin — under its own
+            // countable line, so the two populations stay apart (`WALK …
+            // one-shot` = an upstream's own overload; `OVERFLOW` = our queue).
+            log(
+              nominalQueueExpiry
+                ? `[Failover] OVERFLOW ${role} — nominal ${requestedModel} gave no concurrency slot within ${nominalOverflowMs}ms → ${walk.concrete} (step ${walk.stepIndex}), no failure state (#1808)`
+                : `[Failover] WALK ${role} one-shot (HTTP ${response.status} on nominal ${requestedModel}) → ${walk.concrete} (step ${walk.stepIndex})${boundedPatienceMs > 0 ? ` (#1477 bounded patience ${boundedPatienceMs}ms exhausted)` : ""}`,
               true
             );
             // #681: `role` is `let` (the jump reassigns it mid-request), so the

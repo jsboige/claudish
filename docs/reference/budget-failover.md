@@ -1674,3 +1674,88 @@ figures it measures). Nine mutants, one named pin each: the mark never set
 after the budget (M5 = G4), read before the switch (M9 = G2); `probing` as
 `prefAtStart !== 0` (M6 = L4); a resume granted to any request (M7 = C6 and
 L4); the candidate not named (M8 = L6).
+
+## Port to `replatform/v15` — a role nominal's bounded slot wait and its overflow (#1651, #1808 b; #641)
+
+Ported from main's #1652 (`01cef5906`) and #1817 (`e1fe73b7a`). Main's carrier
+`proxy-server-step-skip-route.test.ts` does not exist on this base; the pins
+live in `proxy-server-nominal-queue-overflow-route.test.ts` (main's N1–N5 and
+O1–O11 under their exact titles, plus O12 — this base's token discriminator),
+on the harness contract of `proxy-server-media-step-skip-route.test.ts`.
+Readers: `handlers/shared/step-skip.test.ts` (`readNominalQueueWaitMs`,
+`readNominalOverflowMs`, the request-scoped nominal mark,
+`isNominalQueueExpiry`).
+
+**A role nominal's slot wait can be bounded (#1651).**
+`CLAUDISH_NOMINAL_QUEUE_WAIT_MS=<ms>`, read per request, bounds how long a
+role NOMINAL attempt (`stepIndex -1` with a role — the #1490 fleet nominal
+and the #681 post-jump nominal included) waits for a concurrency slot in the
+endpoint limiter's FIFO. Unset, empty, `0` or anything not all digits = the
+unbounded FIFO exactly as before (strict parse, no clamp). On expiry the
+handler logs `[NominalQueue] provider=<p> model=<m> waited=<ms>ms bound=<ms>ms
+— no concurrency slot, 529 for the client to retry (#1651)` and answers the
+#431 busy 529 (`Retry-After: 2`, `x-claudish-step-skip: busy; wait=… label=…;
+nominal=1`) **plus `x-claudish-upstream-error: 1`**, so a relay passes it
+through (#1213). No markFail, no wall, no arm, no step mark (N1). The walk
+budget decides who answers: a bound ABOVE `CLAUDISH_FAILOVER_WALK_BUDGET_MS`
+gives `WALK <role> skipped — budget …` and the client retries (N1); a bound
+BELOW it lets the #299-B walk serve the turn from the first servable step
+(N2). Scope: role nominals only — a role-less caller keeps the FIFO (N3), a
+cascade step keeps its #431 budget and the last step its unbounded wait (N5),
+and the walk step is never bounded by the nominal's value: the mark is set
+around the nominal call only and cleared in a `finally` (N4).
+
+**Nominal queue overflow — a bounded slot wait that overflows into the
+NON-LAST steps (#1808 b).** `CLAUDISH_FAILOVER_NOMINAL_OVERFLOW_MS` (ms;
+**unset or `0` = off**, nothing differs from before): past the bound the
+request overflows into the role's cascade — the #1651 busy 529, walked
+one-shot into the first servable step, no failure state. Decided before the
+wait is paid: **never the last step (PAYG)** — the arming site probes the
+walk's own read-only resolver (`resolveTransientStep`) and arms nothing when
+only the last rung (or none) is servable (O3), re-decided at expiry when a
+non-last rung stopped being servable meanwhile (`OVERFLOW … withheld`, the 529
+is the client's answer — O4); **no overflow without a walk to catch it** —
+the walk's kill switch, the native/keyless lanes, a role with more than one
+step (O5, O6). A cascade STEP is never bounded by it (O7). With #1651's bound
+also set the TIGHTER of the two is armed (O8); keep the value under the walk
+budget. Setting it changes who serves the role — the user's decision on this
+fleet, hence off.
+
+**The overflow branches read the queue's OWN 529, never an upstream's
+overload** (review R1): the discriminator is the dedicated detail token
+`nominal=1` the #1651 branch writes (`isNominalQueueExpiry`) — status 529,
+reason `busy` and the #1213 marker are each shared with other shapes. On this
+base the arming sits ahead of the #654 endpoint-token-budget evaluation, so
+the armed flag is set on every role-nominal attempt — the budget synth path
+included; a free-slot upstream 503 keeps its status here (no 529 conversion —
+`WALK … HTTP 503`, O9, O10) and an upstream 1302 keeps its annotated 429
+(O11 passes on the status gate alone); the #654 budget synth's 529 (`busy`,
+no token) is what O12 — and the `reason === "busy"` mutant o8 — pin.
+
+Markers: `[Failover] OVERFLOW <role> — nominal <model> gave no concurrency
+slot within <bound>ms → <concrete> (step <i>), no failure state (#1808)` (one
+per served overflow; `WALK … one-shot` stays the upstream-overload
+population), `[Failover] OVERFLOW <role> withheld — … only the last rung is
+servable now; the 529 is the client's answer (#1808)`, and `[NominalQueue] …
+(#1651)` precedes both (its count alone is NOT a count of 529s that reached a
+client). Both env names are in `docker-compose.yml`'s `environment:` (#310);
+`.env.sidecar.example` was not edited from the worker seat (the
+credential-read guard blocks that file there).
+
+Measured on this port (bun 1.4.0, win32, `wt-91-v15`): the new route file
+**17 pass / 0 fail**; `step-skip.test.ts` **43 pass**; regressions
+`proxy-server-overload-walk-route` **92 pass**, `proxy-server-media-step-skip-route`
++ `proxy-server-role-failover-route` **23 pass**, the busy-skip / fallback /
+concurrency / transport units **123 pass**, `compose-env-coverage` +
+`liveness-probe-queue-bypass-1636` + `step-skip` **66 pass**; `tsc --noEmit`
+reports none of the touched files (22 pre-existing errors in opentui/quickjs/
+@1password typings elsewhere); biome rc 0 (warnings only). Mutants (bytes
+backed up, restored, sha256 verified — never `git checkout --`): **14 run, 14
+killed** — n1 (`?? nominalQueueWaitMs(c)` dropped) N1 red; n2 (#1213 marker
+dropped) N1 red; n3 (`finally` clear dropped) N4 red; n4 (`role &&` dropped)
+N3 red; n5 (`stepIndex === -1` dropped at the mark) N5 red; o1 (unset knob
+gets a default) O1 red; o2 (non-last probe dropped) O3 and O6 red; o3
+(at-expiry withhold dropped) O4 red; o4 (walk-switch term dropped) O5 red;
+o5 (`stepIndex === -1` dropped at both sites) O7 red; o6 (min dropped) O8
+red; o7 (token dropped, armed flag alone) O9, O10, O11, O12 red; o8 (token
+weakened to `reason === "busy"`) O12 red.
