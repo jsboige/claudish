@@ -686,3 +686,54 @@ describe("AnthropicProviderTransport client-gone waiters (#1635)", () => {
     expect(bFetches).toBe(1); // the retry was never issued
   }, 10000);
 });
+
+// #1239 — a liveness probe (`x-claudish-probe: 1`) forgoes the 429 ladder, as
+// the OpenAI transport does: the first 429 goes back AT ONCE. The probe's
+// caller — every seat's watchdog, 90 s — carries a shorter bound than the
+// ladder's, and a probe that waits there dies inside the wait while the local
+// process is healthy.
+describe("AnthropicProviderTransport 429 ladder — skipped for a liveness probe (#1239)", () => {
+  const provider: RemoteProvider = {
+    name: "zai",
+    baseUrl: "https://api.z.ai",
+    apiPath: "/anthropic/v1/messages",
+    apiKeyEnvVar: "ZAI_API_KEY",
+    prefixes: ["gc@", "zai@"],
+    authScheme: "x-api-key",
+  };
+
+  // A burst, no quota/plan wording: the shape that walks the full ladder.
+  const burst = () => Promise.resolve(new Response('{"error":"rate limited"}', { status: 429 }));
+
+  it("the first 429 goes back AT ONCE: one call, no sleep", async () => {
+    const transport = new AnthropicProviderTransport(provider, TEST_API_KEY);
+    let callCount = 0;
+    const startedAt = Date.now();
+
+    const response = await transport.enqueueRequest(
+      () => {
+        callCount++;
+        return burst();
+      },
+      { livenessProbe: true }
+    );
+
+    expect(callCount).toBe(1); // a ladder not skipped would pay 3 (1 + 2 retries)
+    expect(response.status).toBe(429); // the provider's own answer, intact
+    expect(await response.text()).toContain("rate limited");
+    expect(Date.now() - startedAt).toBeLessThan(400); // the first rung alone sleeps 500 ms
+  }, 15_000);
+
+  it("CONTROL: the same 429 WITHOUT the flag still walks the ladder", async () => {
+    const transport = new AnthropicProviderTransport(provider, TEST_API_KEY);
+    let callCount = 0;
+
+    const response = await transport.enqueueRequest(() => {
+      callCount++;
+      return burst();
+    }, {});
+
+    expect(callCount).toBe(3); // 1 + 2 retries (bounded budget)
+    expect(response.status).toBe(429);
+  }, 15_000);
+});

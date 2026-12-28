@@ -9,7 +9,8 @@
  * request only — every other request, on the same step in the same minute,
  * keeps it in full.
  *
- * **What this base honours — the whole list, as of the #1505 → #1535 port:**
+ * **What this base honours — the whole list, grown port by port (#1505, #1535,
+ * #1477, #1636, #1500):**
  *  - the LAST-step throughput cap (`proxy-server.ts`, the cascade loop's cap
  *    gate): a probe reserves no slot, is never held, and never receives the
  *    cap's 529. Pinned by C7 of `proxy-server-last-step-cap-route.test.ts`.
@@ -24,14 +25,24 @@
  *    composed-handler.ts, `[ProbeNoSlot]` on the console. The queue is left
  *    untouched; a normal request keeps its place in it. Pinned by
  *    liveness-probe-queue-bypass-1636.test.ts.
+ *  - the transport's own 429 ladder (#1239): the first 429 goes back AT ONCE
+ *    for a probe (`enqueueRequest`'s `opts.livenessProbe`, openai.ts and
+ *    anthropic-compat.ts) — the ladder is a wait for a busy provider, and the
+ *    probe's caller carries a shorter bound of its own. The concurrency-slot
+ *    wait is untouched by it. Pinned by the two transport test files.
+ *  - the route's recovery walk (#299 B): a walk is paid recovery work for a
+ *    client's turn, and a probe is none — same rule as the #1209 departure.
+ *    One line, `[Failover] WALK <role> skipped — liveness probe (HTTP <status>
+ *    on nominal <model>) (#1239)`; zero step calls, no state written. Pinned by
+ *    W25 of `proxy-server-overload-walk-route.test.ts`.
  *
- * **Not on this base:** the other waits #1239 exempts a probe from on `main` —
- * the OVERLOAD-class patience (this base walks an overload at once, #299-B;
- * its one patience, the 1302 one above, already reads this predicate), the
- * in-stream temporizing, the recovery walk and the transports' 429 ladder. The
- * last two have no reader here, because the code that would consult this
- * predicate at those sites is not ported. They come back with their own ports;
- * this leaf is what they will import, unchanged.
+ * **Not on this base:** the OVERLOAD-class patience (this base walks an
+ * overload at once, #299-B; its one patience, the 1302 one above, already reads
+ * this predicate) and the in-stream temporizing (the 200 + SSE `event: error`
+ * spread) that `main` exempts a probe from have no site here — the code that
+ * would consult this predicate at those points is not ported, so there is
+ * nothing to skip. They come back with their own ports; this leaf is what they
+ * will import, unchanged.
  *
  * Who may send it: whoever passes the auth gate. The header forgoes a wait on
  * the sender's own behalf and changes nothing for any other request, so it

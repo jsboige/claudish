@@ -766,3 +766,48 @@ describe("OpenAIProviderTransport client-gone waiters (#1635)", () => {
     expect(bFetches).toBe(1); // the retry was never issued
   }, 10000);
 });
+
+// #1239 — a liveness probe (`x-claudish-probe: 1`) forgoes the 429 ladder: the
+// first 429 goes back AT ONCE. The ladder is a wait for a busy provider, and
+// the probe's caller — every seat's watchdog, 90 s — carries a shorter bound
+// of its own: a probe that waits there dies inside the wait while the local
+// process is healthy. On this base the ladder is short (2 retries, 500 ms then
+// 1 s), so what is forgone here is ~1.5 s of sleep — the RULE is what travels,
+// and the rule is: skip the ladder, never the concurrency-slot wait (which
+// #1636 already handles: a probe never queues at all).
+describe("OpenAIProviderTransport 429 ladder — skipped for a liveness probe (#1239)", () => {
+  // A burst, no quota/plan wording: the shape that walks the full ladder.
+  const burst = () => Promise.resolve(new Response('{"error":"rate limited"}', { status: 429 }));
+
+  test("the first 429 goes back AT ONCE: one call, no sleep", async () => {
+    const transport = new OpenAIProviderTransport(mockProvider, "glm-5.2", "test-key");
+    let callCount = 0;
+    const startedAt = Date.now();
+
+    const response = await transport.enqueueRequest(
+      () => {
+        callCount++;
+        return burst();
+      },
+      { livenessProbe: true }
+    );
+
+    expect(callCount).toBe(1); // a ladder not skipped would pay 3 (1 + 2 retries)
+    expect(response.status).toBe(429); // the provider's own answer, intact
+    expect(await response.text()).toContain("rate limited"); // body still readable
+    expect(Date.now() - startedAt).toBeLessThan(400); // the first rung alone sleeps 500 ms
+  }, 15_000);
+
+  test("CONTROL: the same 429 WITHOUT the flag still walks the ladder", async () => {
+    const transport = new OpenAIProviderTransport(mockProvider, "glm-5.2", "test-key");
+    let callCount = 0;
+
+    const response = await transport.enqueueRequest(() => {
+      callCount++;
+      return burst();
+    }, {});
+
+    expect(callCount).toBe(3); // 1 + 2 retries (bounded budget)
+    expect(response.status).toBe(429);
+  }, 15_000);
+});

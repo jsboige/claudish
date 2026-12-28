@@ -1424,11 +1424,43 @@ A **normal** request is untouched: it keeps its place in the FIFO. A probe on a
 `handlers/liveness-probe-queue-bypass-1636.test.ts` (the limiter's part, both
 wires, the handler's marked 529, and the controls).
 
-**What this port does not carry**: the transports' **429 ladder** skip is not
-ported here, so on this base a probe still pays that wait — it comes with the
-#1500 port; this one adds only the queue. The handler's **overload patience**
-skip has no site on this base at all (it walks an overload at once, #299-B),
-and the **1302 patience** (#1477 port) already exempts a probe at its gate.
+**What this port does not carry**: the handler's **overload-class patience** skip
+and the **in-stream temporizing** skip have no site on this base at all — this
+base walks an overload at once (#299-B), so the code that would consult the
+predicate at those points does not exist here and there is nothing to skip.
+(The **1302 patience**, the #1477 port, already exempts a probe at its gate.)
+The transports' **429 ladder** skip and the **recovery walk** skip are ported, in
+the section below.
+
+## A liveness probe forgoes the 429 ladder and the recovery walk (#1239)
+
+Two more waits #1239 exempts a probe from, ported to this base by the #1500
+port. Both are waits a busy provider triggers, and both are paid on the
+sender's behalf — the watchdog's bound (90 s) is shorter than either.
+
+| where | what |
+|---|---|
+| `providers/transport/openai.ts`, `anthropic-compat.ts` | the 429 ladder is skipped for a probe: the first 429 goes back **AT ONCE** (`enqueueRequest`'s `opts.livenessProbe`, the same flag #1636 threads). The ladder is a wait for a busy provider — on this base a short one (2 retries, 500 ms then 1 s) — and the probe's caller carries a shorter bound of its own. The **concurrency-slot wait is untouched** by it: #1636 already refuses a probe at once rather than queueing it. |
+| `proxy-server.ts` (the cascade loop) | the **recovery walk** (#299 B) is skipped for a probe: a walk is paid recovery work for a **client's turn**, and a probe is none — the same rule as the #1209 departure. One countable line, `[Failover] WALK <role> skipped — liveness probe (HTTP <status> on nominal <model>) (#1239)`; zero step calls, no state written. |
+| `fork/server/relay.ts` | a **marked** 529 — the probe's fast answer, marked `x-claudish-upstream-error: 1` — is passed through on the `(#1213)` line **alone**: the `(#299)` line is now the **unmarked** 529's. Before this a marked 529 wrote both, one line per probe under every sustained overload. |
+
+**Not on this base, and stated rather than hidden:** the **overload-class**
+patience and the in-stream temporizing (HTTP 200 + SSE `event: error`) that
+`main` exempts a probe from have **no site here** — this base walks an overload
+at once (#299-B) and never temporizes in-stream, so a probe cannot skip what
+does not exist. (`patientOverloadBackoff` does exist here, but it serves the
+1302 patience alone, and that gate exempts a probe already.) The watchdog half
+travels with them: the watchdog now **sends** `x-claudish-probe: 1` and reads a
+**marked 5xx** as "the proxy answered, its provider is busy" (`Hang = $false`,
+no restart) — `docs/reference/ops-scripts.md`.
+
+Pins: the two transport test files (the ladder, and the control that still
+walks it), W25 of `proxy-server-overload-walk-route.test.ts` (the walk skip and
+its line), `fork/server/relay.test.ts` (the marked 529's single line, its
+unmarked control, the header crossing untouched), and
+`scripts/tests/claudish-watchdog-probe-verdicts.Tests.ps1` (the header, the
+marked-5xx verdict, the foreign value, the 402/429/529 verdicts unchanged).
+>>>>>>> 197e6f9da (fix(probe): a liveness probe forgoes the 429 ladder and the recovery walk — port of #1239 to v15 (#1500))
 
 ## Out of scope on purpose
 
@@ -1482,10 +1514,11 @@ Ported from `244efb59a` (PR #1530). What this base has, and what it lacks:
   LIVE** (it was `test.skip` in the first port of this branch). The leaf's
   doc states the whole list of what this base honours. At the time of that
   port the cap was the only wait that read the header; the list has since
-  grown: the **1302 patience** (#1477 port) and the **capped transport's
-  queue** (#1636, section above) read it too. The transports' 429 ladder and
-  the recovery walk still do not — a probe still pays those, and they come
-  with the #1500 port.
+  grown: the **1302 patience** (#1477 port), the **capped transport's queue**
+  (#1636, section above) and the **transports' 429 ladder** and the **recovery
+  walk** (the #1239 section above) read it too. What is left out is stated in
+  the same list: the overload-class patience and the in-stream temporizing have
+  no site on this base.
 - **#1535 (PR #1562) is in this port**: the relay names itself
   (`x-claudish-probe: 1` on both deep-probe attempts) and reads a **marked**
   529 as liveness, the `LAST_CAP_WAIT_WARN_MS` load warning (a bound above

@@ -661,10 +661,11 @@ that is not a 529 (a provider that answered *down*, the #1213 shape) still fail
 the probe, which then spends its fallback attempt. Pins: `relay.test.ts`,
 "#1535" — three, one per mutant (marker dropped, branch dropped, status
 dropped); `proxy-server-last-step-cap-route.test.ts` C7 pins the cap exemption
-the name buys. ⚠ The rest of `#1239` (the overload-class patience — this base
-walks an overload at once, #299-B — the recovery walk, the transports' 429
-ladder) is **not** on this base: the probe name, the cap exemption, the
-marked-529 reading and the 1302 patience's exemption (the #1477 port) are.
+the name buys. ⚠ What `#1239` still does **not** exempt a probe from on this base
+is the **overload-class patience** (this base walks an overload at once,
+#299-B) and the in-stream temporizing; the transports' 429 ladder and the
+recovery walk **are** skipped (see the `#1239` paragraph below), and so is the
+1302 patience (the #1477 port).
 
 **#1636 (2026-12-28) — the probe no longer waits in a capped endpoint's FIFO.**
 The queue of a `maxConcurrency` endpoint was one more wait a probe still paid
@@ -678,6 +679,24 @@ FIFO. The hub's line is the evidence: `[ProbeNoSlot] provider=… model=… queu
 — a liveness probe does not wait for a slot (#1636)`. Detail:
 `docs/reference/budget-failover.md` § "A liveness probe does not wait in the
 concurrency FIFO (#1636)".
+
+**#1239 (2026-12-06) — the liveness probe's fast answer rides the same line.**
+A seat's watchdog now names its probe (`x-claudish-probe: 1`); the relay copies
+the inbound headers to the hub, so the header crosses with no relay change, and
+the hub answers a probe at once with a 529 MARKED `x-claudish-upstream-error: 1`
+(the provider answered busy — the same fact #1213 names, sooner). A marked 529
+is passed through on the `(#1213)` line alone, marker intact: the `(#299)` line
+is now the UNMARKED 529's — nobody said an upstream answered (the hub's own
+conversion, the cap's own refusal, or an old hub; on `main`, a patience that
+ran to its end). Before this a
+marked 529 would have written both, one line per probe under every sustained
+overload. The header crosses untouched (the inbound copy keeps it — the probe
+name is not a hop-by-hop header), and the two waits a probe used to pay — the
+transports' 429 ladder and the recovery walk — are skipped on this base too
+(`docs/reference/budget-failover.md` § "A liveness probe forgoes the 429 ladder
+and the recovery walk (#1239)"). Pins: `relay.test.ts`, "#1239" — the marked 529
+writes ONE line (the `(#1213)` one) and the marker survives, the unmarked 529
+keeps its `(#299)` line (the control), and the probe header crosses.
 
 **Rollout.** A seat needs its container recreated to produce the marker (hub) or
 to honour it (sidecar). A hub recreated first changes nothing for old relays

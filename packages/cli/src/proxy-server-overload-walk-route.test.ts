@@ -937,6 +937,28 @@ describe("#299-B — a nominal overload walks the cascade ONCE, writing zero fai
     }
   }, 30_000);
 
+  test("W25 (#1239): a liveness probe is owed no walk — zero steps called, one skip line", async () => {
+    await spin();
+    armCascade();
+    expect(isFailoverActive("sonnet")).toBe(false);
+
+    // The probe names itself (`x-claudish-probe: 1`). The nominal answers its
+    // 529 — the walk's class — and the walk is paid recovery work for a
+    // CLIENT's turn: a liveness probe gets none of it. Same rule as the
+    // departure above (W24), same countable line, zero state written.
+    const r = await postMessage({ headers: { "x-claudish-probe": "1" } });
+    expect(r.status).not.toBe(200);
+    expect(calls.nm).toBe(1);
+    expect(calls.s0).toBe(0); // THE PIN: no paid walk for a probe
+    expect(calls.s1).toBe(0);
+    expect(isFailoverActive("sonnet")).toBe(false);
+    const skipLines = failoverLog.filter((l) =>
+      l.includes("[Failover] WALK sonnet skipped — liveness probe")
+    );
+    expect(skipLines.length).toBe(1);
+    expect(skipLines[0]).toContain("(#1239)");
+  }, 30_000);
+
   test("W1: nominal 529 → step 0 serves; no arm, no bucket wall", async () => {
     await spin();
     armCascade();
