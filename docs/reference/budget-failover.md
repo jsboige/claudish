@@ -1388,6 +1388,48 @@ this section used to leave open — a saturated cap answering the probe with its
 529, read as `ok:false`, sidecar AUTONOMOUS while the hub is alive — is closed
 here; a **marked** 529 is read as liveness in any case.
 
+## A liveness probe does not wait in the concurrency FIFO (#1636)
+
+The cap above is the LAST-STEP cap; a **capped endpoint** (`maxConcurrency`)
+has a queue of its own, and that queue was the one wait a probe still paid: it
+queued like any request, so on a long queue the probe died of its own deadline
+**in the queue** while the hub process was healthy (main's measurement,
+2026-12-10: the relay deep probe, `glm-5.3`, 30 s, against a FIFO whose median
+wait had reached 5 min — #1635).
+
+On this base the probe is refused **at once** instead:
+
+| where | what |
+|---|---|
+| `handlers/shared/concurrency-limiter.ts` | `acquire(waitBudgetMs?, signal?, opts?)` takes the probe flag. Behind a full cap a probe is refused **before** the capacity branch, so `enqueueWaiter` is never reached and the queue is left untouched. New `ProbeNoSlotError(label, queued)`. |
+| `providers/transport/openai.ts`, `anthropic-compat.ts` | the two transports that hold a limiter thread the flag to **every** admission. |
+| `handlers/composed-handler.ts` | `ProbeNoSlotError` → 529 `overloaded_error`, `Retry-After: 5`, the #1213 marker, one countable line: `[ProbeNoSlot] provider=… model=… queued=N — a liveness probe does not wait for a slot (#1636)`. |
+
+Three choices, named because they are not obvious:
+
+- **A refusal, not an over-admission.** The LAST-STEP cap above serves a probe
+  *past* it (#1505). An endpoint's `maxConcurrency` is the provider's own
+  limit as we declare it: serving the probe past it would be an upstream call
+  the provider may refuse — and it would be billed.
+- **Not `StepBusyError`.** That class means "a BOUNDED wait expired", and its
+  handler path carries a skip annotation for a cascade step (#431). Nothing
+  expired here and there is no step to advance: no `x-claudish-step-skip`, no
+  failure mark, no cascade walk.
+- **Marked.** A relay honours the marker on a 5xx and passes the answer through
+  (#1213) instead of replaying the probe on the sidecar — where it would queue
+  again, behind the sidecar's own cap.
+
+A **normal** request is untouched: it keeps its place in the FIFO. A probe on a
+**free** slot is served as before. Pinned by
+`handlers/liveness-probe-queue-bypass-1636.test.ts` (the limiter's part, both
+wires, the handler's marked 529, and the controls).
+
+**What this port does not carry**: the transports' **429 ladder** skip is not
+ported here, so on this base a probe still pays that wait — it comes with the
+#1500 port; this one adds only the queue. The handler's **overload patience**
+skip has no site on this base at all (it walks an overload at once, #299-B),
+and the **1302 patience** (#1477 port) already exempts a probe at its gate.
+
 ## Out of scope on purpose
 
 The one-shot #299-B overload walk site is **not** gated: it fires once per
@@ -1438,10 +1480,12 @@ Ported from `244efb59a` (PR #1530). What this base has, and what it lacks:
   `handlers/shared/liveness-probe.ts` — the #1239 leaf, re-ported — carries the
   marker and its predicate, the cap gate exempts a named probe, and **C7 is
   LIVE** (it was `test.skip` in the first port of this branch). The leaf's
-  doc states the whole list of what this base honours: the cap is the only
-  wait that reads the header here — #1239's overload patience, its recovery
-  walk, the transports' 429 ladder and the #1636 queue are not ported on this
-  base, so a probe still pays those.
+  doc states the whole list of what this base honours. At the time of that
+  port the cap was the only wait that read the header; the list has since
+  grown: the **1302 patience** (#1477 port) and the **capped transport's
+  queue** (#1636, section above) read it too. The transports' 429 ladder and
+  the recovery walk still do not — a probe still pays those, and they come
+  with the #1500 port.
 - **#1535 (PR #1562) is in this port**: the relay names itself
   (`x-claudish-probe: 1` on both deep-probe attempts) and reads a **marked**
   529 as liveness, the `LAST_CAP_WAIT_WARN_MS` load warning (a bound above

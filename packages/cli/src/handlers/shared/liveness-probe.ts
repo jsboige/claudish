@@ -16,12 +16,22 @@
  *  - the 1302 patience (`composed-handler.ts`, the #1477 port, #641): a probe
  *    under a plan-concurrency refusal (HTTP 429, code 1302) is answered at
  *    once — the ladder is not climbed for it.
+ *  - the concurrency queue of a capped transport (#1636): a probe does not
+ *    QUEUE for a slot. On a free slot it takes it like any request (one tiny
+ *    upstream call); on a full cap it is answered at once, with NO upstream
+ *    call, by a 529 marked `x-claudish-upstream-error: 1` —
+ *    `ProbeNoSlotError` (concurrency-limiter.ts), answered in
+ *    composed-handler.ts, `[ProbeNoSlot]` on the console. The queue is left
+ *    untouched; a normal request keeps its place in it. Pinned by
+ *    liveness-probe-queue-bypass-1636.test.ts.
  *
  * **Not on this base:** the other waits #1239 exempts a probe from on `main` —
- * the HTTP overload patience, the recovery walk, the transports' 429 ladder and
- * the concurrency queue (#1636) — have no reader here, because the code that
- * would consult this predicate at those sites is not ported. They come back
- * with their own ports; this leaf is what they will import, unchanged.
+ * the OVERLOAD-class patience (this base walks an overload at once, #299-B;
+ * its one patience, the 1302 one above, already reads this predicate), the
+ * in-stream temporizing, the recovery walk and the transports' 429 ladder. The
+ * last two have no reader here, because the code that would consult this
+ * predicate at those sites is not ported. They come back with their own ports;
+ * this leaf is what they will import, unchanged.
  *
  * Who may send it: whoever passes the auth gate. The header forgoes a wait on
  * the sender's own behalf and changes nothing for any other request, so it

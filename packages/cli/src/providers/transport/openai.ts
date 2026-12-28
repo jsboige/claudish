@@ -160,7 +160,12 @@ export class OpenAIProviderTransport implements ProviderTransport {
    */
   async enqueueRequest(
     fetchFn: () => Promise<Response>,
-    opts?: { signal?: AbortSignal; busyWaitMs?: number; admissionSignal?: AbortSignal }
+    opts?: {
+      signal?: AbortSignal;
+      busyWaitMs?: number;
+      admissionSignal?: AbortSignal;
+      livenessProbe?: boolean;
+    }
   ): Promise<Response> {
     // opts.busyWaitMs (#431 AC3): a bounded wait for a socket on a CASCADE STEP
     // attempt. On expiry ConcurrencyLimiter rejects with StepBusyError and
@@ -188,7 +193,14 @@ export class OpenAIProviderTransport implements ProviderTransport {
       // undefined for a streaming request). A waiter whose client left is
       // spliced out of the FIFO instead of being served a corpse slot when
       // its turn comes: no slot, no upstream call.
-      const release = await this.limiter.acquire(budget, opts?.admissionSignal);
+      //
+      // #1636 — the PROBE flag rides every admission too: a liveness probe
+      // never waits for a slot, on any of its attempts. On a full cap the
+      // limiter refuses it at once (ProbeNoSlotError), with no upstream call
+      // and nothing billed.
+      const release = await this.limiter.acquire(budget, opts?.admissionSignal, {
+        livenessProbe: opts?.livenessProbe === true,
+      });
       let response: Response;
       try {
         response = await fn();

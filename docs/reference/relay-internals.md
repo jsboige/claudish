@@ -661,9 +661,23 @@ that is not a 529 (a provider that answered *down*, the #1213 shape) still fail
 the probe, which then spends its fallback attempt. Pins: `relay.test.ts`,
 "#1535" — three, one per mutant (marker dropped, branch dropped, status
 dropped); `proxy-server-last-step-cap-route.test.ts` C7 pins the cap exemption
-the name buys. ⚠ The rest of `#1239` (the overload patience, the recovery walk,
-the transports' 429 ladder, the FIFO) is **not** on this base — only the probe
-name, the cap exemption and the marked-529 reading are.
+the name buys. ⚠ The rest of `#1239` (the overload-class patience — this base
+walks an overload at once, #299-B — the recovery walk, the transports' 429
+ladder) is **not** on this base: the probe name, the cap exemption, the
+marked-529 reading and the 1302 patience's exemption (the #1477 port) are.
+
+**#1636 (2026-12-28) — the probe no longer waits in a capped endpoint's FIFO.**
+The queue of a `maxConcurrency` endpoint was one more wait a probe still paid
+here: it queued like any request, so on a long queue it died of its own
+deadline **in the queue** while the hub was healthy. It is now refused **at
+once** behind a full cap — `ProbeNoSlotError` in the limiter, answered by the
+hub with a **529 marked `x-claudish-upstream-error: 1`** and no upstream call
+(nothing billed), which this relay already reads as **liveness** (#1535 above).
+A free slot serves the probe as before; a normal request keeps its place in the
+FIFO. The hub's line is the evidence: `[ProbeNoSlot] provider=… model=… queued=N
+— a liveness probe does not wait for a slot (#1636)`. Detail:
+`docs/reference/budget-failover.md` § "A liveness probe does not wait in the
+concurrency FIFO (#1636)".
 
 **Rollout.** A seat needs its container recreated to produce the marker (hub) or
 to honour it (sidecar). A hub recreated first changes nothing for old relays
