@@ -1904,6 +1904,96 @@ describe("#1124 — the walk's rung-0 quota wall benches the rung, not the role"
   }, 30_000);
 });
 
+// ─── the same model, benched in one cascade and serving in another ───────────
+//
+// The unit pins (failover.test.ts, "noteConcreteServed") cover the record. These
+// hold the two sites that report a served attempt, and the instant they report.
+describe("#2064 — a model that answers another role reopens the sonnet step benched on it", () => {
+  const S0 = "s0-ep@fake-s0";
+  const realNow = Date.now;
+  /** sonnet[0] refused three times; the last mark, 20 min ago, benches it 60 min. */
+  function benchSonnetStep0(): void {
+    try {
+      for (const minutesAgo of [120, 90, 20]) {
+        Date.now = () => realNow() - minutesAgo * 60_000;
+        markStepFailed("sonnet", 0, "Token Plan usage limit reached (2056)", undefined, {
+          concrete: S0,
+          walkMark: true,
+        });
+      }
+    } finally {
+      Date.now = realNow;
+    }
+  }
+  const reopened = () =>
+    failoverLog.some((l) => l.includes("step sonnet[0] SERVED-ELSEWHERE") && l.includes(S0));
+
+  test("SE0 (control): nobody else is served by the model → the walk goes to step 1", async () => {
+    await spin();
+    resetWalk(CASCADE_ENV);
+    benchSonnetStep0();
+    expect((await postMessage({ model: "claude-sonnet-5" })).status).toBe(200);
+    expect(calls.s0).toBe(0);
+    expect(calls.s1).toBe(1);
+    expect(reopened()).toBe(false);
+  }, 30_000);
+
+  test("SE1: it serves as another role's NOMINAL → sonnet returns to step 0", async () => {
+    await spin({ sonnet: SONNET_NOMINAL, haiku: S0 });
+    resetWalk({ ...CASCADE_ENV, CLAUDISH_FAILOVER_HAIKU: "s1-ep@fake-s1" });
+    benchSonnetStep0();
+    expect((await postMessage({ model: "claude-haiku-5" })).status).toBe(200);
+    expect(calls.s0).toBe(1);
+    expect(reopened()).toBe(true);
+    expect((await postMessage({ model: "claude-sonnet-5" })).status).toBe(200);
+    expect(calls.s0).toBe(2);
+    expect(calls.s1).toBe(0);
+  }, 30_000);
+
+  test("SE2: it serves on another role's WALK → sonnet returns to step 0", async () => {
+    await spin({ sonnet: SONNET_NOMINAL, haiku: "op-ep@fake-op" });
+    resetWalk({ ...CASCADE_ENV, CLAUDISH_FAILOVER_HAIKU: `${S0}>s1-ep@fake-s1` });
+    benchSonnetStep0();
+    endpointStatus.op = 529;
+    expect((await postMessage({ model: "claude-haiku-5" })).status).toBe(200);
+    expect(calls.s0).toBe(1);
+    expect(reopened()).toBe(true);
+    expect((await postMessage({ model: "claude-sonnet-5" })).status).toBe(200);
+    expect(calls.s0).toBe(2);
+    expect(calls.s1).toBe(0);
+  }, 30_000);
+
+  test.each([
+    ["SE3 (nominal site)", { haiku: S0 }, "s1-ep@fake-s1"],
+    ["SE4 (walk site)", { haiku: "op-ep@fake-op" }, `${S0}>s1-ep@fake-s1`],
+  ])(
+    "%s: an answer already in flight when the refusal lands reopens nothing",
+    async (_n, haiku, cascade) => {
+      await spin({ sonnet: SONNET_NOMINAL, ...haiku });
+      resetWalk({ ...CASCADE_ENV, CLAUDISH_FAILOVER_HAIKU: cascade });
+      endpointStatus.op = 529;
+      endpointDelayMs.s0 = 600;
+      const inFlight = postMessage({ model: "claude-haiku-5" });
+      while (calls.s0 === 0) await new Promise((r) => setTimeout(r, 10));
+      // Two rungs, so that a wrongly accepted answer would have a bench to shorten.
+      for (const minutesAgo of [30, 0]) {
+        Date.now = () => realNow() - minutesAgo * 60_000;
+        try {
+          markStepFailed("sonnet", 0, "Token Plan usage limit reached (2056)", undefined, {
+            concrete: S0,
+            walkMark: true,
+          });
+        } finally {
+          Date.now = realNow;
+        }
+      }
+      expect((await inFlight).status).toBe(200);
+      expect(reopened()).toBe(false);
+    },
+    30_000
+  );
+});
+
 // ─── #781 / #1227 — the NOMINAL side of the walk, in v14's harness ─────────
 //
 // #781 (c7b87835): a plain z.ai 1302 on the NOMINAL — a body that names

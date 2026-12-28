@@ -45,6 +45,7 @@ import {
   machineNominalFor,
   markStepFailed,
   namesShortWindow,
+  noteConcreteServed,
   onNominalRefusal,
   onNominalSuccess,
   parseResetAtFromBody,
@@ -2645,6 +2646,8 @@ export async function createProxyServer(
     // accounts for everything the nominal attempt already spent.
     let overloadWalked = false;
     const cascadeStartedAtMs = Date.now();
+    // #2064: when the current attempt left for its upstream.
+    let attemptStartedAtMs = cascadeStartedAtMs;
     for (let attempt = 0; attempt < maxAttempts; attempt++) {
       // #1905 (review P2): each attempt starts with no announced-reset note. The
       // native handler of THIS attempt writes it and the arm of THIS attempt's
@@ -3295,6 +3298,7 @@ export async function createProxyServer(
             return target != null && target.stepIndex < rule.steps.length - 1;
           }
         );
+        attemptStartedAtMs = Date.now();
         response = await handler.handle(c, body);
         if (pinnedModel && !response.ok) body.model = modelBeforePin;
         if (bareNativeModel && !response.ok) body.model = modelBeforeNativeModel;
@@ -3350,6 +3354,15 @@ export async function createProxyServer(
           if (stepIndex === -1)
             onNominalSuccess(role, attemptBucket); // nominal healthy → fresh episode + maybe recovery
           else resetStepSuccess(role, stepIndex);
+          // #2064: the same model may be benched in ANOTHER role's cascade, on a refusal
+          // this answer has outdated. The header guard is main's: there a 200 carrying it
+          // is a turn the proxy built (#79). This base answers that refusal with a 400.
+          if (readStepSkip(response) === null) {
+            noteConcreteServed(
+              override || stepIndex >= 0 || servingFleetNominal ? serveModel : nominalLane,
+              attemptStartedAtMs
+            );
+          }
           // #274: the concrete model succeeded — clear the OWNING side too, in
           // the owner's vocabulary, never the delegating role's own bucket.
           if (delegation) {
@@ -3637,6 +3650,7 @@ export async function createProxyServer(
                   process.env
                 );
                 let targetResp: Response;
+                const walkAttemptStartedAtMs = Date.now();
                 try {
                   targetResp = await targetHandler.handle(c, body);
                 } finally {
@@ -3675,6 +3689,10 @@ export async function createProxyServer(
                     { walk: { triggerStatus: walkTriggerStatus } }
                   );
                   if (!target.step.roleRef) resetStepSuccess(walkRole, target.stepIndex);
+                  // #2064: a real answer only, as at the loop's own site.
+                  if (readStepSkip(targetResp) === null) {
+                    noteConcreteServed(target.concrete, walkAttemptStartedAtMs);
+                  }
                   // Only credit the owner that actually served: a delegation
                   // resolved to a different concrete (or to null ⇒ cannot
                   // serve) during the round-trip must not lift a wall or reset
