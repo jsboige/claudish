@@ -204,6 +204,16 @@ Test hygiene: the relay mailbox (`relay-mode-snapshot.ts`) is process-wide; `rel
 - **the days before the writer**: replayed from the capture corpus by
   `scripts/usage-backfill-captures.py` (#1699) -- section 13.
 
+### grain C — the first reader: `scripts/live-consumption.py` (#1841)
+
+`live-consumption.py` reads this ledger when it covers the window (its earliest line is at or before the window start) and falls back to the captures otherwise — the reason is printed and carried in `stats["fallback"]`; `--no-ledger` forces the captures. Three reading rules (the #1841 arbitration of 27/12):
+
+- **one row per ledger line, i.e. one per attempt**; the count of distinct `(instance, req_n)` is printed beside it;
+- the **`upstream_error` / `refused_local` lines are rows**, counted apart in the digest with the sentence that they have no capture counterpart — they never reach a stream parser, so no `resp-*` exists for them;
+- **both paths read usage with the same coherent-triple rule** (§4), through `scripts/lib/usage_reader.py`. On a SEEDED stream the capture path's figure therefore goes **down** from what the per-field MAX reader published (measured 28/12 on ai-01's 27/12 corpus, same 55 captures: `in` 4 785 011 → 2 149 981; `out`, `cache_read`, `cache_create` unchanged, the seed block carries no cache) — a reading change, not a traffic one.
+
+`--compare` joins the two paths of one window on `(instance, req_n)` (the resp capture's `# instance=` header line, #662, and the request number of its name): the `ok` lines must carry the same four counters on both; every row left on one side only is printed with its count, its reason and the tokens it carries. Exit 0 `EQUAL`, 1 `DIFFERENT`, 2 nothing to join (the ledger does not cover the window). Measured on ai-01's 27/12 window (23 h, 28/12 08:21Z): 217 ledger lines (128 requests), 55 captures, 43 `ok` lines paired and 43/43 equal on the four counters, 174 `upstream_error` lines on the ledger side only (0/0/0/0), 12 captures on the capture side only (211 610 / 15 882 / 1 641 594 / 18 095) — requests in flight at a relay mode change (#2052); ledger `ok` + capture-only equals the capture totals on all four counters, exactly.
+
 ## 13. Backfill from captures (« rattrapage ») — #1699
 
 `scripts/usage-backfill-captures.py` replays one day — or a clock window of it —
