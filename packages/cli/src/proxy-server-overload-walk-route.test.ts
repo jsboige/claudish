@@ -35,7 +35,7 @@
  * tests red.
  */
 
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import net from "node:net";
 import {
   armFailover,
@@ -54,6 +54,8 @@ import {
   isConnectionWalkClass,
   isOverloadWalkClass,
   isTransientOverload,
+  patientRungsWithin,
+  setPatientBackoffTimingsForTests,
 } from "./handlers/composed-handler.js";
 import {
   clearEndpointTokenBudgets,
@@ -72,12 +74,25 @@ const realStderrWrite = (process.stderr as any).write.bind(process.stderr);
  *  from a step that was never resolved. #1209 (2/2) adds `[ClientGone]`: the
  *  marked answer's own line is the countable proof that the terminal answer
  *  came from the handler's cancellation site and not from a provider. */
-const CAPTURED_MARKERS = ["[Failover]", "[EndpointBudget]", "[MediaCap]", "[ClientGone]"];
+const CAPTURED_MARKERS = [
+  "[Failover]",
+  "[EndpointBudget]",
+  "[MediaCap]",
+  "[ClientGone]",
+  // #1477 — the 1302 patience's lines (`patient retry n/N`, `bounded patience
+  // exhausted — deadline …`): the request-scoped marks carry the fact to the
+  // walk site, the log lines are the countable proof of what the handler did.
+  "[Overload]",
+];
 let failoverLog: string[] = [];
 
 let calls: Record<string, number> = {};
 /** Per-endpoint HTTP status override. Absent ⇒ 200 healthy SSE. */
 let endpointStatus: Record<string, number> = {};
+/** #1477 pins: per-endpoint answer SEQUENCE (same keys as `endpointStatus`,
+ *  e.g. 1302) — each call shifts the next key into `endpointStatus` for that
+ *  endpoint (200 clears the override). Exhausted ⇒ `endpointStatus` stands. */
+let statusSequence: Record<string, number[]> = {};
 /** Per-endpoint artificial latency, for the walk-budget pin. */
 let endpointDelayMs: Record<string, number> = {};
 /** W33 (#628): when set to a bucket, the next `tr` hit walls it BEFORE
@@ -211,6 +226,10 @@ const SANDBOX_ENV_KEYS = [
   "CLAUDISH_PROXY_KEY_PREVIOUS",
   "CLAUDISH_CAPTURE_DIR",
   "CLAUDISH_DEFAULT_PROVIDER",
+  // #1477 — the 1302 patience's two knobs (read per request).
+  "CLAUDISH_FAILOVER_1302_PATIENCE",
+  "CLAUDISH_FAILOVER_1302_PATIENCE_MS",
+  "CLAUDISH_FAILOVER_1302_WALK",
 ];
 /** Plus a FULL CLAUDISH_FAILOVER_* wipe: this seat's interactive shells carry
  *  the real cascade env, and the switches under test must start absent. */
@@ -420,6 +439,7 @@ function registerFakeEndpoints(): void {
 beforeEach(() => {
   calls = { nm: 0, s0: 0, s1: 0, t2: 0, tr: 0, native: 0 };
   endpointStatus = { nm: 529, native: 529 };
+  statusSequence = {};
   endpointDelayMs = {};
   wallOnTrHit = null;
   benchOnHit = null;
@@ -493,6 +513,14 @@ beforeEach(() => {
       return new Response("{}", { status: 200, headers: { "content-type": "application/json" } });
     }
     calls[which] = (calls[which] ?? 0) + 1;
+    // #1477 pins: a scripted answer SEQUENCE for this endpoint (e.g. nm: 1302
+    // then 200) — shifted into `endpointStatus` before the status is read.
+    const seq = statusSequence[which];
+    if (seq && seq.length > 0) {
+      const next = seq.shift()!;
+      if (next === 200) delete endpointStatus[which];
+      else endpointStatus[which] = next;
+    }
     if (!upstreamBody[which]) upstreamBody[which] = [];
     const bodies = upstreamBody[which];
     bodies.push(typeof init?.body === "string" ? init.body : String(init?.body ?? ""));
@@ -1633,9 +1661,10 @@ describe("#1515 — a WALK-served turn is announced (header and banner), state u
   }, 30_000);
 
   test("W44: CONCURRENCY class — a 1302 on the nominal: the notice states the status the nominal attempt ended with", async () => {
-    // v15 adaptation (#641 lot C): no `CLAUDISH_FAILOVER_1302_PATIENCE` on
-    // this base (#1477 is not ported) — the 1302 walks at once, as W38 (#781)
-    // above shows.
+    // #1477 — the patience is ported on v15 (#641). Both steps are servable
+    // here, so the walk owns the refusal anyway; `_1302_PATIENCE=0` states
+    // that as the control it is, exactly like main's W44.
+    process.env.CLAUDISH_FAILOVER_1302_PATIENCE = "0";
     await spin();
     armCascade();
     endpointStatus.nm = 1302;
@@ -1760,6 +1789,11 @@ describe("#1124 — the walk's rung-0 quota wall benches the rung, not the role"
   test("W35: walk rung 0 answers a quota wall → rung marked (WALK-MARK), next request serves rung 1", async () => {
     await spin();
     armCascade();
+    // #1477 — the second request finds only the LAST rung servable (s0 is
+    // benched): with the patience on, the nominal would wait the ladder
+    // instead of releasing the walk. `_1302_PATIENCE=0` keeps the #1124
+    // subject, as main's W35 does.
+    process.env.CLAUDISH_FAILOVER_1302_PATIENCE = "0";
     // v14 adaptation (#641 R1): the PLAIN 402 shape. On this base the
     // OpenAI-shaped quota body ("insufficient_quota" / "You exceeded your
     // current quota") is a TERMINAL refusal (anthropic-error.ts) and is
@@ -1804,6 +1838,7 @@ describe("#1124 — the walk's rung-0 quota wall benches the rung, not the role"
   test("W35b (#1883): a walk step refusing on its 5-hour window is WALK-MARKed on the first rung", async () => {
     await spin();
     armCascade();
+    process.env.CLAUDISH_FAILOVER_1302_PATIENCE = "0"; // same control as W35 (#1477)
     endpointStatus.nm = 1302;
     endpointStatus.s0 = 4035;
     expect((await postMessage({ model: "claude-sonnet-5" })).status).toBe(429);
@@ -1930,6 +1965,9 @@ describe("#781 — a plain 1302 on the nominal walks once; its bench outlives a 
   test("W40 (#1227): a WALK-MARK bench survives a nominal success — the next burst skips the dead rung", async () => {
     await spin();
     armCascade();
+    // #1477 — burst 2 finds only the LAST rung servable (s0 benched): the
+    // patience switch keeps the walk subject, as main's K1302i does.
+    process.env.CLAUDISH_FAILOVER_1302_PATIENCE = "0";
     // v14 adaptation (#641 R1): the PLAIN 402 shape — same reason as W35 (the
     // OpenAI-shaped quota body is re-enveloped as a terminal 400 on this
     // base, so the walk never sees a quota-class death to bench).
@@ -2314,5 +2352,626 @@ describe("#575 — the vLLM image cap skips forward (#431 row 7a)", () => {
     // Single round-trip, no skip: there is no successor to advance to.
     expect(calls.s0).toBe(1);
     expect(failoverLog.some((l) => l.includes("[Failover] SKIP"))).toBe(false);
+  }, 30_000);
+});
+
+// ─── #1477 — the 1302 patience on v15 (port of #1478/#1481/#1486/#1549/#1648)
+//
+// Main's K1477a-h / K1545a-j / K1646a-d, re-expressed on this base's wire.
+// v15 KEEPS the upstream annotated 429 where main converts an exhausted
+// patience to a 529 (composed-handler's "WHY 503 AND NOT 529"), so every pin
+// that reads the SURFACED status expects 429 + `busy; code=1302`; the two
+// facts main reads off the status travel in request-scoped marks here
+// (`patienceRanOn1302`, `boundedPatienceExhaustedMs` — unit pins in
+// handlers/shared/step-skip.test.ts). The patience is the 1302 class ONLY:
+// this base walks an overload (#299-B) at once — K1545f pins that scope.
+// Tests that count retries run a shrunk ladder through
+// `setPatientBackoffTimingsForTests` (reset in finally), never the ~305 s
+// production spread.
+describe("#1477 — the 1302 patience: a nominal that does not own the walk waits", () => {
+  /** Last rung only: s0 is the last step (`s0-ep@fake-s0`), so the walk has
+   *  no NON-last target and the nominal is the one that waits (#1477). */
+  const LAST_RUNG_ONLY = { CLAUDISH_FAILOVER_SONNET: "s0-ep@fake-s0" };
+  const PATIENCE_BOUND = "CLAUDISH_FAILOVER_1302_PATIENCE_MS";
+
+  test("K1477a: last rung only, nominal recovers during the patience — the walk is never paid", async () => {
+    await spin();
+    resetWalk(LAST_RUNG_ONLY);
+    setPatientBackoffTimingsForTests({ maxRetries: 3, baseDelayMs: 5 });
+    try {
+      statusSequence.nm = [1302, 200]; // busy, then a slot frees on the retry
+      const r = await postMessage({ session: "k1477a" });
+      expect(r.status).toBe(200);
+      expect(await r.text()).toContain("Hello from the cascade.");
+      expect(calls.nm).toBe(2); // the nominal was retried, not replaced
+      expect(calls.s0 ?? 0).toBe(0);
+      expect(failoverLog.some((l) => l.includes("patient retry"))).toBe(true);
+      expect(failoverLog.some((l) => l.includes("WALK sonnet"))).toBe(false);
+    } finally {
+      setPatientBackoffTimingsForTests(null);
+    }
+  }, 30_000);
+
+  test("K1477b: last rung only, exhausted patience withholds the walk — annotated 429, s0 never paid", async () => {
+    await spin();
+    resetWalk(LAST_RUNG_ONLY);
+    setPatientBackoffTimingsForTests({ maxRetries: 3, baseDelayMs: 5 });
+    try {
+      endpointStatus.nm = 1302;
+      const r = await postMessage({ session: "k1477b" });
+      expect(r.status).toBe(429); // the upstream refusal, kept on this base
+      expect(r.headers.get("x-claudish-step-skip") ?? "").toContain("code=1302");
+      expect(calls.nm).toBe(4); // 1 + the WHOLE ladder of 3
+      expect(calls.s0 ?? 0).toBe(0); // the last rung stays withheld
+      const withheld = failoverLog.find(
+        (l) => l.includes("WALK sonnet withheld") && l.includes("#1477")
+      );
+      expect(withheld).toBeDefined();
+      expect(withheld).toContain("HTTP 429");
+      // #1483 — the clause follows the fact: the patience ran to exhaustion.
+      expect(withheld).toContain("the nominal waited instead");
+      expect(failoverLog.some((l) => l.includes("WALK sonnet one-shot"))).toBe(false);
+    } finally {
+      setPatientBackoffTimingsForTests(null);
+    }
+  }, 30_000);
+
+  test("K1477c: no servable step — the nominal waits, its 429 surfaces annotated", async () => {
+    await spin();
+    resetWalk(LAST_RUNG_ONLY);
+    markStepFailed("sonnet", 0, "k1477c wall");
+    setPatientBackoffTimingsForTests({ maxRetries: 3, baseDelayMs: 5 });
+    try {
+      endpointStatus.nm = 1302;
+      const r = await postMessage({ session: "k1477c" });
+      expect(r.status).toBe(429);
+      expect(r.headers.get("x-claudish-step-skip") ?? "").toContain("code=1302");
+      expect(calls.nm).toBe(4); // the patience retried the nominal
+      expect(calls.s0 ?? 0).toBe(0);
+      expect(failoverLog.some((l) => l.includes("WALK sonnet one-shot"))).toBe(false);
+    } finally {
+      setPatientBackoffTimingsForTests(null);
+    }
+  }, 30_000);
+
+  test("K1477d: CLAUDISH_FAILOVER_1302_PATIENCE=0 permits the last rung at once", async () => {
+    await spin();
+    resetWalk(LAST_RUNG_ONLY);
+    process.env.CLAUDISH_FAILOVER_1302_PATIENCE = "0";
+    endpointStatus.nm = 1302;
+    const r = await postMessage({ session: "k1477d" });
+    expect(r.status).toBe(200);
+    expect(await r.text()).toContain("Hello from the cascade.");
+    expect(calls.nm).toBe(1); // no patience: one call, no retry
+    expect(calls.s0).toBe(1);
+  }, 30_000);
+
+  // #1481 review §4: the #781 kill switch alone no longer surfaces the bare
+  // 429 when only the last rung is servable — the patience (default on) owns
+  // that shape. Mutation: make hasNonLastWalkTarget answer true ⇒ the bare
+  // 429 surfaces at once, red here.
+  test("K1477e: CLAUDISH_FAILOVER_1302_WALK=0 with only the last rung servable — the nominal still waits", async () => {
+    await spin();
+    resetWalk(LAST_RUNG_ONLY);
+    process.env.CLAUDISH_FAILOVER_1302_WALK = "0";
+    setPatientBackoffTimingsForTests({ maxRetries: 3, baseDelayMs: 5 });
+    try {
+      endpointStatus.nm = 1302;
+      const r = await postMessage({ session: "k1477e" });
+      expect(r.status).toBe(429);
+      expect(r.headers.get("x-claudish-step-skip") ?? "").toContain("code=1302");
+      expect(calls.nm).toBe(4); // the patience retried the nominal
+      expect(calls.s0 ?? 0).toBe(0); // never walked onto the last rung
+    } finally {
+      setPatientBackoffTimingsForTests(null);
+    }
+  }, 30_000);
+
+  // Both switches at `0` is the pre-#781 shape: no walk, no patience — the
+  // annotated 429 surfaces bare, the nominal called once.
+  test("K1477g: both kill switches at 0 restore the bare annotated 429", async () => {
+    await spin();
+    resetWalk(LAST_RUNG_ONLY);
+    process.env.CLAUDISH_FAILOVER_1302_WALK = "0";
+    process.env.CLAUDISH_FAILOVER_1302_PATIENCE = "0";
+    endpointStatus.nm = 1302;
+    const r = await postMessage({ session: "k1477g" });
+    expect(r.status).toBe(429);
+    expect(r.headers.get("x-claudish-step-skip") ?? "").toContain("code=1302");
+    expect(calls.nm).toBe(1); // no patience: one call, no retry
+    expect(calls.s0 ?? 0).toBe(0); // no walk
+    expect(failoverLog.some((l) => l.includes("WALK sonnet"))).toBe(false);
+  }, 30_000);
+
+  // #1481 review (measured on main at the real timings: an exhausted patience
+  // >= 305 s is past the default 300 s walk budget, so the budget check is the
+  // line a deploy actually prints). The budget is shrunk to 1 ms to put the
+  // shrunk patience past it. Mutation: drop the concurrency note from the
+  // budget line ⇒ red here.
+  test("K1477f: past the walk budget, the skipped line names the 1302 and says the nominal waited", async () => {
+    await spin();
+    resetWalk(LAST_RUNG_ONLY);
+    process.env.CLAUDISH_FAILOVER_WALK_BUDGET_MS = "1";
+    setPatientBackoffTimingsForTests({ maxRetries: 3, baseDelayMs: 5 });
+    try {
+      endpointStatus.nm = 1302;
+      const r = await postMessage({ session: "k1477f" });
+      expect(r.status).toBe(429);
+      expect(calls.nm).toBe(4); // the patience ran
+      expect(calls.s0 ?? 0).toBe(0);
+      const skipped = failoverLog.find((l) => l.includes("WALK sonnet skipped — budget"));
+      expect(skipped).toBeDefined();
+      expect(skipped).toContain("HTTP 429");
+      expect(skipped).toContain("concurrency refusal (code 1302), the nominal waited (#1477)");
+      expect(failoverLog.some((l) => l.includes("WALK sonnet withheld"))).toBe(false);
+    } finally {
+      delete process.env.CLAUDISH_FAILOVER_WALK_BUDGET_MS;
+      setPatientBackoffTimingsForTests(null);
+    }
+  }, 30_000);
+
+  // #1486 item 3: the budget note's other arm. With a non-last rung servable
+  // the walk owns the refusal, so no patience runs; a 1 ms budget puts the
+  // walk past it. The line names the 1302 and must NOT claim a wait that never
+  // happened. Mutation: drop the patienceRanOn1302 branch (always "the nominal
+  // waited") ⇒ red here.
+  test("K1477h: past the walk budget, an annotated 429 drops the waited clause", async () => {
+    await spin();
+    armCascade(); // s0>s1: the walk owns the refusal — no patience runs
+    process.env.CLAUDISH_FAILOVER_WALK_BUDGET_MS = "1";
+    endpointStatus.nm = 1302;
+    endpointDelayMs.nm = 10; // elapsed past the 1 ms budget is a fact of the run
+    try {
+      const r = await postMessage({ session: "k1477h" });
+      expect(r.status).toBe(429);
+      expect(calls.nm).toBe(1); // the walk owned it: no patience
+      expect(calls.s0 ?? 0).toBe(0);
+      expect(failoverLog.some((l) => l.includes("patient retry"))).toBe(false);
+      const skipped = failoverLog.find((l) => l.includes("WALK sonnet skipped — budget"));
+      expect(skipped).toBeDefined();
+      expect(skipped).toContain("HTTP 429");
+      expect(skipped).toContain("concurrency refusal (code 1302)");
+      expect(skipped).not.toContain("the nominal waited");
+      expect(failoverLog.some((l) => l.includes("WALK sonnet withheld"))).toBe(false);
+    } finally {
+      delete process.env.CLAUDISH_FAILOVER_WALK_BUDGET_MS;
+    }
+  }, 30_000);
+
+  // ── #1545 — a BOUNDED #1477 patience releases the last rung ───────────────
+  // `CLAUDISH_FAILOVER_1302_PATIENCE_MS` (read per request) caps the CUMULATIVE
+  // backoff; when the bound removed a rung and the contention persisted the
+  // request is marked and the walk site no longer withholds the last rung —
+  // one paid attempt. Since #1646 the bound is ALSO a wall-clock deadline, so
+  // the pins that count retries run a 50 ms base — nominal cumulative
+  // 50/150/350 ms, a 250 ms bound keeps 2 retries with room for jitter and
+  // elapsed time.
+
+  test("K1545a: no bound (unset, empty, invalid, 0, negative) — the whole ladder, then withheld as before #1545", async () => {
+    await spin();
+    resetWalk(LAST_RUNG_ONLY);
+    setPatientBackoffTimingsForTests({ maxRetries: 3, baseDelayMs: 5 });
+    try {
+      endpointStatus.nm = 1302;
+      const forms: Array<string | undefined> = [undefined, "", "abc", "0", "-5"];
+      let reference: string | undefined;
+      for (const [i, form] of forms.entries()) {
+        if (form === undefined) delete process.env[PATIENCE_BOUND];
+        else process.env[PATIENCE_BOUND] = form;
+        failoverLog = [];
+        const nmBefore = calls.nm ?? 0;
+        const r = await postMessage({ session: `k1545a-${i}` });
+        expect(r.status).toBe(429);
+        expect((calls.nm ?? 0) - nmBefore).toBe(4); // 1 + the WHOLE ladder of 3
+        expect(calls.s0 ?? 0).toBe(0); // the last rung stays withheld
+        const withheld = failoverLog.find((l) => l.includes("WALK sonnet withheld"));
+        expect(withheld).toBeDefined();
+        expect(withheld).toContain("the nominal waited instead");
+        expect(failoverLog.some((l) => l.includes("bounded patience exhausted"))).toBe(false);
+        // Same request, so the same line — byte for byte across the forms.
+        if (reference === undefined) reference = withheld;
+        else expect(withheld).toBe(reference);
+      }
+    } finally {
+      delete process.env[PATIENCE_BOUND];
+      setPatientBackoffTimingsForTests(null);
+    }
+  }, 30_000);
+
+  // The pin #1545 names for its mutant: drop the bounded mark from the
+  // withhold branch ⇒ withheld again (429, s0 never paid), red on calls.s0.
+  test("K1545b: bound set, contention persists — the ladder stops at the bound, the last rung serves in ONE paid attempt", async () => {
+    await spin();
+    resetWalk(LAST_RUNG_ONLY);
+    process.env[PATIENCE_BOUND] = "250";
+    setPatientBackoffTimingsForTests({ maxRetries: 3, baseDelayMs: 50 });
+    try {
+      endpointStatus.nm = 1302;
+      const r = await postMessage({ session: "k1545b" });
+      expect(r.status).toBe(200);
+      expect(await r.text()).toContain("Hello from the cascade.");
+      expect(calls.nm).toBe(3); // 1 + 2 retries: 50 and 150 fit, 350 does not
+      expect(calls.s0).toBe(1); // ONE paid attempt
+      const exhausted = failoverLog.find((l) => l.includes("bounded patience exhausted —"));
+      expect(exhausted).toBeDefined();
+      expect(exhausted).toMatch(
+        /bounded patience exhausted — (2\/3 retries fit within 250ms|deadline 250ms reached after 2\/3)/
+      );
+      expect(exhausted).toContain("HTTP 429");
+      const line = failoverLog.find((l) => l.includes("[Failover] WALK sonnet one-shot"));
+      expect(line).toBeDefined();
+      expect(line).toContain("HTTP 429 on nominal");
+      // the line a 155000 deploy counts
+      expect(line).toContain("→ s0-ep@fake-s0 (step 0) (#1477 bounded patience 250ms exhausted)");
+      expect(failoverLog.some((l) => l.includes("WALK sonnet withheld"))).toBe(false);
+
+      // No failure state written (the walk's contract): a fresh session is
+      // served by the nominal again, not pinned to s0.
+      delete endpointStatus.nm;
+      const r2 = await postMessage({ session: "k1545b-2" });
+      expect(r2.status).toBe(200);
+      expect(calls.nm).toBe(4);
+      expect(calls.s0).toBe(1);
+    } finally {
+      delete process.env[PATIENCE_BOUND];
+      setPatientBackoffTimingsForTests(null);
+    }
+  }, 30_000);
+
+  test("K1545c: bound set, the nominal recovers INSIDE the bounded ladder — the nominal serves, no walk", async () => {
+    await spin();
+    resetWalk(LAST_RUNG_ONLY);
+    process.env[PATIENCE_BOUND] = "250";
+    setPatientBackoffTimingsForTests({ maxRetries: 3, baseDelayMs: 50 });
+    try {
+      statusSequence.nm = [1302, 1302, 200]; // recovers on the second retry
+      const r = await postMessage({ session: "k1545c" });
+      expect(r.status).toBe(200);
+      expect(await r.text()).toContain("Hello from the cascade.");
+      expect(calls.nm).toBe(3); // the last rung inside the bound
+      expect(calls.s0 ?? 0).toBe(0);
+      expect(failoverLog.some((l) => l.includes("WALK sonnet"))).toBe(false);
+    } finally {
+      delete process.env[PATIENCE_BOUND];
+      setPatientBackoffTimingsForTests(null);
+    }
+  }, 30_000);
+
+  // The mark releases the WITHHOLD — not the budget, and not the step
+  // selection. Past the walk budget, or with no servable step, the client gets
+  // the annotated 429 and the last rung is never paid.
+  test("K1545d: bound set, the walk cannot run (past the budget / no servable step) — the annotated 429", async () => {
+    await spin();
+    resetWalk(LAST_RUNG_ONLY);
+    process.env[PATIENCE_BOUND] = "250";
+    setPatientBackoffTimingsForTests({ maxRetries: 3, baseDelayMs: 50 });
+    try {
+      // d1 — past the budget: the ladder was cut, the walk is still skipped.
+      process.env.CLAUDISH_FAILOVER_WALK_BUDGET_MS = "1";
+      endpointStatus.nm = 1302;
+      let nmBefore = calls.nm ?? 0;
+      const r1 = await postMessage({ session: "k1545d-1" });
+      expect(r1.status).toBe(429);
+      expect(r1.headers.get("x-claudish-step-skip") ?? "").toContain("code=1302");
+      expect((calls.nm ?? 0) - nmBefore).toBe(3); // the bound cut the ladder
+      expect(calls.s0 ?? 0).toBe(0);
+      const skipped = failoverLog.find((l) => l.includes("WALK sonnet skipped — budget"));
+      expect(skipped).toBeDefined();
+      expect(skipped).toContain("HTTP 429");
+      expect(skipped).toContain("concurrency refusal (code 1302), the nominal waited (#1477)");
+      expect(failoverLog.some((l) => l.includes("WALK sonnet one-shot"))).toBe(false);
+
+      // d2 — the budget back at its default, no servable step: same answer.
+      delete process.env.CLAUDISH_FAILOVER_WALK_BUDGET_MS;
+      failoverLog = [];
+      resetWalk(LAST_RUNG_ONLY);
+      markStepFailed("sonnet", 0, "k1545d wall");
+      nmBefore = calls.nm ?? 0;
+      const r2 = await postMessage({ session: "k1545d-2" });
+      expect(r2.status).toBe(429);
+      expect(r2.headers.get("x-claudish-step-skip") ?? "").toContain("code=1302");
+      expect((calls.nm ?? 0) - nmBefore).toBe(3);
+      expect(calls.s0 ?? 0).toBe(0);
+      expect(failoverLog.some((l) => l.includes("WALK sonnet one-shot"))).toBe(false);
+    } finally {
+      delete process.env[PATIENCE_BOUND];
+      delete process.env.CLAUDISH_FAILOVER_WALK_BUDGET_MS;
+      setPatientBackoffTimingsForTests(null);
+    }
+  }, 30_000);
+
+  // The patience kill switch outranks the bound: no ladder, so nothing to
+  // bound — the #781 walk fires at once and its line carries no bound.
+  test("K1545e: CLAUDISH_FAILOVER_1302_PATIENCE=0 outranks the bound — no patience runs at all", async () => {
+    await spin();
+    resetWalk(LAST_RUNG_ONLY);
+    process.env[PATIENCE_BOUND] = "15";
+    process.env.CLAUDISH_FAILOVER_1302_PATIENCE = "0";
+    setPatientBackoffTimingsForTests({ maxRetries: 3, baseDelayMs: 5 });
+    try {
+      endpointStatus.nm = 1302;
+      const r = await postMessage({ session: "k1545e" });
+      expect(r.status).toBe(200);
+      expect(calls.nm).toBe(1); // no patience: one call, no retry
+      expect(calls.s0).toBe(1);
+      const line = failoverLog.find((l) => l.includes("WALK sonnet one-shot"));
+      expect(line).toBeDefined();
+      expect(line).toContain("HTTP 429"); // the walk owned it: never converted
+      expect(line).not.toContain("bounded patience");
+    } finally {
+      delete process.env[PATIENCE_BOUND];
+      delete process.env.CLAUDISH_FAILOVER_1302_PATIENCE;
+      setPatientBackoffTimingsForTests(null);
+    }
+  }, 30_000);
+
+  // v15 scope (#1477 port): the patience is the 1302 class ALONE. A 503 on
+  // the nominal is the #299-B overload walk's, taken at once — the bound
+  // (which main applies to every patience) never enters: one nominal call,
+  // no `[Overload]` line, no bounded suffix on the walk line.
+  test("K1545f (v15 scope): a 503 on the nominal is outside the patience — walks at once, no bound applied", async () => {
+    await spin();
+    resetWalk(LAST_RUNG_ONLY);
+    process.env[PATIENCE_BOUND] = "15";
+    setPatientBackoffTimingsForTests({ maxRetries: 3, baseDelayMs: 5 });
+    try {
+      endpointStatus.nm = 503;
+      const r = await postMessage({ session: "k1545f" });
+      expect(r.status).toBe(200);
+      expect(calls.nm).toBe(1); // the overload class is not the patience's
+      expect(calls.s0).toBe(1);
+      expect(failoverLog.some((l) => l.includes("[Overload]"))).toBe(false);
+      const line = failoverLog.find((l) => l.includes("WALK sonnet one-shot"));
+      expect(line).toBeDefined();
+      expect(line).toContain("HTTP 503");
+      expect(line).not.toContain("bounded patience");
+    } finally {
+      delete process.env[PATIENCE_BOUND];
+      setPatientBackoffTimingsForTests(null);
+    }
+  }, 30_000);
+
+  // The arithmetic at the PRODUCTION timings, paid nowhere. 155000 keeps 5
+  // retries and the 5th is issued once 155 s have elapsed — inside the default
+  // 300 s walk budget, so the walk runs.
+  test("K1545g: the bound's arithmetic — 155000 keeps 5 retries, the last issued at 155 s, inside the default walk budget", () => {
+    const production = { maxRetries: 6, baseDelayMs: 5000 };
+    const cumulativeBefore = (rungs: number): number => {
+      let total = 0;
+      for (let i = 0; i < rungs; i++) total += Math.min(production.baseDelayMs * 2 ** i, 150000);
+      return total;
+    };
+    expect([1, 2, 3, 4, 5, 6].map(cumulativeBefore)).toEqual([
+      5000, 15000, 35000, 75000, 155000, 305000,
+    ]);
+    expect(patientRungsWithin(0, production)).toBe(6); // no bound: the whole ladder
+    expect(patientRungsWithin(155000, production)).toBe(5);
+    expect(cumulativeBefore(patientRungsWithin(155000, production))).toBe(155000);
+    expect(cumulativeBefore(patientRungsWithin(155000, production))).toBeLessThan(300_000);
+    // the cut is "exceeds", not "reaches": one millisecond less removes the 5th retry
+    expect(patientRungsWithin(154999, production)).toBe(4);
+    expect(patientRungsWithin(5000, production)).toBe(1); // exactly one rung fits
+    expect(patientRungsWithin(4999, production)).toBe(0); // none fits
+    // a bound the ladder never reaches removes nothing
+    expect(patientRungsWithin(305000, production)).toBe(6);
+    expect(patientRungsWithin(400000, production)).toBe(6);
+  });
+
+  // The same shape end to end, time-scaled 1/10: a 6-rung ladder on a 50 ms
+  // base under a 2100 ms bound — 5 retries, the last at ~1.55 s — with the
+  // walk budget left at its DEFAULT. The walk runs after the bounded patience
+  // and the last rung serves.
+  test("K1545h: a 6-rung ladder under a bound that removes its last rung — the walk runs at the DEFAULT budget and serves", async () => {
+    await spin();
+    resetWalk(LAST_RUNG_ONLY);
+    delete process.env.CLAUDISH_FAILOVER_WALK_BUDGET_MS; // the default
+    process.env[PATIENCE_BOUND] = "2100";
+    setPatientBackoffTimingsForTests({ maxRetries: 6, baseDelayMs: 50 });
+    try {
+      endpointStatus.nm = 1302;
+      const t0 = Date.now();
+      const r = await postMessage({ session: "k1545h" });
+      const waitedMs = Date.now() - t0;
+      expect(r.status).toBe(200);
+      expect(await r.text()).toContain("Hello from the cascade.");
+      expect(calls.nm).toBe(6); // 1 + 5 retries: the sixth (cumulative 3150 ms) is past the bound
+      expect(calls.s0).toBe(1);
+      // nominal 1550 ms, plus at most 10 ms of jitter per rung (the test base's cap)
+      expect(waitedMs).toBeGreaterThanOrEqual(1540);
+      expect(waitedMs).toBeLessThan(5000);
+      const line = failoverLog.find((l) => l.includes("WALK sonnet one-shot"));
+      expect(line).toBeDefined();
+      expect(line).toContain("(#1477 bounded patience 2100ms exhausted)");
+      expect(failoverLog.some((l) => l.includes("WALK sonnet skipped"))).toBe(false);
+    } finally {
+      delete process.env[PATIENCE_BOUND];
+      delete process.env.CLAUDISH_FAILOVER_WALK_BUDGET_MS;
+      setPatientBackoffTimingsForTests(null);
+    }
+  }, 60_000);
+
+  // A bound the whole ladder fits under removes nothing: not a bounded
+  // exhaustion, so the last rung stays withheld.
+  test("K1545i: a bound the whole ladder fits under is no bound — withheld as before, no release", async () => {
+    await spin();
+    resetWalk(LAST_RUNG_ONLY);
+    process.env[PATIENCE_BOUND] = "700"; // full ladder plus jitter and elapsed time
+    setPatientBackoffTimingsForTests({ maxRetries: 3, baseDelayMs: 50 });
+    try {
+      endpointStatus.nm = 1302;
+      const r = await postMessage({ session: "k1545i" });
+      expect(r.status).toBe(429);
+      expect(calls.nm).toBe(4); // the WHOLE ladder of 3
+      expect(calls.s0 ?? 0).toBe(0);
+      const withheld = failoverLog.find((l) => l.includes("WALK sonnet withheld"));
+      expect(withheld).toBeDefined();
+      expect(withheld).toContain("the nominal waited instead");
+      expect(failoverLog.some((l) => l.includes("bounded patience exhausted"))).toBe(false);
+      expect(failoverLog.some((l) => l.includes("WALK sonnet one-shot"))).toBe(false);
+    } finally {
+      delete process.env[PATIENCE_BOUND];
+      setPatientBackoffTimingsForTests(null);
+    }
+  }, 30_000);
+
+  // The limit: a bound under the first rung removes the WHOLE ladder — no
+  // retry is issued, the request is still marked bounded, the walk pays the
+  // last rung at once.
+  test("K1545j: a bound under the first rung removes the whole ladder — one nominal call, then the walk", async () => {
+    await spin();
+    resetWalk(LAST_RUNG_ONLY);
+    process.env[PATIENCE_BOUND] = "1"; // the first retry would wait 5 ms
+    setPatientBackoffTimingsForTests({ maxRetries: 3, baseDelayMs: 5 });
+    try {
+      endpointStatus.nm = 1302;
+      const r = await postMessage({ session: "k1545j" });
+      expect(r.status).toBe(200);
+      expect(calls.nm).toBe(1); // no retry issued
+      expect(calls.s0).toBe(1);
+      const exhausted = failoverLog.find((l) => l.includes("bounded patience exhausted —"));
+      expect(exhausted).toBeDefined();
+      expect(exhausted).toContain("0/3 retries fit within 1ms");
+      const line = failoverLog.find((l) => l.includes("WALK sonnet one-shot"));
+      expect(line).toBeDefined();
+      expect(line).toContain("HTTP 429 on nominal");
+      expect(line).toContain("(#1477 bounded patience 1ms exhausted)");
+    } finally {
+      delete process.env[PATIENCE_BOUND];
+      setPatientBackoffTimingsForTests(null);
+    }
+  }, 30_000);
+
+  // ── #1646 — the bound is a WALL-CLOCK deadline from the attempt's start ────
+  // Measured 11/12 on the hub: with 155000 the nominal pauses fit, but FIFO
+  // admission and each retry's queue wait held the request ~340 s. Here the
+  // upstream itself is slow (25 ms per answer, the queue wait's stand-in), so
+  // the FIRST answer already lands past a 15 ms deadline — no rung is climbed
+  // and the walk still serves the last rung in ONE paid attempt.
+
+  test("K1646a: a slow nominal past the deadline climbs no rung — the walk serves the last rung in ONE paid attempt", async () => {
+    await spin();
+    resetWalk(LAST_RUNG_ONLY);
+    process.env[PATIENCE_BOUND] = "15";
+    setPatientBackoffTimingsForTests({ maxRetries: 3, baseDelayMs: 5 });
+    try {
+      endpointStatus.nm = 1302;
+      endpointDelayMs.nm = 25;
+      const r = await postMessage({ session: "k1646a" });
+      expect(r.status).toBe(200);
+      expect(calls.nm).toBe(1); // no retry: the deadline was already behind
+      expect(calls.s0).toBe(1); // ONE paid attempt
+      const exhausted = failoverLog.find((l) => l.includes("bounded patience exhausted —"));
+      expect(exhausted).toBeDefined();
+      expect(exhausted).toContain("deadline 15ms reached after 0/3 retries");
+      expect(exhausted).toContain("(#1646)");
+      const line = failoverLog.find((l) => l.includes("WALK sonnet one-shot"));
+      expect(line).toBeDefined();
+      expect(line).toContain("HTTP 429 on nominal");
+      expect(line).toContain("(#1477 bounded patience 15ms exhausted)");
+      expect(failoverLog.some((l) => l.includes("WALK sonnet withheld"))).toBe(false);
+    } finally {
+      delete process.env[PATIENCE_BOUND];
+      setPatientBackoffTimingsForTests(null);
+    }
+  }, 30_000);
+
+  test("K1646b: a pause crossing the deadline stops before the retry", async () => {
+    await spin();
+    resetWalk(LAST_RUNG_ONLY);
+    process.env[PATIENCE_BOUND] = "300";
+    setPatientBackoffTimingsForTests({ maxRetries: 3, baseDelayMs: 100 });
+    try {
+      endpointStatus.nm = 1302;
+      endpointDelayMs.nm = 60;
+      const t0 = Date.now();
+      const r = await postMessage({ session: "k1646b" });
+      const waitedMs = Date.now() - t0;
+      expect(r.status).toBe(200);
+      expect(calls.nm).toBe(2); // initial attempt and one retry, never the crossing rung
+      expect(calls.s0).toBe(1);
+      expect(waitedMs).toBeLessThan(450);
+      expect(failoverLog.some((l) => l.includes("deadline 300ms reached after 1/3 retries"))).toBe(
+        true
+      );
+      const line = failoverLog.find((l) => l.includes("WALK sonnet one-shot"));
+      expect(line).toBeDefined();
+      expect(line).toContain("(#1477 bounded patience 300ms exhausted)");
+    } finally {
+      delete process.env[PATIENCE_BOUND];
+      setPatientBackoffTimingsForTests(null);
+    }
+  }, 30_000);
+
+  test("K1646c: a slow nominal cuts even when the nominal allowance fits the full ladder", async () => {
+    await spin();
+    resetWalk(LAST_RUNG_ONLY);
+    process.env[PATIENCE_BOUND] = "100";
+    setPatientBackoffTimingsForTests({ maxRetries: 3, baseDelayMs: 5 });
+    try {
+      endpointStatus.nm = 1302;
+      endpointDelayMs.nm = 150;
+      const r = await postMessage({ session: "k1646c" });
+      expect(r.status).toBe(200);
+      expect(calls.nm).toBe(1);
+      expect(calls.s0).toBe(1);
+      expect(failoverLog.some((l) => l.includes("deadline 100ms reached after 0/3 retries"))).toBe(
+        true
+      );
+    } finally {
+      delete process.env[PATIENCE_BOUND];
+      setPatientBackoffTimingsForTests(null);
+    }
+  }, 30_000);
+
+  test("K1646d: a delayed timer is checked again before issuing the retry", async () => {
+    await spin();
+    resetWalk(LAST_RUNG_ONLY);
+    process.env[PATIENCE_BOUND] = "500";
+    setPatientBackoffTimingsForTests({ maxRetries: 3, baseDelayMs: 50 });
+    const random = spyOn(Math, "random").mockReturnValue(0);
+    const original = globalThis.setTimeout;
+    const timer = spyOn(globalThis, "setTimeout").mockImplementation(((
+      fn: (...args: any[]) => void,
+      ms?: number,
+      ...args: unknown[]
+    ) => original(fn, ms === 50 ? 650 : ms, ...args)) as typeof setTimeout);
+    try {
+      endpointStatus.nm = 1302;
+      const r = await postMessage({ session: "k1646d" });
+      expect(r.status).toBe(200);
+      expect(calls.nm).toBe(1);
+      expect(calls.s0).toBe(1);
+      expect(failoverLog.some((l) => l.includes("deadline 500ms reached after 0/3 retries"))).toBe(
+        true
+      );
+    } finally {
+      timer.mockRestore();
+      random.mockRestore();
+      delete process.env[PATIENCE_BOUND];
+      setPatientBackoffTimingsForTests(null);
+    }
+  }, 30_000);
+
+  // #1239 — a liveness probe does not wait: its caller carries a bound of
+  // its own (~90 s watchdog) that the patience outlasts. One nominal call,
+  // the annotated 429 at once, no retry line.
+  test("K1239: a liveness probe under a nominal 1302 answers at once — no patience", async () => {
+    await spin();
+    resetWalk(LAST_RUNG_ONLY);
+    setPatientBackoffTimingsForTests({ maxRetries: 3, baseDelayMs: 5 });
+    try {
+      endpointStatus.nm = 1302;
+      const r = await postMessage({
+        session: "k1239",
+        headers: { "x-claudish-probe": "1" },
+      });
+      expect(r.status).toBe(429);
+      expect(r.headers.get("x-claudish-step-skip") ?? "").toContain("code=1302");
+      expect(calls.nm).toBe(1); // no retry: the probe was exempted
+      expect(calls.s0 ?? 0).toBe(0);
+      expect(failoverLog.some((l) => l.includes("patient retry"))).toBe(false);
+    } finally {
+      setPatientBackoffTimingsForTests(null);
+    }
   }, 30_000);
 });

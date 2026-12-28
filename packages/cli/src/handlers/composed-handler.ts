@@ -227,6 +227,7 @@ import {
 import { removeProviderRefusedText } from "./shared/format/provider-refused-text.js";
 import { aliasToolsForProvider } from "./shared/format/tool-name-alias.js";
 import { toolReferencesAsText } from "./shared/format/tool-reference-text.js";
+import { isLivenessProbe } from "./shared/liveness-probe.js";
 // #575 (#431 row 7a): the engine's per-prompt image cap — a request-SHAPE
 // incapacity classified from the 400 body and answered as a `media` step-skip.
 // v14 port note: `countMediaBlocks` rides THIS import on v14 (no
@@ -290,7 +291,14 @@ import {
   STEP_SKIP_HEADER,
   cascadeStepBusyWaitMs,
   classifyConcurrencyRefusal,
+  concurrencyPatienceDisabled,
   encodeStepSkipHeader,
+  hasNonLastWalkTarget,
+  isCascadeWalkEligible,
+  isStepSkipEligible,
+  mark1302PatienceRan,
+  markBoundedPatienceExhausted,
+  read1302PatienceBoundMs,
 } from "./shared/step-skip.js";
 import { sniffResponsesStreamHead } from "./shared/stream-head-sniffer.js";
 import { createAnthropicPassthroughStream } from "./shared/stream-parsers/anthropic-sse.js";
@@ -3432,6 +3440,9 @@ export class ComposedHandler implements ModelHandler {
     // The stall guard's zero (7b below): when the response the parser will read
     // had its headers.
     let responseHeadersAt = Date.now();
+    // #1477 — the 1302 patience runs at most ONCE per request (see the block
+    // inside the loop): an exhausted ladder's response is the answer.
+    let patienceSpent = false;
     for (;;) {
       try {
         this.capturePlanUsage(response, binding?.auth?.account);
@@ -3510,6 +3521,106 @@ export class ComposedHandler implements ModelHandler {
             response = recovered.value;
           }
           continue;
+        }
+
+        // ── #1477 — the 1302 patience (v15 port of #1478, #1481, #1486, #1549,
+        // #1648; #641) ───────────────────────────────────────────────────────
+        // A z.ai plan request-concurrency refusal (HTTP 429, `error.code 1302`)
+        // on a request the #781 walk does not OWN — a nominal whose only
+        // servable target is the last rung, or no target at all, or no cascade
+        // at all — WAITS on the nominal instead of surfacing the refusal at
+        // once: a concurrency slot frees in seconds and the first retry is 5 s
+        // out (#1111, user arbitration 17/11; #1477, 05/12 option b). Who is
+        // exempt, and why: a NON-LAST cascade step (#679 — its job is to yield
+        // in seconds so the successor serves; `markStepSkipEligible`), a
+        // nominal the walk owns (a non-last target is servable right now, read
+        // lazily through `hasNonLastWalkTarget` — the walk takes the 1302 in
+        // seconds, #781), a liveness probe (#1239 — a probe reads a wait as a
+        // death, the watchdog restarts the sidecar after two past 90 s), and
+        // the pre-#1477 behaviour behind `CLAUDISH_FAILOVER_1302_PATIENCE=0`.
+        // Scope: the concurrency-refusal class ONLY. On main the same gate also
+        // gives the overload class its patience first; this base walks an
+        // overload at once (#299-B, `isOverloadWalkClass`) and keeps doing so.
+        // Once per request (`patienceSpent`): an exhausted ladder's response is
+        // the answer. On exhaustion the response stays the upstream 429 — this
+        // base does not convert a 1302 to 529 ("WHY 503 AND NOT 529" above);
+        // the fact that the patience ran travels to the walk site in
+        // `mark1302PatienceRan`, and a bound that cut the ladder in
+        // `markBoundedPatienceExhausted` (#1545/#1646).
+        if (!patienceSpent && !response.ok && response.status === 429) {
+          let patienceProbe = "";
+          try {
+            patienceProbe = await response.clone().text();
+          } catch {
+            // unreadable body — the classifier reads false, nothing waits
+          }
+          if (classifyConcurrencyRefusal(response.status, patienceProbe)) {
+            const walkEligible = isCascadeWalkEligible(c as unknown as object);
+            const walkOwnsIt =
+              walkEligible &&
+              (concurrencyPatienceDisabled() ||
+                (await hasNonLastWalkTarget(c as unknown as object)));
+            if (!isStepSkipEligible(c as unknown as object) && !walkOwnsIt && !isLivenessProbe(c)) {
+              patienceSpent = true;
+              // #1545 — a cumulative bound on the #1477 patience, and on that
+              // one only: read per request, applied only to the walk-eligible
+              // 1302 the gate above selected.
+              const patienceBoundMs = walkEligible ? read1302PatienceBoundMs() : 0;
+              // The ladder's full height, read once: what "the bound removed a
+              // rung" is measured against when the patience returns.
+              const ladderHeight = patientBackoffTimings.maxRetries;
+              const rungsWithin =
+                patienceBoundMs > 0 ? patientRungsWithin(patienceBoundMs) : ladderHeight;
+              // #1646 — the bound is also a wall-clock DEADLINE from this
+              // attempt's start: the FIFO admission and each retry's queue wait
+              // count, not only the ladder's nominal sleeps.
+              const patienceDeadline: PatienceDeadline | undefined =
+                patienceBoundMs > 0
+                  ? { atMs: startTime + patienceBoundMs, cut: false, issued: 0 }
+                  : undefined;
+              const recovered = await this.patientOverloadBackoff(
+                () => attempt(),
+                clientGone,
+                callSignal,
+                rungsWithin,
+                patienceDeadline
+              );
+              // #1209 (2/2) — our cancels first: a caller that stopped or a
+              // client that left gets neither a retry nor a labeled answer.
+              if (callAborted(c)) return this.respondCallAborted(startTime, fallbackMeta);
+              if (clientGone?.aborted) {
+                return this.answerClientGone(
+                  "left during the 1302 patience — retry not issued",
+                  performance.now() - startTime
+                );
+              }
+              if (recovered) {
+                // The slot freed (or the error morphed into a non-transient
+                // one): the loop re-reads it as any other response — quota,
+                // policy refusal, error path.
+                response = recovered;
+                continue;
+              }
+              // Exhausted: the refusal that surfaces is the patience's answer.
+              mark1302PatienceRan(c as unknown as object);
+              if (patienceDeadline?.cut) {
+                // #1646 — the deadline stopped the ladder before the nominal
+                // count did: same bounded exhaustion, same mark, same
+                // `bounded patience exhausted` prefix for the counters.
+                markBoundedPatienceExhausted(c as unknown as object, patienceBoundMs);
+                log(
+                  `[Overload] [${this.provider.displayName}] bounded patience exhausted — deadline ${patienceBoundMs}ms reached after ${patienceDeadline.issued}/${ladderHeight} retries (${Math.round(performance.now() - startTime)}ms since the attempt began), still HTTP ${response.status} (#1646)`,
+                  true // forceConsole — operational event
+                );
+              } else if (rungsWithin < ladderHeight) {
+                markBoundedPatienceExhausted(c as unknown as object, patienceBoundMs);
+                log(
+                  `[Overload] [${this.provider.displayName}] bounded patience exhausted — ${rungsWithin}/${ladderHeight} retries fit within ${patienceBoundMs}ms, still HTTP ${response.status} (#1545)`,
+                  true // forceConsole — operational event
+                );
+              }
+            }
+          }
         }
 
         // Pre-stream policy refusal (#155 — pre-stream extension of #65; ported
@@ -5714,6 +5825,105 @@ export class ComposedHandler implements ModelHandler {
     this.pendingFallbackMeta = { chain, attempts };
   }
 
+  /**
+   * #1477 (v15 port of main's patient ladder) — the 1302 patience: retry THIS
+   * request on the SAME provider with an exponential spread (5s/10s/20s/40s/
+   * 80s/150s + jitter ≈ 305s, fitting the 600s client request timeout) while
+   * the plan's concurrency slot is busy. The re-issue is the handler's own
+   * `attempt()` closure, exactly like every other re-issue on this base: the
+   * CURRENT artifact's endpoint and headers, the provider's `enqueueRequest`
+   * (whose 429 ladder gives up on a 1302 at once — `classifyConcurrencyRefusal`
+   * in the transports) and the client's / the call's signals.
+   *
+   * Returns:
+   *   - a recovered (ok) Response → the caller continues with it normally.
+   *   - a non-transient !ok Response (the error morphed, e.g. into a 500) →
+   *     the caller surfaces the real error through the normal !ok path.
+   *   - null → contention persisted (or the bound stopped the ladder), or a
+   *     caller/client that left: the caller answers from its signals first
+   *     (#1209 2/2), else `response` stays the refusal.
+   *
+   * (Wording of the log line kept byte-identical to main's: the counters key
+   * on `[Overload] … patient retry n/<full>`.)
+   */
+  private async patientOverloadBackoff(
+    doFetch: () => Promise<Response>,
+    /** #1209 (2/2) — the `stream:false` client's signal: a client that left is
+     *  issued no retry (the caller answers it from the same signal). */
+    clientGone?: AbortSignal,
+    /** An INTERNAL call's deadline (advisor gateway, `callAbortSignal`): the
+     *  re-issue would throw `callAbortError` on it, so the ladder stops too. */
+    callSignal?: AbortSignal,
+    /** #1545 — how many rungs THIS request may climb: the whole ladder, or
+     *  fewer when a cumulative bound cut it (`patientRungsWithin`). The log
+     *  line below keeps naming the ladder's full height, so a bounded run is
+     *  readable as `n/<full>`. */
+    maxRungs: number = patientBackoffTimings.maxRetries,
+    /** #1646 — the bound as a wall-clock deadline (`performance.now()` domain).
+     *  A rung whose pause would end past it is not climbed: `cut` is set and
+     *  the ladder returns exhausted. `issued` counts the retries actually sent,
+     *  for the caller's log line. Undefined = no bound, the whole ladder. */
+    deadline?: PatienceDeadline
+  ): Promise<Response | null> {
+    const maxRetries = patientBackoffTimings.maxRetries;
+    const stopped = () => callSignal?.aborted === true || clientGone?.aborted === true;
+    for (let attempt = 0; attempt < Math.min(maxRetries, maxRungs); attempt++) {
+      const backoffMs =
+        Math.min(patientBackoffTimings.baseDelayMs * 2 ** attempt, 150000) +
+        // Jitter capped at 20% of the base so the test hook (base in
+        // milliseconds) is not paying seconds of jitter per retry; at the
+        // production base of 5s the cap is the original 1000ms — unchanged.
+        Math.min(Math.floor(Math.random() * 1000), patientBackoffTimings.baseDelayMs * 0.2);
+      // #1646 — do not start a pause that would cross the deadline. A retry
+      // issued in time can still overrun it while queued or awaiting headers.
+      if (deadline && performance.now() + backoffMs > deadline.atMs) {
+        deadline.cut = true;
+        break;
+      }
+      log(
+        `[Overload] [${this.provider.displayName}] transient overload (HTTP) — patient retry ${attempt + 1}/${maxRetries} in ${(backoffMs / 1000).toFixed(1)}s`,
+        true // forceConsole — operational event, must be visible without --debug
+      );
+      await new Promise((r) => setTimeout(r, backoffMs));
+      // #1209 (2/2) — left during the wait: the retry below is not issued.
+      if (stopped()) return null;
+      if (deadline && performance.now() >= deadline.atMs) {
+        deadline.cut = true;
+        break;
+      }
+      if (deadline) deadline.issued++;
+      try {
+        const retryResp = await doFetch();
+        if (retryResp.ok) return retryResp; // recovered
+        const retryText = await retryResp.clone().text();
+        // #1111 — a retried plain 1302 is still the same contention, not a
+        // "morphed" error: without this clause the first retried 1302 would
+        // exit the loop as non-transient and surface the refusal anyway.
+        if (
+          !isTransientOverload(retryResp.status, retryText) &&
+          !classifyConcurrencyRefusal(retryResp.status, retryText)
+        ) {
+          // Morphed into a non-transient error (e.g. 500) — stop retrying and
+          // let the caller surface the real error rather than masking it.
+          return retryResp;
+        }
+        // still the same contention → keep backing off; this response is
+        // dropped, so release its body (best-effort).
+        retryResp.body?.cancel().catch(() => {});
+      } catch (e: any) {
+        // #1209 (2/2) — OUR cancel, not a network blip: stop here instead of
+        // backing off further for a caller that is gone.
+        if (stopped()) return null;
+        log(
+          `[Overload] [${this.provider.displayName}] patient retry fetch failed: ${e?.message ?? e}`,
+          true
+        );
+        // transient network blip — keep retrying
+      }
+    }
+    return null; // exhausted — contention genuinely sustained
+  }
+
   async shutdown(): Promise<void> {
     try {
       getAllowanceService().detachLabelSink(this.tokenTracker);
@@ -5985,9 +6195,9 @@ export function getRecoveryHint(
  * 2026-06-25 patient-backoff revision.
  *
  * #299-B port note (v14): on main this predicate has a second reader, the
- * patient backoff (#302). That caller does not exist on this base yet, so the
- * walk is its only consumer — ported verbatim so the future backoff lands on
- * the same reading rather than inventing a second one.
+ * patient backoff (#302). Since the 1302 patience port (#1477, #641) the
+ * ladder's still-transient check reads it here too, on the same wording as
+ * main; the walk keeps its own reader.
  */
 export function isTransientOverload(status: number, errorText: string): boolean {
   const lower = errorText.toLowerCase();
@@ -6003,6 +6213,62 @@ export function isTransientOverload(status: number, errorText: string): boolean 
     );
   }
   return false;
+}
+
+/**
+ * #1477 (v15 port) — the patient ladder's real timings. The production spread
+ * is 6 retries over ~5 minutes (5s/10s/20s/40s/80s/150s + jitter ≈ 305s).
+ * #1111's test hook: a sustained-refusal pin cannot pay that; shrinking the
+ * base delay and retry count keeps the loop's SHAPE (retry → still-transient
+ * check → give up → null) under milliseconds. Production code never calls the
+ * setter.
+ */
+const patientBackoffTimings = { maxRetries: 6, baseDelayMs: 5000 };
+
+/**
+ * #1646 — the #1545 bound as a wall-clock deadline handed to the patience
+ * ladder: `atMs` in the `performance.now()` domain (the attempt's own start +
+ * the bound), `cut` set by the ladder when the deadline stopped it, `issued`
+ * the retries it actually sent (for the exhaustion log line).
+ */
+type PatienceDeadline = { atMs: number; cut: boolean; issued: number };
+
+export function setPatientBackoffTimingsForTests(
+  t: Partial<{ maxRetries: number; baseDelayMs: number }> | null
+): void {
+  if (t) Object.assign(patientBackoffTimings, t);
+  else Object.assign(patientBackoffTimings, { maxRetries: 6, baseDelayMs: 5000 });
+}
+
+/**
+ * #1545 — how many rungs of the patience ladder fit under a cumulative bound.
+ * A retry is issued only when the NOMINAL backoff accumulated before it (each
+ * rung's delay capped at 150 s, as in the loop) does not exceed the bound; so
+ * the ladder stops BEFORE any retry that would push the total past it. At the
+ * production timings the cumulative is 5 / 15 / 35 / 75 / 155 / 305 s:
+ * `155000` ⇒ 5 retries, the last issued at ~155 s. Jitter is not counted — it
+ * never excludes a rung, so the wait may overrun the bound by at most the last
+ * rung's jitter (1 s at the production base). `0` = no bound, the whole ladder.
+ * Since #1646 this count is only the ladder's ceiling: the same bound is also
+ * a wall-clock deadline (queue waits and retry durations count), which stops
+ * before a pause that would cross it and checks again after sleeping.
+ *
+ * Pure in the timings it is handed: the route pins call it with the
+ * production values directly, without paying them.
+ */
+export function patientRungsWithin(
+  boundMs: number,
+  timings: { maxRetries: number; baseDelayMs: number } = patientBackoffTimings
+): number {
+  let cumulative = 0;
+  let rungs = 0;
+  for (let attempt = 0; attempt < timings.maxRetries; attempt++) {
+    const next = cumulative + Math.min(timings.baseDelayMs * 2 ** attempt, 150000);
+    if (boundMs > 0 && next > boundMs) break;
+    cumulative = next;
+    rungs++;
+  }
+  return rungs;
 }
 
 /**

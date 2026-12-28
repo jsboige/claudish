@@ -13,6 +13,9 @@
  *  - the LAST-step throughput cap (`proxy-server.ts`, the cascade loop's cap
  *    gate): a probe reserves no slot, is never held, and never receives the
  *    cap's 529. Pinned by C7 of `proxy-server-last-step-cap-route.test.ts`.
+ *  - the 1302 patience (`composed-handler.ts`, the #1477 port, #641): a probe
+ *    under a plan-concurrency refusal (HTTP 429, code 1302) is answered at
+ *    once — the ladder is not climbed for it.
  *
  * **Not on this base:** the other waits #1239 exempts a probe from on `main` —
  * the HTTP overload patience, the recovery walk, the transports' 429 ladder and

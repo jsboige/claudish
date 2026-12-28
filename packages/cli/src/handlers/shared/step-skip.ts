@@ -37,20 +37,14 @@
  * reach the loop through the header path below, the seam this wire contract
  * was pinned for.
  *
- * Arrived with main's body, WITHOUT a reader on this tree. Kept, not deleted:
- * the vocabulary stays identical to main so a later port needs no second
- * spelling. Each is live on main only through machinery this base lacks:
- *   - `isConcurrencyRefusalResponse` — the Response-shaped classifier. Main's
- *     transport ladders call it; this tree's ladders call
- *     `classifyConcurrencyRefusal` on text already read.
- *   - the request-scoped busy budget (`readStepBusyWaitMs`,
- *     `markCascadeStepAttempt`, `cascadeStepBusyWaitMs`) — main's proxy-server
- *     marks a step attempt and its ComposedHandler reads the mark at
- *     `enqueueRequest`; neither site exists here.
- *   - the eligibility WeakSets (`markStepSkipEligible`,
- *     `markCascadeWalkEligible`, and their readers) — on main they exempt a
- *     cascade step from the patient overload backoff (#1111/#1112), which this
- *     base does not carry.
+ * Arrived with main's body; two parts of it are wired on this base today: the
+ * request-scoped busy budget (marked by the loop at `markCascadeStepAttempt`,
+ * proxy-server.ts, and read by the handler at `enqueueRequest`, #1470) and the
+ * eligibility sets (`markStepSkipEligible`, `markCascadeWalkEligible`), whose
+ * reader is composed-handler's 1302 patience — the v15 port of #1478, #1481,
+ * #1486, #1549 and #1648 (#641). Still without a caller here: the
+ * Response-shaped `isConcurrencyRefusalResponse` — this tree's transport 429
+ * ladders call `classifyConcurrencyRefusal` on text already read.
  */
 
 import { readBodyWithDeadline } from "../../providers/transport/quota-wall.js";
@@ -140,6 +134,10 @@ export function concurrencyWalkDisabled(env: NodeJS.ProcessEnv = process.env): b
  * #781 (user answer to Q68, 01/11: status quo only while the client's own
  * retries outlast the burst, otherwise option b — walk). Measured 17/11: the
  * bursts outlast them, and clients stop their turn on the bare 429.
+ * #1477 (user arbitration 05/12, option b there) supersedes the LAST-RUNG
+ * part: when the only servable rung is the last one, the nominal waits
+ * (patience, then the annotated refusal) and the walk site withholds that
+ * rung. Q68 still governs a walk onto a non-last rung.
  *
  * Read from the #679 annotation, never from the body: by the time the cascade
  * loop sees the nominal's response, ComposedHandler has re-enveloped the body
@@ -276,26 +274,127 @@ export function isStepSkipEligible(c: object): boolean {
 // ── #1111 × #1109 — the patience gate yields to the #781 walk ─────────────────
 
 /**
- * Whether THIS attempt is the nominal of a walk-armed cascade — the one case
- * where a plain 1302 must NOT enter composed-handler's patient backoff: the
- * #781 walk (proxy-server, `isConcurrencyRefusalWalk`) reads a 429 plus the
- * #679 annotation and diverts to the first servable step in seconds. Patience
- * first would starve the walk of its trigger (~5 min), and the 529 the
- * patience path converts to would defeat the walk's 429-reading predicate.
+ * Structural eligibility marks a nominal attempt with a cascade, excluding
+ * native and keyless lanes. The lazy probe selects patience when the only
+ * servable target is the last rung, or none is servable (#1477).
  *
  * The mark is STRUCTURAL (nominal attempt, steps exist, not the excluded
  * native/keyless lanes) and deliberately reads no kill switch: with the walk
  * switches off, K1302g's contract is the bare 429 again, so patience must
  * stay out of the way there too. The paths the walk cannot take (no cascade,
- * last rung, keyless, native) keep the #1111 patience + 529.
+ * last rung, keyless, native) keep the patience.
+ *
+ * v15 port note (#641) — main reads two facts off the response status that
+ * this base does not carry: main converts an exhausted patience to the
+ * annotated 529 (so a 529 marks "the patience ran" and a 429 "it did not"),
+ * where this base keeps the upstream 429 (composed-handler's "WHY 503 AND NOT
+ * 529"). The two facts travel in the request-scoped marks below instead:
+ * `patienceRanOn1302` (the ladder ran to exhaustion on this request's 1302)
+ * and `boundedPatienceExhaustedMs` (the operator's bound cut it, so the last
+ * rung is no longer withheld). The overload class gets no patience here: this
+ * base walks an overload at once (#299-B), unchanged.
  */
-const cascadeWalkEligibleContexts = new WeakSet<object>();
+const cascadeWalkEligibleContexts = new WeakMap<object, () => Promise<boolean>>();
 
-export function markCascadeWalkEligible(c: object, on: boolean): void {
-  if (on) cascadeWalkEligibleContexts.add(c);
+export function markCascadeWalkEligible(
+  c: object,
+  on: boolean,
+  probe: () => Promise<boolean> = async () => false
+): void {
+  if (on) cascadeWalkEligibleContexts.set(c, probe);
   else cascadeWalkEligibleContexts.delete(c);
 }
 
 export function isCascadeWalkEligible(c: object): boolean {
   return cascadeWalkEligibleContexts.has(c);
+}
+
+/** `CLAUDISH_FAILOVER_1302_PATIENCE=0` restores the pre-#1477 behaviour for a
+ *  nominal 1302: the walk takes it at once, last rung included, no wait. Only
+ *  an explicit "0" disarms, like every house kill switch. Read per request. */
+export function concurrencyPatienceDisabled(env: NodeJS.ProcessEnv = process.env): boolean {
+  return (env.CLAUDISH_FAILOVER_1302_PATIENCE || "").trim() === "0";
+}
+
+/** Whether a NON-LAST walk target is servable right now (#1477). The probe is
+ *  the loop's own `resolveTransientStep` resolution, registered with the mark;
+ *  an unmarked context, a probe that throws or a resolution that finds nothing
+ *  reads false. */
+export async function hasNonLastWalkTarget(c: object): Promise<boolean> {
+  try {
+    return (await cascadeWalkEligibleContexts.get(c)?.()) ?? false;
+  } catch {
+    return false;
+  }
+}
+
+/** True when the response carries the busy skip wire (`#679` annotation) with
+ *  the 1302 token in its detail — the response-side echo of a concurrency
+ *  refusal, whatever status carried it (main: 429 or 529; here: 429). */
+export function isAnnotatedConcurrencyRefusal(response: Response): boolean {
+  if (response.status !== 429 && response.status !== 529) return false;
+  const skip = readStepSkip(response);
+  return (
+    skip?.reason === "busy" &&
+    !!skip.detail
+      ?.split(";")
+      .map((t) => t.trim())
+      .includes(CONCURRENCY_REFUSAL_SKIP_DETAIL)
+  );
+}
+
+// ── #1545 — a bounded #1477 patience releases the last rung ──────────────────
+
+/**
+ * `CLAUDISH_FAILOVER_1302_PATIENCE_MS` — the cumulative backoff, in ms, at
+ * which the patience ladder stops. Read per request, like the switches around
+ * it. Returns 0 — "no bound", the whole ladder — for unset, empty (compose
+ * injects the name as `""`), invalid and `<= 0`. `CLAUDISH_FAILOVER_1302_PATIENCE=0`
+ * still outranks any value read here: it switches the patience off before a
+ * ladder exists to bound.
+ */
+export function read1302PatienceBoundMs(env: NodeJS.ProcessEnv = process.env): number {
+  const raw = (env.CLAUDISH_FAILOVER_1302_PATIENCE_MS || "").trim();
+  if (!raw) return 0;
+  const n = Number(raw);
+  return Number.isFinite(n) && n > 0 ? n : 0;
+}
+
+/**
+ * Request-scoped: THIS request's patience was cut short by the bound and the
+ * contention persisted. The handler sets it with the bound that was in force,
+ * the walk site reads it and does not withhold the last rung — the request
+ * has waited as long as the operator allowed. A WeakMap, so the mark dies
+ * with the context; set only when the bound actually removed a rung (a bound
+ * the whole ladder fits under is not a bounded exhaustion, and keeps today's
+ * outcome). The walk site prints the value carried here, never a re-read of
+ * the environment.
+ */
+const boundedPatienceExhaustedContexts = new WeakMap<object, number>();
+
+export function markBoundedPatienceExhausted(c: object, boundMs: number): void {
+  boundedPatienceExhaustedContexts.set(c, boundMs);
+}
+
+/** The bound (ms) that cut this request's patience, or 0 when none did. */
+export function boundedPatienceExhaustedMs(c: object): number {
+  return boundedPatienceExhaustedContexts.get(c) ?? 0;
+}
+
+/**
+ * Request-scoped, this base's own carrier (see the block comment above): the
+ * 1302 patience ladder ran to exhaustion on this request and the refusal that
+ * surfaces is its answer. Main encodes the same fact in the status (529 =
+ * waited, 429 = not); with the upstream 429 kept here, the walk site would
+ * otherwise have to CLAIM a wait it cannot see. Never set when the patience
+ * did not run (walk owned the refusal, cascade step, probe, kill switch).
+ */
+const patienceRanContexts = new WeakSet<object>();
+
+export function mark1302PatienceRan(c: object): void {
+  patienceRanContexts.add(c);
+}
+
+export function patienceRanOn1302(c: object): boolean {
+  return patienceRanContexts.has(c);
 }

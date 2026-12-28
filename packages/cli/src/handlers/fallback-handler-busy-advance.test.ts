@@ -43,7 +43,7 @@ import { join } from "node:path";
 import { Hono } from "hono";
 import type { ProviderTransport } from "../providers/transport/types.js";
 import { installStubFetch } from "../test-support/stub-fetch.js";
-import { ComposedHandler } from "./composed-handler.js";
+import { ComposedHandler, setPatientBackoffTimingsForTests } from "./composed-handler.js";
 import { FallbackHandler } from "./fallback-handler.js";
 import { wrapAnthropicError } from "./shared/anthropic-error.js";
 import { ConcurrencyLimiter, StepBusyError } from "./shared/concurrency-limiter.js";
@@ -561,10 +561,11 @@ describe("#1973 — the plain route bounds a non-last candidate's busy wait", ()
 // provider's rate limit. These pins drive the REAL ComposedHandler over a stub
 // fetch: the first candidate answers HTTP 429 `error.code 1302` once, then 200.
 //
-// This base has no patient backoff (#1112): a 1302 is answered with its upstream
-// 429 wearing `busy; code=1302` and walks today's retryable path. The pin is the
-// same either way — the 1302 is NOT a queue expiry, so the successor's success
-// stays credited exactly as before this lot.
+// Since #1477 (patience ported to v15, #641) a plain-route 1302 with no
+// step-eligibility mark and no cascade WAITS: the patient ladder retries this
+// candidate (the first one serves on the retry — main's R1 shape). The
+// successor is still never treated as a queue expiry, and a 1302 that persists
+// past the ladder is what falls through to it.
 
 const FIRST_URL = "http://plain-first.test/v1/chat/completions";
 const SECOND_URL = "http://plain-second.test/v1/chat/completions";
@@ -605,6 +606,7 @@ describe("#1979 review pins — a provider's 1302 refusal keeps its own path (re
   afterEach(() => {
     restoreFetch?.();
     restoreFetch = null;
+    setPatientBackoffTimingsForTests(null);
   });
 
   /** The review's bench: the first candidate answers 1302 once, then 200. */
@@ -622,6 +624,9 @@ describe("#1979 review pins — a provider's 1302 refusal keeps its own path (re
       }
       return new Response("{}", { status: 500 });
     });
+    // #1477 — the production patient ladder is ~5 min; 1 rung at 1 ms keeps
+    // its SHAPE without the wait (main's R1 bench).
+    setPatientBackoffTimingsForTests({ maxRetries: 1, baseDelayMs: 1 });
     const fh = new FallbackHandler([
       { name: "glm", handler: realComposed(FIRST_URL, "glm") },
       { name: "openrouter", handler: realComposed(SECOND_URL, "openrouter") },
@@ -631,20 +636,13 @@ describe("#1979 review pins — a provider's 1302 refusal keeps its own path (re
     return { app, calls: () => ({ first: firstCalls, second: secondCalls }) };
   }
 
-  test("R1: a 1302 once on the first candidate keeps today's retryable path — never a queue expiry, and the successor is credited", async () => {
+  test("R1: a 1302 once on the first candidate keeps the patient path — first upstream called twice, second never", async () => {
     const { app, calls } = bench();
     const r1 = await app.request("/x", { method: "POST" });
     expect(r1.status).toBe(200);
-    expect(await r1.text()).toContain("from-second"); // the 429 walk, as before this lot
-    expect(calls().first).toBe(1); // one upstream call: this base has no 1302 backoff
-    expect(calls().second).toBe(1);
-    // THE PIN: the successor's success IS credited (today's path). A busy
-    // predicate widened to any `reason === "busy"` would have set busyAdvanced,
-    // kept lastSuccessIndex on the first candidate, and called it again here.
-    const r2 = await app.request("/x", { method: "POST" });
-    expect(await r2.text()).toContain("from-second");
-    expect(calls().first).toBe(1);
-    expect(calls().second).toBe(2);
+    expect(await r1.text()).toContain("from-first"); // the patience's retry served
+    expect(calls().first).toBe(2); // the 1302 + the patient retry that served
+    expect(calls().second).toBe(0); // the successor was never needed
   }, 10_000);
 
   test("P5: the LAST attempt keeps the OUTER caller's bound (a bare-name cascade step) — never cleared to 0", async () => {
