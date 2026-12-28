@@ -361,8 +361,12 @@ the two sites that serve a request (the loop and the overload walk) and flags ev
 against that concrete before the attempt **started**: an answer already in flight when the refusal landed
 proves nothing. A flagged record is benched 10 min from its mark, whatever its count, and the next refusal
 starts a ladder of its own. Ten minutes and not zero: close to a wall a provider still answers some
-requests, so the step costs at most one refused round-trip per 10 min. Non-quota deaths and a reset named
-by the body or by `..._RESET` are out of its reach. The comparison is on the concrete as configured
+requests, so the step closes again for 10 min after each refusal. That bounds the probes per round, not per
+10 min: requests that select the step together, before the first refusal is recorded, each pay one. Out of
+its reach: non-quota deaths, and a record whose reset (body or `..._RESET`) was still ahead when it was
+marked — that date holds the bench, then the plain ladder resumes. A `..._RESET` already past at the mark
+excludes nothing. A 200 the proxy built itself (`x-claudish-step-skip`, the #79 recovery turn) is not an
+answer of the model and reports nothing. The comparison is on the concrete as configured
 (`mmc@MiniMax-M3.1-Flash`): two spellings of one model are two concretes. One line per reopening:
 `step sonnet[3] SERVED-ELSEWHERE`. Kill switch `CLAUDISH_FAILOVER_SERVED_REOPENS=0`, read on every call;
 a value enters a container at its recreate (#310). Pins: `failover.test.ts` "noteConcreteServed", and

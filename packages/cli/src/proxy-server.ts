@@ -3413,16 +3413,19 @@ export async function createProxyServer(
           if (stepIndex === -1) onNominalSuccess(role, attemptBucket); // nominal healthy → fresh episode + maybe recovery
           else resetStepSuccess(role, stepIndex);
           // #2064: the same model may be benched in ANOTHER role's cascade, on a refusal
-          // this answer has outdated.
-          noteConcreteServed(
-            attemptConcreteNow ??
-              resolveNominalTarget(
-                cascadeRoleJumped && role ? role : requestedModel,
-                scopedPin,
-                nominalMachine
-              ).target,
-            attemptStartedAtMs
-          );
+          // this answer has outdated. A 200 carrying the skip header was built here
+          // (the #79 recovery turn): the model answered nobody.
+          if (readStepSkip(response) === null) {
+            noteConcreteServed(
+              attemptConcreteNow ??
+                resolveNominalTarget(
+                  cascadeRoleJumped && role ? role : requestedModel,
+                  scopedPin,
+                  nominalMachine
+                ).target,
+              attemptStartedAtMs
+            );
+          }
           // #274: the concrete model succeeded — clear the OWNING side too,
           // in the owner's vocabulary: the TARGET's bucket when the delegated
           // model was its nominal (never the delegating role's own bucket),
@@ -3848,7 +3851,10 @@ export async function createProxyServer(
                   // bookkeeping (a success resets a step's failure count; it
                   // never arms).
                   if (!target.step.roleRef) resetStepSuccess(walkRole, target.stepIndex);
-                  noteConcreteServed(target.concrete, walkAttemptStartedAtMs);
+                  // #2064: a real answer only, as at the loop's own site.
+                  if (readStepSkip(targetResp) === null) {
+                    noteConcreteServed(target.concrete, walkAttemptStartedAtMs);
+                  }
                   // Only credit the owner that actually served: a delegation
                   // resolved to a different concrete (or to null ⇒ cannot
                   // serve) during the round-trip must not lift a wall or reset

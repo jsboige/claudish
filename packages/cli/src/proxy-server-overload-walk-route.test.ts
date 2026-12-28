@@ -67,6 +67,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { createProxyServer } from "./proxy-server.js";
 import { isOverloadWalkClass, setPatientBackoffTimingsForTests } from "./handlers/composed-handler.js";
+import { resetOverflowCapsForTests } from "./handlers/shared/context-overflow.js";
 import { hangUntilAborted } from "./test-support/stub-fetch.js";
 import {
   armFailover,
@@ -247,6 +248,16 @@ function concurrencyRefusal429(): Response {
   return new Response(
     JSON.stringify({ error: { code: "1302", message: "Rate limit reached for requests" } }),
     { status: 429, headers: { "content-type": "application/json", "retry-after": "1" } }
+  );
+}
+
+/** A prompt-size refusal (`classifyContextOverflow`). The client gets the #79 recovery
+ *  turn: a 200 the proxy builds, marked `x-claudish-step-skip: context`.
+ *  Stub key: endpointStatus[ep] = 1261. */
+function contextOverflow400(): Response {
+  return new Response(
+    JSON.stringify({ error: { code: "1261", message: "Prompt exceeds max length" } }),
+    { status: 400, headers: { "content-type": "application/json" } }
   );
 }
 
@@ -473,6 +484,7 @@ beforeEach(() => {
     if (endpointDelay[which]) await new Promise((r) => setTimeout(r, endpointDelay[which]));
     const status = endpointStatus[which] ?? (which === "nm" ? 529 : 200);
     if (status === 1302) return concurrencyRefusal429();
+    if (status === 1261) return contextOverflow400();
     if (status === 4035) return kimiFiveHour403();
     if (status === 402) return quotaWall();
     if (status === 529) return overload529();
@@ -1862,6 +1874,27 @@ describe("#2064 — a model that answers another role reopens the sonnet step be
     }
     expect((await inFlight).status).toBe(200);
     expect(reopened()).toBe(false);
+  }, 30_000);
+
+  test.each([
+    ["SE5 (nominal site)", { haiku: S0 }, "s1-ep@fake-s1"],
+    ["SE6 (walk site)", { haiku: "h5-ep@fake-h5" }, `${S0}>s1-ep@fake-s1`],
+  ])("%s: a recovery turn the proxy built itself reopens nothing", async (_n, haiku, cascade) => {
+    await spin({ sonnet: SONNET_NOMINAL, ...haiku });
+    resetWalk({ CLAUDISH_FAILOVER_HAIKU: cascade });
+    benchSonnetStep0();
+    endpointStatus.h5 = 529;
+    endpointStatus.s0 = 1261;
+    resetOverflowCapsForTests();
+    try {
+      const r = await postMessage("claude-haiku-5");
+      expect(r.status).toBe(200);
+      expect(r.headers.get("x-claudish-step-skip") ?? "").toStartWith("context");
+      expect(calls.s0).toBe(1);
+      expect(reopened()).toBe(false);
+    } finally {
+      resetOverflowCapsForTests();
+    }
   }, 30_000);
 });
 

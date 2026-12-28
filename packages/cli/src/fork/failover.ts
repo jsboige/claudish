@@ -165,8 +165,9 @@ interface StepFailure {
    * cascade's step — on an attempt that STARTED after this mark
    * (`noteConcreteServed`). The refusal described a meter, and that meter is open
    * again: the record stays benched for the first rung only (`stepTtlMs`), and the
-   * next refusal is a new wall (`nextEpisodeBase`). Quota marks only. The record is
-   * replaced whole on each mark, so the flag never outlives the mark it qualifies. */
+   * next refusal is a new wall (`nextEpisodeBase`). Quota marks only, and never one
+   * that carried a reset date still ahead. The record is replaced whole on each mark,
+   * so the flag never outlives the mark it qualifies. */
   servedSince?: true;
   /** #331: the CONCRETE target this failure was recorded against. For a
    * `role:` step the backoff measures one concrete the delegation happened to
@@ -1483,15 +1484,22 @@ function servedReopensEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
  * written against `concrete` BEFORE the attempt started — a success admitted earlier
  * than the refusal proves nothing about the meter afterwards. The flag shortens the
  * bench to the first rung, it does not erase it: near a wall a provider still answers
- * some requests, and the ten minutes keep that at one wasted probe per rung.
- * Out of its reach: a NON-quota death (a broken step is not a meter) and a reset time
- * the body or the operator names (`isStepTtlFailed` reads it before the ladder). */
+ * some requests, and the step then stays closed ten minutes after each refusal. That
+ * bounds the refused probes per ROUND, not per ten minutes: requests that select the
+ * step together, before the first refusal is recorded, all pay one.
+ * Out of its reach: a NON-quota death (a broken step is not a meter) and a record whose
+ * reset date was still ahead when it was marked. That date owns the bench, and the
+ * plain ladder resumes after it. A date already past at the mark (a stale `..._RESET`)
+ * announced nothing, so it excludes nothing.
+ * The callers report a real answer only: a 200 the proxy built itself (`readStepSkip`)
+ * proves nothing about the meter. */
 export function noteConcreteServed(concrete: string | undefined, attemptStartedAtMs: number): void {
   if (!concrete) return;
   for (const [role, arr] of stepFailures) {
     arr.forEach((f, idx) => {
       if (f.count === 0 || f.nonQuota === true || f.servedSince === true) return;
       if (f.concrete !== concrete || attemptStartedAtMs <= f.lastFailure.getTime()) return;
+      if (f.resetAt && f.resetAt.getTime() > f.lastFailure.getTime()) return;
       const before = stepTtlMs(f);
       f.servedSince = true;
       const after = stepTtlMs(f);

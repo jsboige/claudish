@@ -5294,12 +5294,15 @@ describe("#2064 noteConcreteServed — a wall outdated by the same model's own a
     return (earliestWalledReprobeAt("opus")!.getTime() - Date.now()) / MIN;
   }
   /** Four refusals in a row: the step sits on the 4 h rung, marked at `clock`. */
-  function climbToFourHours(): void {
+  function refuseFourTimes(lastReset?: Date): void {
     for (const rung of [10, 30, 60]) {
       markStepFailed("opus", 0, "Token Plan usage limit reached (2056)", undefined, { concrete });
       clock += rung * MIN;
     }
-    markStepFailed("opus", 0, "Token Plan usage limit reached (2056)", undefined, { concrete });
+    markStepFailed("opus", 0, "Token Plan usage limit reached (2056)", lastReset, { concrete });
+  }
+  function climbToFourHours(): void {
+    refuseFourTimes();
     expect(horizonMin()).toBe(240);
   }
 
@@ -5373,6 +5376,33 @@ describe("#2064 noteConcreteServed — a wall outdated by the same model's own a
     noteConcreteServed(concrete, clock);
     expect(horizonMin()).toBe(120);
     expect(resolveFailoverTarget("opus").stepIndex).toBe(1);
+  });
+
+  it("a reset still ahead at the mark keeps its rules after it passes: same rung, same climb", () => {
+    const mark = clock + 100 * MIN; // the fourth refusal, after 10 + 30 + 60 min
+    refuseFourTimes(new Date(mark + 30 * MIN));
+    clock = mark + 31 * MIN;
+    noteConcreteServed(concrete, clock);
+    expect(resolveFailoverTarget("opus").stepIndex).toBe(1); // the first rung would have reopened it
+    clock = mark + 240 * MIN - 1;
+    expect(resolveFailoverTarget("opus").stepIndex).toBe(1);
+    clock = mark + 240 * MIN;
+    expect(resolveFailoverTarget("opus").stepIndex).toBe(0);
+    markStepFailed("opus", 0, "Token Plan usage limit reached (2056)", undefined, { concrete });
+    expect(horizonMin()).toBe(1440); // the fifth episode, not a first
+  });
+
+  it("a config reset already past at the mark announced nothing: the bench still reopens", () => {
+    initFailover({
+      ...OPUS_CASCADE,
+      CLAUDISH_FAILOVER_ACTIVE: "opus",
+      CLAUDISH_FAILOVER_OPUS_RESET: `${new Date(clock - MIN).toISOString()}>>`,
+    });
+    refuseFourTimes();
+    clock += 12 * MIN;
+    expect(resolveFailoverTarget("opus").stepIndex).toBe(1);
+    noteConcreteServed(concrete, clock);
+    expect(resolveFailoverTarget("opus").stepIndex).toBe(0);
   });
 
   it("the kill switch is read on every call", () => {
