@@ -222,7 +222,16 @@ export class OpenAIProviderTransport implements ProviderTransport {
       try {
         const response = await gate(fetchFn);
 
-        if (response.status === 429 && attempt < maxRetries) {
+        // #1239: a liveness probe does not climb this ladder. It is a wait for
+        // a busy provider, and the probe's caller carries a shorter bound of
+        // its own (90 s on every seat's watchdog): the first 429 goes back AT
+        // ONCE and the handler answers it. On this base the ladder is short
+        // (2 retries, 500 ms + 1 s, capped at 2 s by `Retry-After`), so what
+        // is forgone here is ~1.5 s of sleep — the RULE is what travels, and
+        // the rule is: a transport that honours `opts.livenessProbe` skips its
+        // 429 ladder only, never the concurrency-slot wait, which `busyWaitMs`
+        // bounds.
+        if (response.status === 429 && attempt < maxRetries && !opts?.livenessProbe) {
           // Sniff body for terminal billing/quota errors. The read is a CLONE
           // and it is BOUNDED (#1510): this is the HELD response (#1487), so a
           // read that waited on a body would park the endpoint's slot with it.

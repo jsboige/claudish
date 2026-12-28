@@ -1543,4 +1543,57 @@ Describe 'Windows-only test manifest - the runner, from a child interpreter (#19
         $r = & $script:InvokeRunner $root @('-CheckOnly')
         $r.Code | Should -Not -Be 0 -Because $r.Text
     }
+
+    It 'prints the bun it runs and the bun the repo pins, before the first group' {
+        $r = & $script:InvokeRunner $script:RepoRoot @('-CheckOnly')
+        $r.Code | Should -Be 0 -Because $r.Text
+        $r.Text | Should -Match 'WINDOWS-ONLY-BUN: bun \S+, pin \S+'
+        $pin = (Get-Content -LiteralPath (Join-Path $script:RepoRoot '.bun-version') -Raw).Trim()
+        $pin | Should -Not -BeNullOrEmpty
+        $r.Text | Should -Match ('WINDOWS-ONLY-BUN: bun \S+, pin ' + [regex]::Escape($pin))
+    }
+
+    It 'is strict in the guard and continues on a native error in the run' {
+        # The guard section stays strict: a failure there must be a failure,
+        # not a line of text.
+        $text = [System.IO.File]::ReadAllText($script:Runner)
+        $stop = $text.IndexOf("`$ErrorActionPreference = 'Stop'")
+        $stop | Should -BeGreaterThan -1 -Because 'the runner sets a preference at all'
+        # The run section does not: under Windows PowerShell 5.1 a native
+        # command's stderr line is an ErrorRecord under 2>&1, and a Stop
+        # preference turns the FIRST one into a thrown error - bun and pytest
+        # write their whole log there (measured 27/12: NativeCommandError
+        # before any verdict was read). The verdict is read from the exit
+        # code and the report, never from a throw that hides them.
+        $run = $text.IndexOf('# ---- run each entry')
+        $run | Should -BeGreaterThan 0 -Because 'the run section is the one the preference applies to'
+        $stop | Should -BeLessThan $run -Because 'the guard is strict'
+        $pref = $text.IndexOf("`$ErrorActionPreference = 'Continue'")
+        $pref | Should -BeGreaterThan $run -Because 'the preference must be set in the run section'
+        $pref | Should -BeLessThan ($text.IndexOf('foreach ($e in $entries)', $run)) -Because 'the preference must be set BEFORE the first group runs'
+    }
+}
+
+Describe 'Windows-only test manifest - the bun version line (#1949)' {
+    BeforeAll {
+        . (Join-Path $PSScriptRoot 'windows-only-tests.ps1')
+        $script:RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot '../..')).Path
+    }
+
+    It 'prints the bun that runs and the bun the repo pins' {
+        $line = Get-ClaudishBunVersionLine -Root $script:RepoRoot
+        $line | Should -Match '^bun \S+, pin \S+'
+        $pin = (Get-Content -LiteralPath (Join-Path $script:RepoRoot '.bun-version') -Raw).Trim()
+        $pin | Should -Not -BeNullOrEmpty
+        $line | Should -Match ('^bun \S+, pin ' + [regex]::Escape($pin) + '($| )')
+    }
+
+    It 'says so when the bun that runs is not the pinned one' {
+        $root = Join-Path $TestDrive 'wrong-pin'
+        New-Item -ItemType Directory -Path $root -Force | Out-Null
+        [System.IO.File]::WriteAllText((Join-Path $root '.bun-version'), "0.0.0-not-a-real-bun`n", [System.Text.UTF8Encoding]::new($false))
+        $line = Get-ClaudishBunVersionLine -Root $root
+        $line | Should -Match 'pin 0\.0\.0-not-a-real-bun'
+        $line | Should -Match 'THEY DIFFER'
+    }
 }

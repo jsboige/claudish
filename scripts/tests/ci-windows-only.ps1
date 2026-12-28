@@ -139,6 +139,11 @@ Write-Host ('WINDOWS-ONLY-MANIFEST: {0} entry/entries, {1} file(s) with a Window
 foreach ($e in $entries) {
     Write-Host ('  manifest: {0}: {1} [{2}] - {3}' -f $e.Kind, $e.File, $e.Group, $e.Reason)
 }
+# The bun this run uses, and the bun the repo pins: printed before the first
+# group, because a run under a bun that is not the pinned one does not
+# measure what CI measures, and the log must say which one ran. It is
+# printed here, before the guard's verdict, so a red guard carries it too.
+Write-Host ('WINDOWS-ONLY-BUN: {0}' -f (Get-ClaudishBunVersionLine -Root $Root))
 if ($failures.Count) {
     foreach ($f in $failures) { Write-Host "WINDOWS-ONLY-GUARD: $f" }
     exit 1

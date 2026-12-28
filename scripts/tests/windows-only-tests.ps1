@@ -738,3 +738,28 @@ function Read-ClaudishBunGroup {
     }
     return @{ Passed = $passed; Skipped = $skipped; Failed = $failed; Group = $verdictLines; Other = @() }
 }
+
+# The bun this run uses, and the bun the repo pins: printed before the first
+# group, because a run under a bun that is not the pinned one does not
+# measure what CI measures, and the log must say which one ran. It is
+# printed here, before the guard's verdict, so a red guard carries it too.
+function Get-ClaudishBunVersionLine {
+    param([string]$Root)
+    $runtime = 'unknown'
+    try {
+        $v = & bun --version 2>$null | Select-Object -First 1
+        if ($v) { $runtime = ("$v").Trim() }
+    }
+    catch { $runtime = 'unknown' }
+    $pin = 'unknown'
+    $pinFile = Join-Path $Root '.bun-version'
+    if (Test-Path -LiteralPath $pinFile) {
+        $p = Get-Content -LiteralPath $pinFile -Raw
+        if ($p) { $pin = ("$p").Trim() }
+    }
+    $line = "bun $runtime, pin $pin"
+    if ($runtime -ne $pin) {
+        $line += " - THEY DIFFER: this run is not the pinned bun, and its verdicts are not commensurable with CI's"
+    }
+    return $line
+}

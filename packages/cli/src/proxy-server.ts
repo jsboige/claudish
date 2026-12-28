@@ -3455,6 +3455,20 @@ export async function createProxyServer(
             );
             return response;
           }
+          // #1239: the walk is paid recovery work for a client's turn, and a
+          // liveness probe is none — same rule as the departure above. Its
+          // verdict is the nominal's own answer, already marked; a step's slow
+          // ladder must not stretch the probe past the watchdog's bound a second
+          // time, and a probe must neither spend a cascade step nor add a
+          // `WALK one-shot` line to a countable marker. Zero step calls, no
+          // state written.
+          if (isLivenessProbe(c)) {
+            log(
+              `[Failover] WALK ${role} skipped — liveness probe (HTTP ${response.status} on nominal ${requestedModel}) (#1239)`,
+              true // forceConsole — operational event, countable marker
+            );
+            return response;
+          }
           // #348: the walk is a recovery attempt paid out of the client's
           // REMAINING patience — CLAUDISH_FAILOVER_WALK_BUDGET_MS (default
           // 300 s, 0 = off, read per request) keeps the nominal attempt plus

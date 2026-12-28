@@ -253,7 +253,11 @@ export class AnthropicProviderTransport implements ProviderTransport {
     for (let attempt = 0; attempt <= maxRetries; attempt++) {
       const response = await gate(fetchFn);
 
-      if (response.status === 429 && attempt < maxRetries) {
+      // #1239: a liveness probe does not climb this ladder — the first 429
+      // goes back AT ONCE (see OpenAIProviderTransport.enqueueRequest). The
+      // ladder is a wait for a busy provider; a probe's caller carries a
+      // shorter bound of its own (90 s on every seat's watchdog).
+      if (response.status === 429 && attempt < maxRetries && !opts?.livenessProbe) {
         // The read is a CLONE and it is BOUNDED (#1510): this is the HELD
         // response (#1487), so a read that waited on a body would park the
         // endpoint's slot with it.
