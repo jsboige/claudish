@@ -218,7 +218,7 @@ import {
   readClientTools,
 } from "./handlers/shared/format/openai-request-to-anthropic.js";
 import { UNHANDLED_ERROR_HEADER } from "./handlers/shared/hop-decision.js";
-import { resolveInboundKeys } from "./handlers/shared/inbound-keys.js";
+import { inboundModelPinFor, resolveInboundKeys } from "./handlers/shared/inbound-keys.js";
 // #412 — the middleware half of the keyless-exempt marker rode in with G3
 // (proxy-auth + relay); this grain wires the RESOLUTION half that refuses a
 // keyless request landing anywhere but the native passthrough.
@@ -874,6 +874,50 @@ export function resolveRoleMappedTarget(
   if (requested.includes("haiku")) return modelMap.haiku;
   if (requested.includes("fable")) return modelMap.fable;
   return undefined;
+}
+
+/**
+ * #1427 — is THIS request's model a scoped inbound key's allowlisted explicit
+ * pin?
+ *
+ * The pin is the model's own spelling: the auth middleware marked the raw
+ * Request when the scoped key's allowlist named the client's exact
+ * `provider@model` (see handlers/shared/inbound-keys.ts), and the mark carries
+ * that id. The comparison keeps the pin attached to the model it was granted
+ * for — a request whose model differs from the marked one is not pinned.
+ */
+export function isScopedPinTarget(requestedModel: string, scopedPin?: string | null): boolean {
+  return scopedPin != null && scopedPin === requestedModel;
+}
+
+/**
+ * #1427 — the ROLE of a request whose model is a scoped inbound key's
+ * allowlisted explicit pin: NONE.
+ *
+ * A role is the operator's decision about a LANE — its `modelMap` entry, its
+ * cascade, its config-arm. For a scoped key the operator's decision is the
+ * ALLOWLIST, and it names the MODEL: so nothing may read a role out of the
+ * client's id. `anthropic-payg-coursia@claude-haiku-5-5` carries the `haiku`
+ * keyword, and letting that keyword select a role put the request on the
+ * fleet's haiku lane (measured on the hub, 04/12: the scoped key
+ * `coursia-anthropic` was answered by `mmc@MiniMax-M3.1-Flash` while its own
+ * Anthropic PAYG key was never exercised).
+ *
+ * "No role" also means "no cascade": a scoped key's allowlist is the CEILING
+ * of what that consumer may reach (#400 — everything behind a subscription is
+ * unreachable by construction), so the request is served by the model it
+ * named or fails there. It writes no fleet state either (no arm, no wall, no
+ * dwell pin) — a consumer's own meter must not shape the fleet's failover.
+ *
+ * ONE definition, read by every site that derives a role (the cascade loop,
+ * the route-level bucket, the OpenAI ingress) so they cannot drift.
+ */
+export function roleOfRequest(
+  requestedModel: string,
+  scopedPin?: string | null
+): FailoverRole | null {
+  if (isScopedPinTarget(requestedModel, scopedPin)) return null;
+  return roleFromModelName(requestedModel);
 }
 
 /**
@@ -2223,11 +2267,22 @@ export async function createProxyServer(
    * role resolves to THAT target — its own nominal, `mapped: true`, exactly as
    * a modelMap entry would. Undefined for every machine-blind reader (the
    * aggregates, the lane ledger): those speak about the fleet's role and keep
-   * the fleet nominal. */
+   * the fleet nominal.
+   *
+   * #1427: a scoped inbound key's allowlisted explicit pin resolves to ITSELF —
+   * neither the role mapping, nor the `--model` default, nor a machine's
+   * override may rewrite it (all three are the operator's decisions about a
+   * ROLE, and the allowlist already decided about the MODEL). The pin is read
+   * off the request's mark (`scopedPinFor`); undefined for every other
+   * request. */
   const resolveNominalTarget = (
     requestedModel: string,
-    machine?: string | null
+    machine?: string | null,
+    scopedPin?: string | null
   ): { target: string; mapped: boolean } => {
+    if (isScopedPinTarget(requestedModel, scopedPin)) {
+      return { target: requestedModel, mapped: false };
+    }
     const slot = options.slotMap?.get(requestedModel);
     if (slot) {
       return {
@@ -2300,11 +2355,34 @@ export async function createProxyServer(
    *
    * #1490/#1916: else the bucket of the nominal THIS machine resolves to — its
    * override's when it carries one and can take it, the fleet's otherwise. */
+  /**
+   * #1427 — the explicit `provider@model` a SCOPED inbound key allowlisted for
+   * this request (the mark the auth middleware set); undefined for every other
+   * request (no scoped key, a bare name, an id the allowlist does not name
+   * exactly). Whether the id being RESOLVED is that pin is `isScopedPinTarget`'s
+   * one decision — the mark stays attached to the model it was granted for.
+   *
+   * Decided from the request alone: the auth middleware marked the raw Request
+   * at authentication time (it is the one site holding the scoped entry, the
+   * client-sent model and the allowlist verdict), and this reads the MARK. The
+   * key's name never enters the routing core — a name threaded through it
+   * would be a side channel, and the mark already carries the decision.
+   *
+   * Same shape as the #412 keyless mark: read at each site that holds the
+   * Context — the routes, the count_tokens route, `requestBucketOf` and
+   * `handleWithCascade`. On this base the resolution happens at the LOOP
+   * (`handleWithCascade` → `resolveAttempt`), so the pin is read there and
+   * carried into the attempt's options.
+   */
+  const scopedPinFor = (c: Context): string | undefined => inboundModelPinFor(c.req.raw);
+
   const requestBucketOf = async (
     c: Context,
     requestedModel: string
   ): Promise<string | undefined> => {
-    const role = roleFromModelName(requestedModel);
+    // #1427: a scoped inbound key's allowlisted explicit pin has no role,
+    // hence no bucket — the config-arm's `haiku@machine` must not reach it.
+    const role = roleOfRequest(requestedModel, scopedPinFor(c));
     if (!role || !getFailoverRule(role)) return undefined;
     // #693/#1490: a config arm on this machine (`role@machine`) keys the request
     // on `machine:<name>` — the bucket the loop and the notice builders read.
@@ -2492,7 +2570,15 @@ export async function createProxyServer(
     // whole loop into the sonnet cascade mid-request (see the #431 consumer
     // below), and every subsequent resolution must key on the TARGET role's
     // arm, buckets and bounds, not the client's original role.
-    let role = roleFromModelName(requestedModel);
+    // #1427: a scoped inbound key's allowlisted explicit pin, read off the
+    // request's mark HERE (this loop holds the Context). The pin is the
+    // model's own spelling: it applies to THIS id only.
+    const scopedPin = scopedPinFor(c);
+    // #1427: a scoped inbound key's allowlisted explicit pin has NO role — the
+    // allowlist is the operator's decision about the model, so neither the
+    // mapping nor the cascade below may rewrite it (see roleOfRequest). No
+    // role means no rule, no bucket, no cascade and no fleet state written.
+    let role = roleOfRequest(requestedModel, scopedPin);
     // #681: the role the CLIENT asked for — the notices key. `role` above is
     // re-keyed to the jump target mid-request; a served-step record filed under
     // the target role is invisible to the notice reader (it asks for the
@@ -2506,8 +2592,24 @@ export async function createProxyServer(
     const machineHeader = c.req.header("x-claudish-machine") ?? null;
     // #1916: null when this request cannot take its machine's Anthropic nominal.
     // `let`: the #681 jump re-reads it for the sonnet role.
+    //
+    // #1427: a scoped key's allowlisted explicit pin is NOT neutralised here —
+    // the machine nominal stays COMPUTED, as on main, and the pin refuses it
+    // where the target is resolved (`resolveNominalTarget`'s pin short-circuit)
+    // and where the attempt is built (the `concrete` seam below — this base's
+    // second machine-nominal site, main has only the first). Nulling it HERE
+    // would also drop the machine's override out of the admission census
+    // below, which reads `machineNominalForRequest(requestedModel,
+    // nominalMachine)`: main weighs it for a pinned request too, so the port
+    // keeps it.
     let nominalMachine = nominalMachineOf(c, requestedModel);
-    if (nominalMachine !== machineHeader) {
+    // #1427 — the marker below is a COUNTABLE one on the hub, and it says the
+    // request had no Anthropic credential and that the FLEET nominal serves.
+    // Neither is true of a scoped key's allowlisted explicit pin: the pin
+    // serves, whatever the machine's override is. The line is suppressed for
+    // a pin rather than reworded — a second marker shape would be a new
+    // countable the hub's instruments do not know.
+    if (!isScopedPinTarget(requestedModel, scopedPin) && nominalMachine !== machineHeader) {
       log(
         `[Nominal] SKIP machine nominal ${machineNominalForRequest(requestedModel, machineHeader)} for ${requestedModel}@${machineHeader} — the request has no Anthropic credential; the fleet nominal serves (#1916)`,
         true // forceConsole — operational event, countable marker
@@ -2575,7 +2677,9 @@ export async function createProxyServer(
           collectSteps(s.roleRef);
         }
       };
-      collectWindow(resolveNominalTarget(requestedModel).target);
+      // #1427: a pinned request is weighed on the window of the model it NAMED,
+      // never on the role lane's it must not reach.
+      collectWindow(resolveNominalTarget(requestedModel, undefined, scopedPin).target);
       // #1490: an override machine's path starts at its own nominal — a candidate
       // the fleet mapping does not name. Weighed like the rest (ADDED, never
       // removing: the fleet nominal on the line above stays in the census — it
@@ -2824,7 +2928,7 @@ export async function createProxyServer(
       const nominalLane =
         cascadeRoleJumped && jumpNominal
           ? jumpNominal
-          : resolveNominalTarget(requestedModel, nominalMachine).target;
+          : resolveNominalTarget(requestedModel, nominalMachine, scopedPin).target;
       // #412: the guard below (and only it) reads the UNWRAPPED resolution —
       // withRequestHooks/withAdvisor sit outside getHandlerForRequest exactly
       // because `instanceof NativeHandler` must stay visible here (same
@@ -2851,7 +2955,12 @@ export async function createProxyServer(
         stepIndex >= 0 ||
         servingFleetNominal ||
         machineNominal ||
-        (cascadeRoleJumped && jumpNominal)
+        (cascadeRoleJumped && jumpNominal) ||
+        // #1427: a scoped key's allowlisted explicit pin is the attempt's own
+        // target — the `concrete` seam (main's forceTarget) skips the slot map,
+        // the role mappings, the `--model` default and the machine override,
+        // exactly the four rewrites the allowlist's decision forbids.
+        isScopedPinTarget(requestedModel, scopedPin)
           ? { concrete: true }
           : { machine: nominalMachine };
       try {
@@ -4716,9 +4825,17 @@ export async function createProxyServer(
         return c.json(wrapAnthropicError(400, "missing required field: model"), 400);
       }
       const resolved: { nativeModel?: string; signing?: NativeSigning } = {};
-      const handler = await getHandlerForRequest(body.model, requestProbeHopOrigin(c), resolved, {
-        machine: nominalMachineOf(c, body.model),
-      });
+      // #1427: a scoped key's allowlisted explicit pin is resolved as ITSELF —
+      // the `concrete` seam, the same one the serving loop uses for it.
+      const countScopedPin = scopedPinFor(c);
+      const handler = await getHandlerForRequest(
+        body.model,
+        requestProbeHopOrigin(c),
+        resolved,
+        isScopedPinTarget(body.model, countScopedPin)
+          ? { concrete: true }
+          : { machine: nominalMachineOf(c, body.model) }
+      );
       if (resolved.nativeModel) body.model = resolved.nativeModel;
 
       // #412 — same invariant on the counting path as on the serving one, and
@@ -4730,7 +4847,11 @@ export async function createProxyServer(
       if (isKeylessExempt(c.req.raw) && !(handler instanceof NativeHandler)) {
         // #1490: machine-aware — the lane an override machine's request would
         // spend is its own nominal's.
-        const lane = resolveNominalTarget(body.model, nominalMachineOf(c, body.model)).target;
+        const lane = resolveNominalTarget(
+          body.model,
+          nominalMachineOf(c, body.model),
+          countScopedPin
+        ).target;
         logStderr(
           `[ProxyAuth] keyless request for ${body.model} resolves to a server-held credential (${lane}) — refused, zero upstream fetch (count_tokens)`
         );
@@ -5096,7 +5217,12 @@ export async function createProxyServer(
       // loop — one log per request naming attempt 0's lane (an armed role logs
       // the step's lane, not the nominal's), and a FRESH token per paid
       // attempt (#317). Inert with no CLAUDISH_FAILOVER_* env.
-      const requestRole = roleFromModelName(body.model);
+      // #1427 — a scoped inbound key's allowlisted explicit `provider@model`:
+      // served as named, and NOT a role request (no mapping, no cascade, no
+      // config-arm). The mark was set by the auth middleware; the pin is the
+      // model's own spelling, so it applies to THIS id only.
+      const scopedPin = scopedPinFor(c);
+      const requestRole = roleOfRequest(body.model, scopedPin);
       const requestBucket = await requestBucketOf(c, body.model);
       // Route. The `await`s are load-bearing: handing a promise back BEFORE it
       // settles lets a rejection escape this try/catch entirely and land in
@@ -5408,7 +5534,10 @@ export async function createProxyServer(
       // Serve through the v14 pipeline + the budget-failover cascade (same
       // loop as /v1/messages since G8; the [Request] log line and the attempt
       // token live inside the loop). Inert with no CLAUDISH_FAILOVER_* env.
-      const openaiRole = roleFromModelName(anthropicBody.model);
+      // #1427 — and the same scoped-key pin: this ingress shares the auth
+      // middleware, so a pinned request must resolve as pinned here too.
+      const openaiScopedPin = scopedPinFor(c);
+      const openaiRole = roleOfRequest(anthropicBody.model, openaiScopedPin);
       const openaiBucket = await requestBucketOf(c, anthropicBody.model);
 
       // Inject onset/recovery notices on the Anthropic-shape response BEFORE
