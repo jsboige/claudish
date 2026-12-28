@@ -13,9 +13,14 @@
  * `super` (the catalog-driven base), and the pins are re-written in v14's idiom
  * (ADD/ADD half of a #641 R3 port).
  *
- * v14-specific shape pinned here: on a catalog connection the dialect is never
- * picked by model name — `ComposedHandler` picks it from the catalog's `vendor`
- * (`moonshotai`, same shape as MiniMax). The vendor wiring is pinned below.
+ * v14-specific shape pinned here: `ComposedHandler` installs NO Kimi dialect —
+ * neither by model name nor from the catalog's `moonshotai` vendor. On a catalog
+ * connection step 5w strips `/thinking` and writes the wire's own decision after
+ * any dialect ran, so a vendor arm there could not carry this guard. The one
+ * composition that forwards the client's `thinking` as it came is the
+ * Anthropic-compatible profile, which names this dialect by PROVIDER name
+ * (`anthropicCompatDialect`). That wiring, and the wire pins, live in
+ * `providers/anthropic-compat-dialect.test.ts`.
  */
 
 import { describe, expect, it } from "bun:test";
@@ -101,7 +106,7 @@ describe("DialectManager — Kimi resolution", () => {
   });
 });
 
-describe("ComposedHandler — the catalog vendor picks the Kimi dialect (#1551, v14)", () => {
+describe("ComposedHandler — no Kimi dialect from the catalog vendor (#1551, v14)", () => {
   const transport = {
     name: "test-kimi",
     displayName: "Test Kimi",
@@ -111,10 +116,23 @@ describe("ComposedHandler — the catalog vendor picks the Kimi dialect (#1551, 
     getHeaders: () => ({}),
   } as unknown as ProviderTransport;
 
-  it("vendor moonshotai installs KimiModelDialect — never by model name", () => {
+  it("vendor moonshotai installs NO Kimi dialect — step 5w owns the reasoning field there", () => {
+    // A catalog connection always carries a wire into step 5w, which strips
+    // `/thinking` and writes the wire's own decision AFTER any dialect ran: a
+    // Kimi arm here would be inert for the guard it exists for (the wire pins
+    // are in providers/anthropic-compat-dialect.test.ts). A k3.1-pro id alone
+    // installs none either — the profile names the dialect, never the model.
     const handler = new ComposedHandler(transport, "k3.1-pro", "k3.1-pro", 8472, {
       adapter: new AnthropicAPIFormat("k3.1-pro"),
       connection: { vendor: "moonshotai" } as any,
+    });
+    expect((handler as any).resolvedDialect.getName()).toBe("DefaultAPIFormat");
+  });
+
+  it("an explicit dialect still wins — that is how the profile hands its own in", () => {
+    const handler = new ComposedHandler(transport, "k3.1-pro", "k3.1-pro", 8472, {
+      adapter: new AnthropicAPIFormat("k3.1-pro"),
+      dialect: new KimiModelDialect("k3.1-pro", "anthropic-sse"),
     });
     const dialect = (handler as any).resolvedDialect;
     expect(dialect.getName()).toBe("KimiModelDialect");

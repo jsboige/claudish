@@ -33,7 +33,6 @@ import {
   DefaultAPIFormat,
   type EffortLevel,
 } from "../adapters/base-api-format.js";
-import { KimiModelDialect } from "../adapters/kimi-model-dialect.js";
 import { MiniMaxModelDialect } from "../adapters/minimax-model-dialect.js";
 import { allowanceHintOf, getAllowanceService } from "../auth/accounts/allowance-service.js";
 import type { PlanClass, ResponseOutcome, TokenCounts } from "../auth/accounts/allowance/types.js";
@@ -876,16 +875,20 @@ export class ComposedHandler implements ModelHandler {
     // MiniMax rejects a temperature outside its range. It keys on the catalog's
     // vendor field (data), and the MiniMax dialect's reasoning fields are then
     // overwritten by the wire like any other (step 5w runs after it).
-    // Kimi (#1551, port v15): k3.1-pro refuses `thinking.type:"disabled"` with a
-    // 400 — a model constraint the catalog's `moonshotai` vendor supplies, same
-    // shape as MiniMax's. Its guard lives at the end of the Anthropic-wire hook.
+    //
+    // Kimi's k3.1-pro floor (#1551) has NO arm here, on purpose. A catalog
+    // connection always reaches step 5w with a known wire — a known one as it
+    // came, an unknown one as the API-only wire try-in-turn hands it — and that
+    // step strips `/thinking` before writing the wire's own decision, so a
+    // dialect's reasoning rewrite never reaches the upstream there. The one
+    // composition that forwards the client's `thinking` as it came is the
+    // Anthropic-compatible profile, which names the Kimi dialect itself
+    // (`anthropicCompatDialect`). Pins: anthropic-compat-dialect.test.ts.
     this.resolvedDialect =
       options.dialect ??
       (options.connection?.vendor === "minimax"
         ? new MiniMaxModelDialect(this.bareModelName, this.explicitAdapter?.getStreamFormat())
-        : options.connection?.vendor === "moonshotai"
-          ? new KimiModelDialect(this.bareModelName, this.explicitAdapter?.getStreamFormat())
-          : new DefaultAPIFormat(this.bareModelName, this.explicitAdapter?.getStreamFormat()));
+        : new DefaultAPIFormat(this.bareModelName, this.explicitAdapter?.getStreamFormat()));
 
     const resolvedModelAdapter = this.resolvedDialect;
     if (options.connection) {

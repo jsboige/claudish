@@ -24,7 +24,9 @@ import { CodexAPIFormat } from "../adapters/codex-api-format.js";
 import { DevinAPIFormat } from "../adapters/devin-api-format.js";
 import { GeminiAPIFormat } from "../adapters/gemini-api-format.js";
 import { GrokModelDialect } from "../adapters/grok-model-dialect.js";
+import { KimiModelDialect } from "../adapters/kimi-model-dialect.js";
 import { LiteLLMAPIFormat } from "../adapters/litellm-api-format.js";
+import { MiniMaxModelDialect } from "../adapters/minimax-model-dialect.js";
 import { OllamaAPIFormat } from "../adapters/ollama-api-format.js";
 import { OpenAIAPIFormat } from "../adapters/openai-api-format.js";
 import {
@@ -54,6 +56,7 @@ import { OpenAICodexTransport } from "./transport/openai-codex.js";
 import { OpenAIProviderTransport } from "./transport/openai.js";
 import { OpenCodeZenTransport } from "./transport/opencode-zen.js";
 import { PoeProvider } from "./transport/poe.js";
+import type { StreamFormat } from "./transport/types.js";
 import { VertexProviderTransport, parseVertexModel } from "./transport/vertex-oauth.js";
 import { RefusingHandler, buildWireHandler } from "./wire-handler.js";
 
@@ -321,13 +324,65 @@ export const openaiCodexProfile: ProviderProfile = {
   },
 };
 
-/** Shared profile for MiniMax, Kimi, Kimi Coding, and Z.AI (all Anthropic-compatible APIs) */
+/**
+ * The model dialect {@link anthropicCompatProfile} names for a provider, or `undefined`.
+ *
+ * By PROVIDER name, never by model name. On `main` the name-ordered factory
+ * picked `MiniMaxModelDialect` for any id matching "minimax" and
+ * `GLMModelDialect` for any "glm-" id, whatever host served it; on this branch
+ * a handler gets only the dialect it is handed. A profile serves ONE vendor's
+ * API, and two of the vendors on this profile publish a MODEL constraint that
+ * no request-side rule describes:
+ *
+ * - Kimi and Kimi Coding (#1551): `k3.1-pro` answers 400 to `thinking.type:
+ *   "disabled"` — the client's own value on the Anthropic wire.
+ * - MiniMax and MiniMax Coding (#585): M3.1-Flash answers 400/2013 to the same
+ *   value, and the API refuses a temperature outside (0, 1].
+ *
+ * This profile is the one composition that forwards the client's `thinking` as
+ * it came, so it is the one place those two constraints need a dialect. It
+ * serves a catalog provider only when `wire-handler.ts` answers
+ * `not-wire-routed`: a name the catalog does not publish on that provider, and
+ * a registry with no route profile for its route. A published connection is
+ * built THERE, on its wire, and step 5w (`shapeRequestFromWire`) strips the
+ * reasoning fields and writes the wire's own decision after any dialect ran —
+ * a reasoning rewrite never reaches the upstream on that path, the wire has
+ * the last word. Only what step 5w does not own survives there: MiniMax's
+ * temperature clamp (the vendor arm in `ComposedHandler`); Kimi's one rule is
+ * a reasoning field, so it has no arm.
+ *
+ * Z.AI, the Qwen providers and Anthropic name none: the base rule is theirs.
+ */
+export function anthropicCompatDialect(
+  providerName: string,
+  modelName: string,
+  streamFormat: StreamFormat | undefined
+): BaseModelAdapter | undefined {
+  switch (providerName) {
+    case "minimax":
+    case "minimax-coding":
+      return new MiniMaxModelDialect(modelName, streamFormat);
+    case "kimi":
+    case "kimi-coding":
+      return new KimiModelDialect(modelName, streamFormat);
+    default:
+      return undefined;
+  }
+}
+
+/** Shared profile for MiniMax, Kimi, Kimi Coding, Z.AI, Qwen and Anthropic (all Anthropic-compatible APIs) */
 export const anthropicCompatProfile: ProviderProfile = {
   createHandler(ctx) {
     const transport = new AnthropicProviderTransport(ctx.provider, ctx.apiKey);
     const adapter = new AnthropicAPIFormat(ctx.modelName, ctx.provider.name);
+    const dialect = anthropicCompatDialect(
+      ctx.provider.name,
+      ctx.modelName,
+      adapter.getStreamFormat()
+    );
     const handler = new ComposedHandler(transport, ctx.targetModel, ctx.modelName, ctx.port, {
       adapter,
+      ...(dialect ? { dialect } : {}),
       ...ctx.sharedOpts,
     });
     log(`[Proxy] Created ${ctx.provider.name} handler (composed): ${ctx.modelName}`);
