@@ -879,6 +879,15 @@ export class ComposedHandler implements ModelHandler {
     // MiniMax rejects a temperature outside its range. It keys on the catalog's
     // vendor field (data), and the MiniMax dialect's reasoning fields are then
     // overwritten by the wire like any other (step 5w runs after it).
+    //
+    // Kimi's k3.1-pro floor (#1551) has NO arm here, on purpose. A catalog
+    // connection always reaches step 5w with a known wire — a known one as it
+    // came, an unknown one as the API-only wire try-in-turn hands it — and that
+    // step strips `/thinking` before writing the wire's own decision, so a
+    // dialect's reasoning rewrite never reaches the upstream there. The one
+    // composition that forwards the client's `thinking` as it came is the
+    // Anthropic-compatible profile, which names the Kimi dialect itself
+    // (`anthropicCompatDialect`). Pins: anthropic-compat-dialect.test.ts.
     this.resolvedDialect =
       options.dialect ??
       (options.connection?.vendor === "minimax"

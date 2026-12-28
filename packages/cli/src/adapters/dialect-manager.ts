@@ -14,6 +14,7 @@ import { DeepSeekModelDialect } from "./deepseek-model-dialect.js";
 import { GeminiAPIFormat } from "./gemini-api-format.js";
 import { GLMModelDialect } from "./glm-model-dialect.js";
 import { GrokModelDialect } from "./grok-model-dialect.js";
+import { KimiModelDialect } from "./kimi-model-dialect.js";
 import { MiniMaxModelDialect } from "./minimax-model-dialect.js";
 import { QwenModelDialect } from "./qwen-model-dialect.js";
 import { XiaomiModelDialect } from "./xiaomi-model-dialect.js";
@@ -35,6 +36,7 @@ const DIALECT_FACTORIES: ReadonlyArray<(modelId: string, wire?: StreamFormat) =>
   (m, w) => new GeminiAPIFormat(m, w),
   (m, w) => new QwenModelDialect(m, w),
   (m, w) => new MiniMaxModelDialect(m, w),
+  (m, w) => new KimiModelDialect(m, w),
   (m, w) => new DeepSeekModelDialect(m, w),
   (m, w) => new GLMModelDialect(m, w),
   (m, w) => new XiaomiModelDialect(m, w),

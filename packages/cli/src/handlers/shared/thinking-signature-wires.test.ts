@@ -369,12 +369,13 @@ describe("#1208 grain 2 — a carried thinking block on the composed wires", () 
       // Guards the pins below against a vacuous pass: the census is the registry.
       const names = dialects().map((d) => d.getName());
       expect(new Set(names).size).toBe(names.length);
-      expect(names).toHaveLength(7);
+      expect(names).toHaveLength(8);
       for (const expected of [
         "GrokModelDialect",
         "GeminiAPIFormat",
         "QwenModelDialect",
         "MiniMaxModelDialect",
+        "KimiModelDialect",
         "DeepSeekModelDialect",
         "GLMModelDialect",
         "XiaomiModelDialect",
