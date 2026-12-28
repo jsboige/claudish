@@ -95,4 +95,60 @@ describe("toolReferencesAsText", () => {
     const messages = [{ role: "assistant", content: [reference("WebFetch")] }];
     expect(toolReferencesAsText(messages)).toBe(messages);
   });
+
+  // Pins carried from main's #2013, verbatim titles, on v15's wording API.
+  test("renders declared and undeclared references while preserving text and input", () => {
+    const messages: { role: string; content: { type: string; [key: string]: unknown }[] }[] = [
+      {
+        role: "user",
+        content: [
+          {
+            type: "tool_result",
+            tool_use_id: "x",
+            content: [
+              { type: "text", text: "Found tools:" },
+              { type: "tool_reference", tool_name: "CronList" },
+              { type: "tool_reference", tool_name: "Missing" },
+            ],
+          },
+        ],
+      },
+    ];
+    messages[0].content.push({
+      type: "text",
+      tool_use_id: "keep",
+      content: [{ type: "text", text: "after" }],
+    });
+    const before = JSON.stringify(messages);
+    const result = toolReferencesAsText(messages, { isDeclared: (name) => name === "CronList" });
+    expect(result[0].content[0].content).toEqual([
+      { type: "text", text: "Found tools:" },
+      { type: "text", text: "Loaded: CronList. It is in your tool list now." },
+      { type: "text", text: "Not loaded: Missing. It is not in your tool list." },
+    ]);
+    expect(result[0].content[1]).toBe(messages[0].content[1]);
+    expect(JSON.stringify(messages)).toBe(before);
+  });
+
+  test("preserves plain message and tool-result content", () => {
+    const plain = { role: "user", content: "hello" };
+    const result = { role: "user", content: [{ type: "tool_result", content: "plain" }] };
+    expect(toolReferencesAsText([plain], {})[0]).toBe(plain);
+    expect(toolReferencesAsText([result], {})[0].content[0]).toBe(result.content[0]);
+  });
+
+  test("leaves non-user messages alone and drops nameless references", () => {
+    const assistant = { role: "assistant", content: [{ type: "tool_reference", tool_name: "X" }] };
+    const user = {
+      role: "user",
+      content: [
+        {
+          type: "tool_result",
+          content: [{ type: "tool_reference" }, { type: "tool_reference", tool_name: "" }],
+        },
+      ],
+    };
+    expect(toolReferencesAsText([assistant], {})[0]).toBe(assistant);
+    expect(contentOf(toolReferencesAsText([user], {}))).toEqual([]);
+  });
 });
