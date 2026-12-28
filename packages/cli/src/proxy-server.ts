@@ -37,6 +37,7 @@ import {
   extractSessionKey,
   getArmGraceMs,
   getFailoverRule,
+  holdBusyStep,
   initFailover,
   isFailoverActive,
   isQuotaExhaustion,
@@ -3369,6 +3370,10 @@ export async function createProxyServer(
                 `(${serveModel}) — advancing to next step, no failure mark (endpoint token budget #654)`,
               true // forceConsole — operational event (#431/#654)
             );
+            // #2080: a busy step is left for a short hold, not for a dwell. This
+            // site is the #654 token-budget refusal; the generic skip site
+            // below carries the concurrency-cap and 1302 refusals.
+            if (role != null) holdBusyStep(role, sessionKey, stepIndex);
             skippedSteps.add(stepIndex);
             continue;
           }
@@ -4396,6 +4401,8 @@ export async function createProxyServer(
             }
             // #1998: a media skip is about the request's images alone.
             if (skip.reason === "media") mediaSkips.add(stepIndex);
+            // #2080: a busy step is left for a short hold, not for a dwell.
+            if (skip.reason === "busy") holdBusyStep(role, sessionKey, stepIndex);
             skippedSteps.add(stepIndex);
             // Main's label (#641 R3c): the fourth skip site rejoins the
             // `[Failover] SKIP <role>[<step>] reason=…` family its three

@@ -42,15 +42,24 @@
  *    this base does not have: the loop resolves once per attempt here.)
  *  - k5: widen the guard to every skip class (inside
  *    resolveFailoverTargetForSession: `skipSteps` in place of `mediaSkips` in
- *    the three guard spots) ⇒ 4 red: K29 (a busy skip stops pinning), the
- *    seam's non-media control, its "mixed, pinned on the step that refused
- *    the context", and a #1826 pin (a context skip stops re-pinning). k5b —
- *    widening ONLY at the loop's call site (pass `skippedSteps` as the
- *    seventh argument) ⇒ K29 alone red.
+ *    the three guard spots) ⇒ 3 red: the seam's non-media control, its "mixed,
+ *    pinned on the step that refused the context", and a #1826 pin (a context
+ *    skip stops re-pinning). k5b — widening ONLY at the loop's call site
+ *    (pass `skippedSteps` as the seventh argument) ⇒ the context control red.
+ *    (K29 pinned the busy class here until #2080 gave it its own hold: the
+ *    mutation b3 below, drop `holdBusyStep` at the skip site ⇒ K29 red.)
  *  - k6: `mediaSkips.clear()` dropped at the #681 ROLE-JUMP ⇒ K30 red.
  *  - k7 (seam level): the per-request WeakSet dropped ⇒ the seam's marker pin
  *    red (a second resolution of the same walk repeats the line; on this base
  *    the loop resolves once per attempt, so the seam is where k7 shows).
+ *  - b3 (#2080): drop the `holdBusyStep(role, sessionKey, stepIndex)` call at
+ *    the skip site ⇒ K29 red (the busy skip pins the successor again and the
+ *    session never comes back to the freed step).
+ *
+ * v15 port of #2080: main's K29 (the same title, rewritten) is ported here —
+ * a busy skip now leaves the step for `CLAUDISH_FAILOVER_BUSY_HOLD_MS` and
+ * pins nothing at the successor. Main's file also carries K1–K26, which this
+ * base never had; the harness below is the one this file already owns.
  */
 
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
@@ -428,9 +437,12 @@ describe("#1998 — a media step-skip touches no dwell pin", () => {
     ).toBe(0);
   }, 30_000);
 
-  test("K29 (control): a BUSY skip still re-pins the session on the successor — its next request does not re-pay the wait", async () => {
+  test("K29 (#2080): a BUSY skip pins nothing — the session leaves the step for the hold without re-paying the wait, then comes back", async () => {
     await spin();
-    resetCascade(cascadeEnv("b0-ep@fake-b0>b1-ep@fake-b1"));
+    resetCascade({
+      ...cascadeEnv("b0-ep@fake-b0>b1-ep@fake-b1"),
+      CLAUDISH_FAILOVER_BUSY_HOLD_MS: "1500",
+    });
     process.env.CLAUDISH_FAILOVER_STEP_BUSY_WAIT_MS = "100";
     upstreamAnswer.nm = () => quotaWall402();
     // Call #0 holds b0's single slot until released; later calls answer ok.
@@ -452,8 +464,11 @@ describe("#1998 — a media step-skip touches no dwell pin", () => {
     expect(
       markerLog.filter((l) => l.includes("[Failover] SKIP sonnet[0] reason=busy")).length
     ).toBe(1);
-    // #431's rule, unchanged for a busy skip: the pin moved to the successor.
-    expect(getSessionDwellPinForTests("sonnet", "sess-busy-1998")?.stepIndex).toBe(1); // RED under k5: null
+    // The successor holds no pin: the session's own one stayed on step 0.
+    expect(getSessionDwellPinForTests("sonnet", "sess-busy-1998")?.stepIndex).toBe(0); // RED under b1/b3: 1
+    expect(
+      markerLog.filter((l) => l.includes("busy hold — step 0") && l.includes("(#2080)")).length
+    ).toBe(1);
     expect(noPinMarkers("sonnet")).toBe(0);
 
     // The slot is STILL held: the same session's next request is served by the
@@ -462,11 +477,16 @@ describe("#1998 — a media step-skip touches no dwell pin", () => {
     expect(await responseText(r3)).toContain("ok-from-b1");
     expect(
       markerLog.filter((l) => l.includes("[Failover] SKIP sonnet[0] reason=busy")).length
-    ).toBe(1); // RED under k5: 2
+    ).toBe(1); // RED without the hold: 2
     expect(calls.b1).toBe(2);
 
+    // The slot is free again; the hold lapses; the session is back on step 0.
     holderResolve?.(okSse("ok-from-b0", "fake-b0"));
-    await r1p;
+    await responseText(await r1p);
+    await new Promise((r) => setTimeout(r, 1600));
+    const r4 = await postMessage({ session: "sess-busy-1998" });
+    expect(await responseText(r4)).toContain("ok-from-b0"); // RED under b1/b3: ok-from-b1
+    expect(calls.b1).toBe(2);
   }, 30_000);
 
   test("K30: a #681 ROLE-JUMP clears the origin role's media indexes — the sonnet pin at a colliding index holds and renews", async () => {
