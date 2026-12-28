@@ -186,10 +186,35 @@ export interface ProviderTransport {
    * serves overlapping requests, so a transport that keeps per-request state
    * (a retry body, the id it sent) looks it up by this value, never by "the
    * last transform" or "the last serialize".
+   *
+   * `opts.admissionSignal` (#1635): the CLIENT's abort signal at the ADMISSION
+   * — every one of them, the first and each of the ladder's re-admissions —
+   * so a capped transport's FIFO never holds a waiter whose client is gone:
+   * such a waiter is spliced out and rejects with a MARKED AbortError
+   * (`isClientGoneError`) without taking a slot. A signal that is ALREADY
+   * aborted at an admission is refused on a FREE slot the same way: the 429
+   * ladder sleeps OUTSIDE the slot, so the retry of a client that left during
+   * that sleep must be refused, not run.
+   *
+   * It is a SEPARATE option from `opts.signal`, and the separation is the
+   * point. `opts.signal` is this attempt's own signal — the deadline clamp,
+   * the internal call's deadline and, for a non-streaming request, the
+   * client's departure — and it governs the FETCH and the ladder's backoff
+   * sleep. `opts.admissionSignal` is the client's signal alone, bound for
+   * `stream:true` too: #1209 deliberately keeps the streaming fetch free of a
+   * client signal, and the measured dead population (hub po-2025, 10/12
+   * 04:10Z-04:50Z, glm-5.4) was 45 dead requests, every one `stream:true`, 0
+   * `stream:false`. The admission needs the wider scope; the fetch keeps
+   * #1209's.
    */
   enqueueRequest?(
     fetchFn: () => Promise<Response>,
-    opts?: { signal?: AbortSignal; busyWaitMs?: number; request?: unknown }
+    opts?: {
+      signal?: AbortSignal;
+      busyWaitMs?: number;
+      request?: unknown;
+      admissionSignal?: AbortSignal;
+    }
   ): Promise<Response>;
 
   /**

@@ -11,6 +11,7 @@ import {
   ConcurrencyLimiter,
   describeConcurrencyCap,
   holdSlotForResponseBody,
+  isClientGoneError,
   releaseHeldSlot,
   slotHoldDisabled,
 } from "../../handlers/shared/concurrency-limiter.js";
@@ -159,7 +160,7 @@ export class OpenAIProviderTransport implements ProviderTransport {
    */
   async enqueueRequest(
     fetchFn: () => Promise<Response>,
-    opts?: { signal?: AbortSignal; busyWaitMs?: number }
+    opts?: { signal?: AbortSignal; busyWaitMs?: number; admissionSignal?: AbortSignal }
   ): Promise<Response> {
     // opts.busyWaitMs (#431 AC3): a bounded wait for a socket on a CASCADE STEP
     // attempt. On expiry ConcurrencyLimiter rejects with StepBusyError and
@@ -181,7 +182,13 @@ export class OpenAIProviderTransport implements ProviderTransport {
       // The body now carries the release: it frees the slot on its last read,
       // a read error or a cancel, and this ladder releases by name any response
       // it decides not to read.
-      const release = await this.limiter.acquire(budget);
+      //
+      // #1635 — the CLIENT's signal rides the slot WAIT (`opts.admissionSignal`,
+      // not `opts.signal`: the latter is this attempt's own signal and is
+      // undefined for a streaming request). A waiter whose client left is
+      // spliced out of the FIFO instead of being served a corpse slot when
+      // its turn comes: no slot, no upstream call.
+      const release = await this.limiter.acquire(budget, opts?.admissionSignal);
       let response: Response;
       try {
         response = await fn();
@@ -257,6 +264,14 @@ export class OpenAIProviderTransport implements ProviderTransport {
 
         return response;
       } catch (fetchError: any) {
+        // #1635 — a splice is not a fetch failure. A waiter whose client left
+        // is rejected by the limiter with a MARKED AbortError, no upstream
+        // call made; re-labelling it as a 30 s timeout would write a false
+        // `Request timed out after 30s` line per departed client — in the log
+        // the #1635 post-deploy measurement of the dead share is read from.
+        // The marker is exact: a fetch the client's own signal cancelled still
+        // takes the re-label below, which #1209 pins by name.
+        if (isClientGoneError(fetchError)) throw fetchError;
         // The caller's own deadline, not this transport's 30 s timeout: the
         // abort is rethrown unchanged, so it is never reported as a timeout.
         if (opts?.signal?.aborted) throw fetchError;
