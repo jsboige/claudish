@@ -17,11 +17,12 @@
  * Mutation proofs (each run against this file, 28/12, restore verified by
  * sha256):
  *  - m1: put 4096 back as the ingress default ⇒ 8 fail / 1 pass — R1, R2, R3,
- *    R5, R6, R7, R8, R9 red with 4096 on the wire (R9: 8001); R4 stays green,
- *    a client cap is not the ingress's to touch.
+ *    R5, R6, R7, R8, R9 red with 4096 on the wire (R9 red on its `low` rung,
+ *    8001 on the wire); R4 stays green, a client cap is not the ingress's to
+ *    touch.
  *  - m2: remove the #431 `maxOutputTokens` clamp (composed-handler step 4) ⇒
- *    R2 red (32000 on the wire) and R4's declared-limit line red (64000).
- *  - m3: remove the #441 `contextLimit` clamp ⇒ R3 red (32000 on the wire).
+ *    R2 red (16384 on the wire) and R4's declared-limit line red (64000).
+ *  - m3: remove the #441 `contextLimit` clamp ⇒ R3 red (16384 on the wire).
  */
 
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
@@ -310,11 +311,11 @@ const capOf = (body: Record<string, any>): number | undefined =>
   body.max_tokens ?? body.max_completion_tokens;
 
 describe("#2069 — a /v1/chat/completions request that sends no cap: the number that leaves", () => {
-  test("R1: nothing bounds the request — 32000 leaves for the provider, not 4096", async () => {
+  test("R1: nothing bounds the request — 16384 leaves for the provider, not 4096", async () => {
     await up();
     const { url, body } = await wireFor({ model: MODEL });
     expect(url).toBe(`${ENGINE_BASE}/vllm/v1/chat/completions`);
-    expect(capOf(body)).toBe(32_000);
+    expect(capOf(body)).toBe(16_384);
     expect(body.max_completion_tokens).toBeUndefined();
   }, 30_000);
 
@@ -338,20 +339,20 @@ describe("#2069 — a /v1/chat/completions request that sends no cap: the number
     const shipped = capOf(body);
     expect(shipped).toBeGreaterThan(7_500);
     expect(shipped).toBeLessThanOrEqual(8_400);
-    expect(shipped).toBeLessThan(32_000); // actually clamped, from the new default
+    expect(shipped).toBeLessThan(16_384); // actually clamped, from the new default
 
     // Same endpoint, a short prompt: the whole default fits — nothing to clamp.
     const short = await wireFor({ model: WINDOWED });
-    expect(capOf(short.body)).toBe(32_000);
+    expect(capOf(short.body)).toBe(16_384);
 
     // An endpoint that declares NO window ships the default verbatim (#441 is
     // inert when absent): the long prompt is the caller's — and the engine's —
-    // to judge, exactly as a client-sent 32000 always was.
+    // to judge, exactly as a client-sent 16384 always was.
     const unbounded = await wireFor({
       model: MODEL,
       messages: [{ role: "user", content: longPrompt }],
     });
-    expect(capOf(unbounded.body)).toBe(32_000);
+    expect(capOf(unbounded.body)).toBe(16_384);
   }, 30_000);
 
   test("R4: a client cap is never touched — and an endpoint's declared limit still bounds it (#431)", async () => {
@@ -370,14 +371,14 @@ describe("#2069 — a /v1/chat/completions request that sends no cap: the number
     await up();
     const { url, body } = await wireFor({ model: ANTHROPIC_WIRE });
     expect(url).toBe(`${ENGINE_BASE}/anth/v1/messages`);
-    expect(body.max_tokens).toBe(32_000);
+    expect(body.max_tokens).toBe(16_384);
   }, 30_000);
 
   test("R6: streamed and not streamed — the same number", async () => {
     await up();
     for (const stream of [true, false]) {
       const { body } = await wireFor({ model: MODEL, stream });
-      expect(capOf(body)).toBe(32_000);
+      expect(capOf(body)).toBe(16_384);
     }
   }, 30_000);
 
@@ -387,7 +388,7 @@ describe("#2069 — a /v1/chat/completions request that sends no cap: the number
     expect(capOf((await wireFor({ model: MODEL })).body)).toBe(4_096);
     expect(capOf((await wireFor({ model: CAPPED })).body)).toBe(4_096);
     process.env.CLAUDISH_OPENAI_INGRESS_MAX_TOKENS = "";
-    expect(capOf((await wireFor({ model: MODEL })).body)).toBe(32_000);
+    expect(capOf((await wireFor({ model: MODEL })).body)).toBe(16_384);
   }, 30_000);
 
   test("R8: the native Anthropic lane carries the same number — no clamp stands behind it", async () => {
@@ -395,17 +396,17 @@ describe("#2069 — a /v1/chat/completions request that sends no cap: the number
     for (const stream of [true, false]) {
       const { url, body } = await wireFor({ model: "claude-sonnet-5", stream }, NATIVE_AUTH);
       expect(url).toBe(NATIVE_MESSAGES_URL);
-      expect(body.max_tokens).toBe(32_000);
+      expect(body.max_tokens).toBe(16_384);
     }
   }, 30_000);
 
-  test("R9: the #435 effort mapping beside the new number — 'high' still raises the cap by one", async () => {
+  test("R9: the #435 effort mapping beside the new number — 'high' raises the cap by one, 'low' leaves it", async () => {
     await up();
     const high = await wireFor({ model: "claude-sonnet-5", reasoning_effort: "high" }, NATIVE_AUTH);
     expect(high.body.max_tokens).toBe(32_001);
     expect(high.body.thinking).toEqual({ type: "enabled", budget_tokens: 32_000 });
     const low = await wireFor({ model: "claude-sonnet-5", reasoning_effort: "low" }, NATIVE_AUTH);
-    expect(low.body.max_tokens).toBe(32_000);
+    expect(low.body.max_tokens).toBe(16_384);
     expect(low.body.thinking).toEqual({ type: "enabled", budget_tokens: 8_000 });
   }, 30_000);
 });

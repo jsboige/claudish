@@ -305,8 +305,12 @@ export function readClientResponseFormat(openai: {
  * answers of one bot (3.5 %) ending on `stop_reason: max_tokens` in the hub
  * ledger, 24/12 → 28/12 12:20Z (the issue's measure, not this module's).
  *
- * 32 000 is a CEILING, not a purchase: a model stops at its own answer. A cap
+ * 16 384 is a CEILING, not a purchase: a model stops at its own answer. A cap
  * the client sent is never touched — the two branches that read it come first.
+ * The issue named 32 000 as the order of magnitude (Claude Code's default);
+ * 16 384 is the value the Hermes bot's side answered "suits when the model has
+ * no known limit" (relayed by the coordinator, 28/12 15:51Z) — 4× the 4096 it
+ * replaces, and the knob below puts any other number back.
  *
  * What bounds it downstream, and what does not:
  *  - `ComposedHandler` (step 4) clamps `max_tokens` on every wire it serves,
@@ -320,7 +324,7 @@ export function readClientResponseFormat(openai: {
  *    here to consult. The limit the proxy KNOWS is the one its operator
  *    declared on the endpoint.
  */
-export const OPENAI_INGRESS_DEFAULT_MAX_TOKENS = 32_000;
+export const OPENAI_INGRESS_DEFAULT_MAX_TOKENS = 16_384;
 
 /**
  * #2069 — the ingress default for THIS request: the knob when it names a
@@ -485,7 +489,7 @@ export function convertOpenAIRequestToAnthropic(openai: any): any {
   //    the round trip is stable).
   //  - The enabled block always carries a budget ≥ 1024 and < max_tokens: the
   //    native Anthropic lane requires budget_tokens ≥ 1024, Qwen requires
-  //    budget < max_tokens, and the ingress default is 32000 (#2069) unless
+  //    budget < max_tokens, and the ingress default is 16384 (#2069) unless
   //    the operator names another number. When there is no room for a legal
   //    block (tiny max_tokens), the mapping is
   //    skipped entirely — a logged-none no-op beats an invalid body or silently
@@ -515,9 +519,11 @@ export function convertOpenAIRequestToAnthropic(openai: any): any {
         // The ceiling is OUR placeholder, not the client's — clamping an
         // explicit "high" (32000) to 4095 would invert the ask downstream
         // (o1/o3 remap 4095 back to "minimal"). Raise the placeholder to fit.
-        // At the #2069 default (32000) only "high" (32000) still needs it, by
-        // one; at a smaller knob, every rung whose budget is ≥ the knob does
-        // (at 4096: low/medium/high → 8001/24001/32001; minimal, 2000, stays).
+        // At the #2069 default (16384) "minimal" (2000) and "low" (8000) fit
+        // under the ceiling untouched; "medium" (24000) and "high" (32000)
+        // raise it, to 24001 / 32001. At a smaller knob every rung whose
+        // budget is ≥ the knob raises it (at 4096: low/medium/high →
+        // 8001/24001/32001; minimal, 2000, stays).
         if (budget >= out.max_tokens) out.max_tokens = budget + 1;
       } else {
         // A CLIENT-sent max_tokens is their ceiling: clamp into it (Qwen
