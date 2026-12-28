@@ -184,7 +184,7 @@ import {
   resolveUsageLimitResetAt,
 } from "./shared/codex-usage-limit.js";
 import { sseResponseToJson } from "./shared/collect-sse-message.js";
-import { isClientGoneError, StepBusyError } from "./shared/concurrency-limiter.js";
+import { StepBusyError, isClientGoneError } from "./shared/concurrency-limiter.js";
 import type { ConnectionErrorKind } from "./shared/connection-error.js";
 import {
   buildConnectionErrorMessage,

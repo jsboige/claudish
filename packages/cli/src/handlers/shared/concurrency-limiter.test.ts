@@ -272,13 +272,22 @@ describe("ConcurrencyLimiter client-gone waiters (#1635)", () => {
     const limiter = new ConcurrencyLimiter(1, "client-gone");
     let releaseHolder!: () => void;
     const holder = limiter.run(
-      () => new Promise<void>((r) => { releaseHolder = r; })
+      () =>
+        new Promise<void>((r) => {
+          releaseHolder = r;
+        })
     );
     await new Promise((r) => setTimeout(r, 5));
 
     const controller = new AbortController();
     let waiterRan = false;
-    const waiter = limiter.run(async () => { waiterRan = true; }, undefined, controller.signal);
+    const waiter = limiter.run(
+      async () => {
+        waiterRan = true;
+      },
+      undefined,
+      controller.signal
+    );
     await new Promise((r) => setTimeout(r, 5));
     expect(limiter.queuedCount).toBe(1); // it WAS queued
 
@@ -286,14 +295,16 @@ describe("ConcurrencyLimiter client-gone waiters (#1635)", () => {
     const outcome = await settleWithin(waiter, 1000);
     expect(outcome).toEqual({ status: "rejected", reason: expect.any(Error) });
     expect((outcome as { status: "rejected"; reason: Error }).reason.name).toBe("AbortError");
-    expect(waiterRan).toBe(false);          // its task never ran
-    expect(limiter.queuedCount).toBe(0);    // its resolver is gone from the FIFO
+    expect(waiterRan).toBe(false); // its task never ran
+    expect(limiter.queuedCount).toBe(0); // its resolver is gone from the FIFO
 
     // The freed slot still serves the NEXT waiter, and no slot leaked.
     releaseHolder();
     await holder;
     let nextRan = false;
-    await limiter.run(async () => { nextRan = true; });
+    await limiter.run(async () => {
+      nextRan = true;
+    });
     expect(nextRan).toBe(true);
     expect(limiter.activeCount).toBe(0);
     expect(limiter.queuedCount).toBe(0);
@@ -303,7 +314,10 @@ describe("ConcurrencyLimiter client-gone waiters (#1635)", () => {
     const limiter = new ConcurrencyLimiter(1, "already-gone");
     let releaseHolder!: () => void;
     const holder = limiter.run(
-      () => new Promise<void>((r) => { releaseHolder = r; })
+      () =>
+        new Promise<void>((r) => {
+          releaseHolder = r;
+        })
     );
     await new Promise((r) => setTimeout(r, 5));
 
@@ -394,12 +408,17 @@ describe("ConcurrencyLimiter client-gone waiters (#1635)", () => {
     const limiter = new ConcurrencyLimiter(1, "no-signal");
     let releaseHolder!: () => void;
     const holder = limiter.run(
-      () => new Promise<void>((r) => { releaseHolder = r; })
+      () =>
+        new Promise<void>((r) => {
+          releaseHolder = r;
+        })
     );
     await new Promise((r) => setTimeout(r, 5));
 
     let ran = false;
-    const waiter = limiter.run(async () => { ran = true; }); // no signal — legacy caller
+    const waiter = limiter.run(async () => {
+      ran = true;
+    }); // no signal — legacy caller
     await new Promise((r) => setTimeout(r, 30));
     expect(ran).toBe(false); // still queued, no silent timeout, no silent abort
     releaseHolder();
@@ -412,13 +431,22 @@ describe("ConcurrencyLimiter client-gone waiters (#1635)", () => {
     const limiter = new ConcurrencyLimiter(1, "abort-race");
     let releaseHolder!: () => void;
     const holder = limiter.run(
-      () => new Promise<void>((r) => { releaseHolder = r; })
+      () =>
+        new Promise<void>((r) => {
+          releaseHolder = r;
+        })
     );
     await new Promise((r) => setTimeout(r, 5));
 
     const controller = new AbortController();
     let ran = false;
-    const waiter = limiter.run(async () => { ran = true; }, undefined, controller.signal);
+    const waiter = limiter.run(
+      async () => {
+        ran = true;
+      },
+      undefined,
+      controller.signal
+    );
     await new Promise((r) => setTimeout(r, 5));
 
     // The race window — the abort settling the outcome WHILE the release
@@ -501,7 +529,9 @@ describe("ConcurrencyLimiter client-gone waiters (#1635)", () => {
       const client = countingSignal();
       const outcome = await settleWithin(limiter.acquire(15, client.signal), 1000);
       expect(outcome.status).toBe("rejected");
-      expect((outcome as { status: "rejected"; reason: Error }).reason).toBeInstanceOf(StepBusyError);
+      expect((outcome as { status: "rejected"; reason: Error }).reason).toBeInstanceOf(
+        StepBusyError
+      );
       expect(client.counts()).toEqual({ added: 1, removed: 1 });
       expect(limiter.queuedCount).toBe(0);
       holder();

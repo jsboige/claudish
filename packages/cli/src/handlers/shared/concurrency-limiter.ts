@@ -100,11 +100,7 @@ export class ConcurrencyLimiter {
    * promise decrements `active` for a waiter that will never increment it,
    * permanently leaking the slot it meant to hand over.
    */
-  async run<T>(
-    task: () => Promise<T>,
-    waitBudgetMs?: number,
-    signal?: AbortSignal
-  ): Promise<T> {
+  async run<T>(task: () => Promise<T>, waitBudgetMs?: number, signal?: AbortSignal): Promise<T> {
     const release = await this.acquire(waitBudgetMs, signal);
     try {
       return await task();

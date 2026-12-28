@@ -631,9 +631,9 @@ describe("AnthropicProviderTransport client-gone waiters (#1635)", () => {
     // by name.
     const outcome = await settleWithin(b, 6000);
     expect(outcome.status).toBe("rejected");
-    expect(
-      isClientGoneError((outcome as { status: "rejected"; reason: unknown }).reason)
-    ).toBe(true);
+    expect(isClientGoneError((outcome as { status: "rejected"; reason: unknown }).reason)).toBe(
+      true
+    );
     expect(bFetches).toBe(1); // the retry was never issued
   }, 10000);
 

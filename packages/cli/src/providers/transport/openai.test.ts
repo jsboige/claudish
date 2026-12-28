@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { isClientGoneError, StepBusyError } from "../../handlers/shared/concurrency-limiter.js";
+import { StepBusyError, isClientGoneError } from "../../handlers/shared/concurrency-limiter.js";
 import type { RemoteProvider } from "../../handlers/shared/remote-provider-types.js";
 import { settleWithin } from "../../test-support/settle-within.js";
 import { OpenAIProviderTransport } from "./openai.js";
@@ -711,9 +711,9 @@ describe("OpenAIProviderTransport client-gone waiters (#1635)", () => {
     // `settleWithin`, never a bare await: the red is this line, by name.
     const outcome = await settleWithin(b, 6000);
     expect(outcome.status).toBe("rejected");
-    expect(
-      isClientGoneError((outcome as { status: "rejected"; reason: unknown }).reason)
-    ).toBe(true);
+    expect(isClientGoneError((outcome as { status: "rejected"; reason: unknown }).reason)).toBe(
+      true
+    );
     expect(bFetches).toBe(1); // the retry was never issued
   }, 10000);
 
