@@ -375,6 +375,12 @@ already answered. `K15` case 5 was moved into that band.
 
 ## Exact counting at the wall (#674)
 
+> **Status on `replatform/v15`:** the transport half is not wired here yet. This section
+> describes `main`, where #674 is in service; on v15 nothing calls the probe — no
+> `ProviderTransport.countPromptTokens`, no `tokenizeUrl` on the OpenAI transport, and
+> `context-overflow.ts` still records the band as "not ported here". The module
+> (`exact-count.ts`) and its unit pins are there; the landing is #674 + #1347.
+
 Measured 2026-10-25, from inside the hub container against the shipping vLLM (`swift-1.5-27b`,
 window 262 144): `POST {root}/tokenize` → `200 {"count":…, "max_model_len": 262144}`. The
 `{model, messages}` shape is accepted and the chat template is applied **server-side** — `hello
