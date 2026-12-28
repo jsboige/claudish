@@ -1460,7 +1460,6 @@ its line), `fork/server/relay.test.ts` (the marked 529's single line, its
 unmarked control, the header crossing untouched), and
 `scripts/tests/claudish-watchdog-probe-verdicts.Tests.ps1` (the header, the
 marked-5xx verdict, the foreign value, the 402/429/529 verdicts unchanged).
->>>>>>> 197e6f9da (fix(probe): a liveness probe forgoes the 429 ladder and the recovery walk — port of #1239 to v15 (#1500))
 
 ## Out of scope on purpose
 
