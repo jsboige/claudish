@@ -500,7 +500,12 @@ def build_ledger_pair(d):
     (i) rows with cwd_tail present (one session, four requests — three trail
     the first so the join must never need to read them); (ii) a null cwd_tail
     resolved by the one-capture join; (iii) a null cwd_tail whose capture
-    states no workspace -> `?`."""
+    states no workspace -> `?`.
+
+    Every row carries the `req_n` of ITS OWN capture: the ledger's request
+    number IS the second number of `req-<pid>-<n>-<ts>-<src>.json`
+    (`logRequest` stamps the number and `ts_req` in the same call), and the
+    workspace lookup (#2060) finds a row's capture by that number."""
     # coverage line — before the window, so not a row, but it is the ledger's
     # first line (window start 21:00Z is after it)
     ledger = [ledger_row("2026-10-04T20:50:00.000Z", cwd_tail="coursia",
@@ -520,7 +525,8 @@ def build_ledger_pair(d):
                    cread=cread, ccre=ccre)
         ledger.append(ledger_row(f"2026-10-04T{ts_colon}.000Z", cwd_tail="claudish",
                                  session8="abcdefab", subagent=True, workload="cron",
-                                 inp=inp, out=out, cread=cread, ccre=ccre))
+                                 inp=inp, out=out, cread=cread, ccre=ccre,
+                                 req_n=reqn))
     # (ii) — cwd_tail null; the capture is large (the tail read loses the
     # workspace marker), so the one-capture join takes its full capped read
     fname, body = real_req(1, 8, "2026-10-04T21-10-00-000Z",
@@ -531,7 +537,8 @@ def build_ledger_pair(d):
         f.write(body)
     write_resp(d, 1, 8, "2026-10-04T21-10-02-000Z", out=9, inp=20)
     ledger.append(ledger_row("2026-10-04T21:10:00.000Z", cwd_tail=None,
-                             session8="12345678", subagent=False, inp=20, out=9))
+                             session8="12345678", subagent=False, inp=20, out=9,
+                             req_n=8))
     # (iii) — cwd_tail null and the capture states no workspace
     fname, body = real_req(1, 9, "2026-10-04T21-15-00-000Z", None,
                            uid_with("deadbeefcafe"), workdir=None)
@@ -539,15 +546,17 @@ def build_ledger_pair(d):
         f.write(body)
     write_resp(d, 1, 9, "2026-10-04T21-15-02-000Z", out=2, inp=3)
     ledger.append(ledger_row("2026-10-04T21:15:00.000Z", cwd_tail=None,
-                             session8="deadbeef", subagent=None, inp=3, out=2))
+                             session8="deadbeef", subagent=None, inp=3, out=2,
+                             req_n=9))
     write_ledger(d, ledger)
 
 
 def test_ledger_reads_the_same_sums_as_the_captures():
     with tempfile.TemporaryDirectory() as d:
         build_ledger_pair(d)
-        # count the capture reads the ledger path makes: tail scans + ONE full
-        # read per unresolved session; never a resp-*.sse
+        # count the capture reads the ledger path makes: ONE capped read per
+        # capture the workspace lookup opens (one per unresolved session);
+        # never a resp-*.sse
         calls = []
         real_read = lc.read_capped
 
@@ -600,6 +609,167 @@ def test_ledger_reads_the_same_sums_as_the_captures():
         md = lc.to_markdown(per_l, WINDOW_HOURS, unatt_l, st_l)
         check("ledger: the digest names its source", "source: **usage ledger**" in md, md)
         check("ledger: the digest states the unresolved count", "the `?` bucket" in md, md)
+        check("ledger: the digest states the workspace lookup and its opens",
+              "workspace lookup — sessions asked: **2**" in md
+              and "captures opened: **2**" in md, md)
+
+
+def write_capture(d, pid, reqn, ts, session, workdir, pad=""):
+    """One req-* capture of the given session, in the real shape."""
+    fname, body = real_req(pid, reqn, ts, {"cc_version": "2.1.288.b4b"},
+                           uid_with(session), pad=pad, workdir=workdir)
+    with open(os.path.join(d, fname), "w", encoding="utf-8") as f:
+        f.write(body)
+    return fname
+
+
+def test_workspace_lookup_opens_only_the_row_s_capture():
+    """#2060 — the correction the coordinator asked for on #2060: a row's
+    capture is found BY ITS REQUEST NUMBER, not by walking the window's
+    captures.
+
+    The corpus is the shape that made the walk untenable: forty captures of
+    OTHER sessions in the window, and the row that opens the test points at
+    the LAST of them. The walk opened captures for 879 s without finishing on
+    the hub's 6 h window (21 573 req-* for 6 sessions); the lookup opens ONE
+    file for that row.
+
+    Second case: two captures carry the same number (two processes). The
+    nearest in time is tried first; a capture naming ANOTHER session is
+    REFUSED, never attributed to the session asked for.
+
+    Four more sessions bound the lookup, each through its own captures:
+      * `abcd1234` — a capture LARGER than the head: the workspace is read in
+        the head, the session in the tail (both ends are needed);
+      * `cccccccc` — the only capture of its number is 80 min away: outside
+        the tolerance, the row stays `?`;
+      * `dddddddd` — the FIRST capture names it but states no workspace: the
+        session stays `?` (one capture per session decides, the walk's rule
+        kept), the second row is not read;
+      * `bbbbbbbb` — four rows, a capture on the fourth only: three rows are
+        tried at most, the session stays `?`;
+    and a capture of ANOTHER number sits 5 s from the first row: never a
+    candidate (the number, not the nearness, names the capture)."""
+    for case in ("nearest", "refused"):
+        with tempfile.TemporaryDirectory() as d:
+            # forty captures of other sessions, inside the window (21:05..21:44)
+            for k in range(40):
+                write_capture(d, 1, 20 + k, f"2026-10-04T21-{5 + k:02d}-00-000Z",
+                              f"other{k:02d}xxxxxx", "D:\\dev\\Other")
+            # `feedface` — its number (99) is carried by two captures, two processes
+            if case == "nearest":
+                # the nearest (21:49:00, the row's own) names the session
+                # asked for; the farther one (21:48:30) names another
+                write_capture(d, 2, 99, "2026-10-04T21-48-30-000Z",
+                              "zzzzotherxxx", "D:\\dev\\Zzzz")
+                write_capture(d, 1, 99, "2026-10-04T21-49-00-000Z",
+                              "feedfacecafe", "D:\\dev\\Feedface")
+                want_opens, want_refused = 3, 0
+            else:
+                # the NEAREST (21:49:10) names another session: refused; the
+                # farther one (21:48:40) names the session asked for
+                write_capture(d, 1, 99, "2026-10-04T21-48-40-000Z",
+                              "feedfacecafe", "D:\\dev\\Feedface")
+                write_capture(d, 2, 99, "2026-10-04T21-49-10-000Z",
+                              "zzzzotherxxx", "D:\\dev\\Zzzz")
+                want_opens, want_refused = 4, 1
+            # another number, 5 s away: never a candidate
+            write_capture(d, 1, 61, "2026-10-04T21-49-05-000Z",
+                          "eeeeeeee1111", "D:\\dev\\Eeeeee")
+            # `abcd1234` — larger than the 512 KiB head
+            write_capture(d, 1, 60, "2026-10-04T21-40-00-000Z",
+                          "abcd1234ef56", "D:\\dev\\Bigone", pad="P" * 600_000)
+            # the only capture of `cccccccc`'s number, 80 min before its row
+            write_capture(d, 5, 7, "2026-10-04T20-10-00-000Z",
+                          "ccccccccdddd", "D:\\dev\\Faraway")
+            # `dddddddd`: the first capture names the session and states no
+            # workspace; the second states one
+            write_capture(d, 1, 30, "2026-10-04T21-20-00-000Z",
+                          "dddddddd1111", None)
+            write_capture(d, 1, 31, "2026-10-04T21-21-00-000Z",
+                          "dddddddd1111", "D:\\dev\\Later")
+            # `bbbbbbbb`: a capture on the fourth row only
+            write_capture(d, 1, 73, "2026-10-04T21-35-03-000Z",
+                          "bbbbbbbb1111", "D:\\dev\\Fourth")
+            write_ledger(d, [
+                ledger_row("2026-10-04T20:50:00.000Z", cwd_tail="coursia",
+                           session8="ffffffff", inp=1, out=1),
+                ledger_row("2026-10-04T21:49:00.000Z", cwd_tail=None,
+                           session8="feedface", inp=20, out=9, req_n=99),
+                ledger_row("2026-10-04T21:40:00.000Z", cwd_tail=None,
+                           session8="abcd1234", inp=1, out=1, req_n=60),
+                ledger_row("2026-10-04T21:30:00.000Z", cwd_tail=None,
+                           session8="cccccccc", inp=1, out=1, req_n=7),
+                ledger_row("2026-10-04T21:20:00.000Z", cwd_tail=None,
+                           session8="dddddddd", inp=1, out=1, req_n=30),
+                ledger_row("2026-10-04T21:21:00.000Z", cwd_tail=None,
+                           session8="dddddddd", inp=1, out=1, req_n=31),
+                ledger_row("2026-10-04T21:35:00.000Z", cwd_tail=None,
+                           session8="bbbbbbbb", inp=1, out=1, req_n=70),
+                ledger_row("2026-10-04T21:35:01.000Z", cwd_tail=None,
+                           session8="bbbbbbbb", inp=1, out=1, req_n=71),
+                ledger_row("2026-10-04T21:35:02.000Z", cwd_tail=None,
+                           session8="bbbbbbbb", inp=1, out=1, req_n=72),
+                ledger_row("2026-10-04T21:35:03.000Z", cwd_tail=None,
+                           session8="bbbbbbbb", inp=1, out=1, req_n=73),
+            ])
+            calls = []
+            listed = []
+            real_read = lc.read_capped
+            real_listdir = lc.os.listdir
+
+            def counting(path, head=lc.HEAD_BYTES, tail=lc.TAIL_BYTES):
+                calls.append(os.path.basename(path))
+                return real_read(path, head, tail)
+
+            def counting_listdir(path="."):
+                listed.append(os.fspath(path))
+                return real_listdir(path)
+
+            lc.read_capped = counting
+            lc.os.listdir = counting_listdir
+            try:
+                rows_l, unatt_l, st_l = lc.collect(d, hours=WINDOW_HOURS, now=NOW)
+            finally:
+                lc.read_capped = real_read
+                lc.os.listdir = real_listdir
+            per_l = lc.rollup(rows_l)
+            lk = st_l.get("workspace_lookup") or {}
+            q = "myia-po-2025:?"
+            check(f"lookup ({case}): the ledger was the source",
+                  st_l.get("source") == "ledger", st_l)
+            check(f"lookup ({case}): the row lands in the capture's own workspace",
+                  "myia-po-2025:feedface:feedface" in per_l, sorted(per_l))
+            check(f"lookup ({case}): the row is one row of that key",
+                  per_l.get("myia-po-2025:feedface:feedface", {}).get("n") == 1, per_l)
+            check(f"lookup ({case}): {want_opens} captures opened in all (one per "
+                  f"session that has a capture), not the window's 47",
+                  len(calls) == want_opens, calls)
+            check(f"lookup ({case}): the lookup counts the captures it opened",
+                  lk.get("opened") == want_opens, lk)
+            check(f"lookup ({case}): the refused capture is counted apart",
+                  lk.get("refused") == want_refused, lk)
+            check(f"lookup ({case}): five sessions asked, two resolved",
+                  (lk.get("sessions"), lk.get("found")) == (5, 2), lk)
+            check(f"lookup ({case}): the capture directory is listed ONCE "
+                  f"(the names are indexed once)", listed.count(d) == 1, listed)
+            check(f"lookup ({case}): a capture larger than the head is read at "
+                  f"both ends — workspace from the head, session from the tail",
+                  "myia-po-2025:bigone:abcd1234" in per_l, sorted(per_l))
+            check(f"lookup ({case}): a same-number capture outside the tolerance "
+                  f"is not opened — its row stays `?`",
+                  q + ":cccccccc" in per_l
+                  and not any("20-10-00" in c for c in calls), (sorted(per_l), calls))
+            check(f"lookup ({case}): one capture per session decides — the first "
+                  f"that names it, even with no workspace; the next row is not read",
+                  per_l.get(q + ":dddddddd", {}).get("n") == 2
+                  and not any("-0031-" in c for c in calls), (per_l, calls))
+            check(f"lookup ({case}): three rows of a session are tried at most — "
+                  f"a capture on the fourth is not opened",
+                  per_l.get(q + ":bbbbbbbb", {}).get("n") == 4
+                  and not any("-0073-" in c for c in calls), (per_l, calls))
+            check(f"lookup ({case}): the seven unresolved rows are counted",
+                  st_l.get("workspace_unresolved") == 7, st_l)
 
 
 def test_ledger_falls_back_before_the_first_ledger_line():
@@ -921,6 +1091,7 @@ if __name__ == "__main__":
               test_workdir_marker_in_the_dropped_middle,
               test_markdown_declares_truncation,
               test_ledger_reads_the_same_sums_as_the_captures,
+              test_workspace_lookup_opens_only_the_row_s_capture,
               test_ledger_falls_back_before_the_first_ledger_line,
               test_ledger_without_a_line_in_the_window_falls_back,
               test_session8_collisions_are_counted_on_the_capture_path,

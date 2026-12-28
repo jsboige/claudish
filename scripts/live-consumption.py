@@ -72,6 +72,12 @@ source was used.
   * a ledger row's workspace is its `cwd_tail`; when null, ONE capture of that
     session in the window (the first) names it; when that resolves to nothing
     the row is `?` — the same bucket as a capture that states no workspace;
+    that capture is FOUND BY THE ROW'S OWN REQUEST NUMBER — `req_n` is the
+    second number of `req-<pid>-<n>-<ts>-<src>.json` and `ts_req` is the
+    instant that name carries — the names indexed once (one listdir, no file
+    opened). The time-ordered walk this replaces opened captures for 879 s
+    without finishing on the hub's 6 h window of 28/12: 21 573 req-* to find
+    6 sessions (the coordinator's review of #2060);
   * every ledger line of the window is a row, one per attempt, like every
     resp-* capture: the cascade writes one capture per upstream attempt and the
     ledger one line per attempt. The `upstream_error` / `refused_local` lines
@@ -493,64 +499,104 @@ def read_ledger_window(ledger_dir, cutoff, now):
     return pairs, {"files": files, "lines": lines, "malformed": malformed}
 
 
-def workspace_map(capture_dir, needed, cutoff, head=HEAD_BYTES, tail=TAIL_BYTES):
-    """session8 -> workspace for the ledger rows whose `cwd_tail` is null.
+# --- the workspace lookup (#1841, the correction the coordinator asked on
+# #2060) ----------------------------------------------------------------------
+# A ledger row NAMES its capture: `req_n` is the second number of
+# `req-<pid>-<n>-<ts>-<src>.json`, and `ts_req` is the instant that name
+# carries — `logRequest` stamps both in the same call, so they agree to the
+# second. The first version did NOT use that: it walked the window's req-*
+# captures in time order and stopped when every session had been seen. On the
+# hub's 6 h window of 28/12 that walk opened captures for 879 s without
+# finishing — 21 573 req-* to find 6 sessions, because a session whose first
+# request is late in the window keeps the walk going to that point (the
+# coordinator's review of #2060). The names are now indexed ONCE — one
+# listdir, no file opened — and a session is looked up through its own rows.
+LOOKUP_ROWS = 3            # rows of one session tried, in time order
+LOOKUP_TOLERANCE_S = 120   # a candidate's name may differ from ts_req by this
 
-    ONE capture per session — the first of that session in the window — is
-    read: its tail names the session (`metadata.user_id`), its head names the
-    workspace (`Primary working directory`, through the same reader as the
-    capture path). The scan walks the window's req-* captures in time order and
-    STOPS as soon as every session it was asked about has been seen once. A
-    capture that states no workspace leaves its session unresolved: the row is
-    `?`, never dropped and never guessed."""
-    found = {}
-    if not needed:
-        return found
-    tried = set()
+
+def index_requests(capture_dir):
+    """req_n -> [(ts, name)] of every req-* capture of the directory, by time.
+
+    NAMES ONLY: nothing is opened and nothing is stat'ed. The index is the
+    whole point of the lookup — the walk it replaces opened a file per
+    candidate capture."""
+    by_n = defaultdict(list)
     try:
         names = os.listdir(capture_dir)
     except OSError:
-        return found
-    cands = []
+        return by_n
     for name in names:
-        rm = REQ_NAME.match(name) if name.endswith(".json") else None
+        if not name.endswith(".json"):
+            continue
+        rm = REQ_NAME.match(name)
         if rm is None:
             continue
         try:
             ts = ts_of(rm)
         except ValueError:
             continue
-        if ts >= cutoff:
-            cands.append((ts, name))
-    cands.sort()
-    for _, name in cands:
-        if needed <= found.keys() | tried:
-            break
-        path = os.path.join(capture_dir, name)
-        if not os.path.isfile(path):
-            continue
-        try:
-            raw = read_capped(path, 0, tail)
-        except OSError:
-            continue
-        sess = session_of_raw(raw)
-        if sess is None:
-            continue
-        s8 = sess[:SESSION8_CHARS]
-        if s8 not in needed or s8 in tried:
-            continue
-        tried.add(s8)
-        ws = workspace_of(raw)
-        if ws is None and head > 0:
-            # the preamble sits at the head of the body on a large capture:
-            # the full capped read, once per session.
-            try:
-                ws = workspace_of(read_capped(path, head, tail))
-            except OSError:
-                ws = None
-        if ws:
-            found[s8] = ws.lower()
-    return found
+        by_n[int(rm.group(2))].append((ts, name))
+    for cands in by_n.values():
+        cands.sort()
+    return by_n
+
+
+def workspace_lookup(capture_dir, needed_rows, head=HEAD_BYTES, tail=TAIL_BYTES):
+    """session8 -> workspace for the ledger rows whose `cwd_tail` is null.
+
+    `needed_rows` maps a session8 to that session's rows IN TIME ORDER:
+    [(row time, req_n)]. The first LOOKUP_ROWS rows are tried; for each, the
+    req-* capture that carries the SAME NUMBER and the time nearest the row's
+    own is opened — a capture is opened because its number matches, never
+    because it is next in a walk. The capture that NAMES the session asked
+    for decides: its workspace, or nothing when it states none (the row
+    stays in the `?` bucket, as before). A capture naming ANOTHER session —
+    the same number under another process — is refused; a row with no capture
+    is a miss. A session nothing names stays unresolved: never dropped and
+    never guessed.
+
+    Returns (found, info): info counts the sessions asked, the ones resolved,
+    the captures opened and the ones refused."""
+    found = {}
+    info = {"sessions": len(needed_rows), "found": 0, "opened": 0, "refused": 0}
+    if not needed_rows:
+        return found, info
+    by_n = index_requests(capture_dir)
+    for s8 in sorted(needed_rows):
+        for t, rn in needed_rows[s8][:LOOKUP_ROWS]:
+            if not isinstance(rn, int):
+                continue
+            cands = [c for c in by_n.get(rn, ())
+                     if abs((c[0] - t).total_seconds()) <= LOOKUP_TOLERANCE_S]
+            if not cands:
+                continue          # miss: no capture carries that number
+            # nearest in time first; the name breaks a tie, so the choice is
+            # deterministic.
+            cands.sort(key=lambda c: (abs((c[0] - t).total_seconds()), c[1]))
+            decided = False
+            for _, name in cands:
+                path = os.path.join(capture_dir, name)
+                try:
+                    raw = read_capped(path, head, tail)
+                except OSError:
+                    continue
+                info["opened"] += 1
+                sess = session_of_raw(raw)
+                if sess is None or sess[:SESSION8_CHARS] != s8:
+                    # the same number under another process: refused, never
+                    # attributed to the session asked for.
+                    info["refused"] += 1
+                    continue
+                ws = workspace_of(raw)
+                if ws:
+                    found[s8] = ws.lower()
+                    info["found"] += 1
+                decided = True     # this capture IS the session: it decides
+                break
+            if decided:
+                break
+    return found, info
 
 
 def ledger_usage(row):
@@ -580,12 +626,13 @@ def collect_from_ledger(capture_dir, hours, ledger_dir=None, head=HEAD_BYTES,
     pairs, meta = read_ledger_window(ledger_dir, cutoff, now)
     if not pairs:
         return None, "the ledger has no line in the window"
-    needed = set()
-    for _, row in pairs:
+    needed_rows = defaultdict(list)
+    for t, row in pairs:
         s8 = row.get("session8")
         if isinstance(s8, str) and s8 and not row.get("cwd_tail"):
-            needed.add(s8)
-    wmap = workspace_map(capture_dir, needed, cutoff, head, tail)
+            rn = row.get("req_n")
+            needed_rows[s8].append((t, rn if isinstance(rn, int) else None))
+    wmap, lookup_info = workspace_lookup(capture_dir, needed_rows, head, tail)
     rows = []
     unattributed = 0
     unknown_ws = 0
@@ -624,6 +671,7 @@ def collect_from_ledger(capture_dir, hours, ledger_dir=None, head=HEAD_BYTES,
              "ledger_lines": meta["lines"],
              "ledger_malformed": meta["malformed"],
              "workspace_unresolved": unknown_ws,
+             "workspace_lookup": lookup_info,
              "ledger_failed": failed,
              "ledger_requests": len(requests),
              "ledger_earliest": earliest.strftime("%Y-%m-%dT%H:%M:%SZ")}
@@ -901,6 +949,7 @@ def to_markdown(per, hours, unattributed, stats):
         nfailed = sum(failed.values())
         # both statuses named, a zero included: a status left out reads as uncounted
         by_status = ", ".join("%s=%d" % (s, failed.get(s, 0)) for s in NO_CAPTURE_STATUSES)
+        lk = stats.get("workspace_lookup") or {}
         lines += [
             f"- source: **usage ledger** — {stats.get('ledger_rows', tot_n)} line(s) in "
             f"{stats.get('ledger_files', 0)} file(s), first ledger line "
@@ -912,6 +961,10 @@ def to_markdown(per, hours, unattributed, stats):
             f"- rows with no `session8` (counted `unattributed`, never guessed): **{unattributed}**",
             f"- rows whose workspace stayed unresolved (the `?` bucket): "
             f"**{stats.get('workspace_unresolved', 0)}**",
+            f"- workspace lookup — sessions asked: **{lk.get('sessions', 0)}**, "
+            f"resolved: **{lk.get('found', 0)}**, captures opened: "
+            f"**{lk.get('opened', 0)}** (refused: {lk.get('refused', 0)}) — one "
+            f"capture per session, opened by its request number",
         ]
     else:
         lines += [
@@ -980,7 +1033,8 @@ def main(argv=None):
                "source": stats.get("source", "captures"),
                "sessions": per}
         for k in ("fallback", "session8_collisions", "ledger_rows", "ledger_files",
-                  "ledger_failed", "ledger_requests", "workspace_unresolved"):
+                  "ledger_failed", "ledger_requests", "workspace_unresolved",
+                  "workspace_lookup"):
             if k in stats:
                 out[k] = stats[k]
         with open(args.json_out, "w", encoding="utf-8") as f:
