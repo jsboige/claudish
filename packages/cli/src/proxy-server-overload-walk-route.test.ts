@@ -3086,4 +3086,57 @@ describe("#1477 — the 1302 patience: a nominal that does not own the walk wait
       setPatientBackoffTimingsForTests(null);
     }
   }, 30_000);
+
+  // #2056 review, M8 (28/12) — the ladder's OWN stop. The caller answers a
+  // departed client correctly either way, so a ladder that ignores the
+  // departure (`stopped()` answering false) changes nothing the client sees:
+  // its re-issue is refused by `attempt()`'s own gate (#1209 2/2), and the
+  // upstream is still called once. What the mutant loses is time — it keeps
+  // sleeping the remaining rungs (up to ~305 s in production) for nobody. So
+  // this pin reads WHEN the answer is produced: when the FIRST pause ends,
+  // never after the 1200 ms and 2400 ms pauses the mutant still sleeps.
+  // Real clocks on purpose (K1646b reads the same way). The 600 ms base
+  // leaves the departure room to land: this runtime surfaces a client's
+  // close ~200 ms after it happened (`fork/client-gone-detect.ts`).
+  test("K1477i (#2056 M8): a stream:false client that leaves during the FIRST pause — the ladder stops there, one upstream call", async () => {
+    await spin();
+    resetWalk(LAST_RUNG_ONLY);
+    setPatientBackoffTimingsForTests({ maxRetries: 3, baseDelayMs: 600 });
+    try {
+      endpointStatus.nm = 1302;
+      const ac = new AbortController();
+      const pending = postMessage({ session: "k1477i", signal: ac.signal }).catch(
+        () => null // expected — the client-side fetch rejects on abort
+      );
+      const seen = (needle: string) => failoverLog.some((l) => l.includes(needle));
+      const untilSeen = async (needle: string, budgetMs: number): Promise<boolean> => {
+        const until = performance.now() + budgetMs;
+        while (!seen(needle) && performance.now() < until) {
+          await new Promise((r) => setTimeout(r, 5));
+        }
+        return seen(needle);
+      };
+      // The first pause begins the moment its line is logged.
+      expect(await untilSeen("patient retry 1/3", 5000)).toBe(true);
+      await new Promise((r) => setTimeout(r, 100)); // mid-pause
+      const tAbort = performance.now();
+      ac.abort("client gone");
+      // The cancellation site's own line marks the moment the handler answered.
+      const answered = await untilSeen("left during the 1302 patience", 8000);
+      const answeredAfterMs = performance.now() - tAbort;
+      await pending;
+      expect(answered).toBe(true);
+      // ← THE PIN: the rest of the 600 ms pause (at most 720 ms with jitter,
+      // less the 100 ms already slept), with room for the timer. The mutant
+      // answers only after 1200 + 2400 ms more — past 4 s.
+      expect(answeredAfterMs).toBeLessThan(800);
+      expect(calls.nm).toBe(1); // the upstream was called once
+      // One pause announced — none of the re-issues a ladder logs while it
+      // keeps climbing for a client that is gone.
+      expect(failoverLog.filter((l) => l.includes("patient retry "))).toHaveLength(1);
+      expect(seen("patient retry fetch failed")).toBe(false);
+    } finally {
+      setPatientBackoffTimingsForTests(null);
+    }
+  }, 30_000);
 });
