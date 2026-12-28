@@ -828,7 +828,9 @@ function maybeCaptureClassifierRequest(c: Context, body: any): void {
 interface RequestResolution {
   markers?: WireMarkers;
   refusal?: string;
-  /** The bare model a `claude@<id>` target is sent as on the native passthrough. */
+  /** The bare model a `claude@<id>` target is sent as on the native passthrough.
+   *  #1855: also the `<id>` of an `anthropic@<id>` request (the spelling's own
+   *  wire form, never a version pin). */
   nativeModel?: string;
   /** The request's own signing when it differs from the launch's (`login-only`). */
   signing?: NativeSigning;
@@ -853,6 +855,40 @@ const MODEL_LIST_CREATED = 1716000000;
 export function isNativeTarget(target: string): boolean {
   return !target.includes("/") && !target.includes("@");
 }
+
+/**
+ * #1855 — the Anthropic model id of a request spelled `anthropic@<id>`, or
+ * undefined for every other spelling.
+ *
+ * The prefix names the NATIVE LANE: the client asks for that exact model, with
+ * its own credential. It is a client's decision about a model, so it carries no
+ * role — no `modelMap` entry, no machine nominal, no cascade, no arm. Measured
+ * on the hub, 21/12: `anthropic@claude-sonnet-5-6` was answered by
+ * `gpt-6.1-terra` with a 200, because the role is read as a substring of the
+ * id, prefix included.
+ *
+ * The id is passed on verbatim, whatever it is: an id Anthropic does not serve
+ * gets Anthropic's own error, never a substitute.
+ *
+ * v15 port — main's provider guard is dropped, not forgotten. Main returns
+ * undefined while `getProviderByName("anthropic")` is defined, so an operator's
+ * custom endpoint named `anthropic` keeps its name. This base carries a BUILTIN
+ * provider of that name (the Claude API, shortcuts `anthropic@`, `a@`, `api@`)
+ * and reserves it: no custom endpoint can own it, and a config entry written on
+ * it is refused by `shadowedEndpointRefusal` — before the route decision below.
+ * The builtin is exactly what the prefix stops naming. `a@<id>` and `api@<id>`
+ * stay on it: #1855 names one spelling.
+ *
+ * `anthropic/<id>` is NOT this spelling (an OpenRouter vendor path).
+ */
+export function explicitNativeModel(requestedModel: string): string | undefined {
+  const match = /^anthropic@(\S+)$/i.exec(requestedModel);
+  return match ? match[1] : undefined;
+}
+
+/** #1855's exemption — an `anthropic@<id>` request names a MODEL, not a role —
+ *  lives in `roleOfRequest` below, beside #1427's scoped-pin exemption: ONE
+ *  definition, read by every site that derives a role, so they cannot drift. */
 
 /** The role set: opus / sonnet / haiku / fable. `fable` was present in the
  *  pre-replatform trunk and #641 B4 restored it here — the fleet is wired for
@@ -911,12 +947,23 @@ export function isScopedPinTarget(requestedModel: string, scopedPin?: string | n
  *
  * ONE definition, read by every site that derives a role (the cascade loop,
  * the route-level bucket, the OpenAI ingress) so they cannot drift.
+ *
+ * #1855 — the same shape, one exemption further: an `anthropic@<id>` request
+ * is a CLIENT's decision about a MODEL, so no reader of the role may see one
+ * either (no `modelMap` entry, no machine nominal, no cascade, no config-arm).
+ * Measured on the hub, 21/12: `anthropic@claude-sonnet-5-6` was answered 200
+ * by `gpt-6.1-terra`, and `native-anthropic@claude-haiku-5-5` by
+ * `MiniMax-M3.1-Flash` — the role read as a SUBSTRING of the requested id,
+ * prefix included.
  */
 export function roleOfRequest(
   requestedModel: string,
   scopedPin?: string | null
 ): FailoverRole | null {
+  // #1427 — the operator's allowlist names the MODEL: no role.
   if (isScopedPinTarget(requestedModel, scopedPin)) return null;
+  // #1855 — the client's own spelling names the MODEL: no role.
+  if (explicitNativeModel(requestedModel) !== undefined) return null;
   return roleFromModelName(requestedModel);
 }
 
@@ -962,6 +1009,12 @@ export function roleOfRequest(
  * #219: an adopted catalog override (`CLAUDISH_NATIVE_PIN_AUTO=on`) replaces the
  * version within the same family — inert (byte-identical pass-through) unless the
  * watch resolved and adopted a newer id.
+ *
+ * #1855: an `anthropic@<id>` request always carries `<id>` on the wire. That is
+ * the spelling's own wire form, not a version pin; on this base it rides the
+ * `claude@<id>` seam (`RequestResolution.nativeModel`), so this function is
+ * never consulted for it (it returns undefined for any `@` spec) and the kill
+ * switch does not apply.
  *
  * Kill switch `CLAUDISH_NATIVE_MODEL_PIN=0` restores the pre-pin passthrough. It
  * is read per request, on purpose: the same rationale as the thinking flags — the
@@ -1385,7 +1438,8 @@ export async function createProxyServer(
   // `probeHopOrigin` is the probe's routed-hop mark, already filtered through
   // `probeHopOriginOf`: always absent on a proxy that is not a probe proxy.
   //
-  // `resolved.nativeModel` is set when the target was a `claude@<id>` spec: the
+  // `resolved.nativeModel` is set when the target was a `claude@<id>` spec (or
+  // an `anthropic@<id>` request, #1855): the
   // native passthrough forwards the request's own model, so the caller rewrites
   // it to the bare `<id>` before the handler sees it (Anthropic answers a
   // `claude@` string with a 400).
@@ -1432,6 +1486,29 @@ export async function createProxyServer(
 
   /** Every listed spec of this launch's /model lineup, matched exactly. */
   const lineupSpecs = new Set((options.modelLineup ?? []).map((row) => row.model));
+
+  /** True for a spelling the LAUNCH chose itself: a /model row it lists, or a
+   *  slot id it maps. #1855 exempts only a spelling the client brings on its
+   *  own; a listed one keeps the base's behaviour whole — its route (2-lineup
+   *  and 2a below) and its role. Measured on the pristine base: a listed
+   *  `anthropic@claude-haiku-5-5` with haiku config-armed is served by the
+   *  role's cascade step. That stays so. */
+  const launchListed = (requestedModel: string): boolean =>
+    lineupSpecs.has(requestedModel) || options.slotMap?.has(requestedModel) === true;
+
+  /** The role the request machinery reads for a model as the client spelled
+   *  it: none for a scoped inbound key's allowlisted pin (#1427), none for an
+   *  `anthropic@<id>` brought on its own (#1855), the base's for a spelling the
+   *  LAUNCH lists — a listed spelling is the launch's own decision about a
+   *  lane, so it keeps the base's role whole. */
+  const roleOfSpelledRequest = (
+    requestedModel: string,
+    scopedPin?: string | null
+  ): FailoverRole | null => {
+    if (isScopedPinTarget(requestedModel, scopedPin)) return null;
+    if (launchListed(requestedModel)) return roleFromModelName(requestedModel);
+    return roleOfRequest(requestedModel, scopedPin);
+  };
 
   const resolveHandlerForRequest = async (
     requestedModel: string,
@@ -1490,11 +1567,20 @@ export async function createProxyServer(
       options.claudeRowsAsPicked === true && nativeRouteFor(requestedModel) !== null;
 
     const req = requestedModel.toLowerCase();
-    if (slotMatched || lineupMatched || opts?.concrete) {
-      // Slot map already set `target`, the request names a listed spec, or the
-      // caller handed a concrete attempt target (forceTarget seam, #1490/#1916)
-      // — skip the substring tier match and the --model fallback entirely so
-      // they can't override it.
+    // #1855 — `anthropic@<id>`: the client named a model on the native lane.
+    // Neither the role mapping (a substring match, prefix included) nor the
+    // `--model` fallback may touch it. Only the client's own spelling: a
+    // target the LAUNCH chose (slot, /model pick, cascade step, machine or
+    // fleet nominal, `concrete`) keeps the base's behaviour whole — its route
+    // and its role (`roleOfSpelledRequest`).
+    const explicitNativeRequest =
+      slotMatched || lineupMatched || opts?.concrete ? undefined : explicitNativeModel(target);
+    if (slotMatched || lineupMatched || opts?.concrete || explicitNativeRequest !== undefined) {
+      // Slot map already set `target`, the request names a listed spec, the
+      // caller handed a concrete attempt target (forceTarget seam, #1490/#1916),
+      // or the request is an `anthropic@<id>` spelling (#1855) — skip the
+      // substring tier match and the --model fallback entirely so they can't
+      // override it.
     } else if (modelMap) {
       // Role-specific mappings take highest priority
       if (req.includes("opus") && modelMap.opus) {
@@ -1566,6 +1652,38 @@ export async function createProxyServer(
         return nativeHandler;
       }
       throw err;
+    }
+
+    // #1855 — `anthropic@<id>`: the native lane, as named. Decided before any
+    // routing entry. The bare id rides the `claude@<id>` seam (`nativeModel`):
+    // every caller that rewrites the wire model for that target does the same
+    // for this one, and the #218 version pin — undefined for any `@` spec —
+    // stays out of it. Placed after the marker split and the shadowed-name
+    // refusal: an operator's endpoint named `anthropic` keeps its rename hint
+    // instead of a silent native serve, and what the split took off the spec
+    // is refused below, not honoured. The signing is the launch's rule, as for
+    // a bare native id (a proxy-key client is swapped to the stored key, #282
+    // — the pass-through's own guard).
+    if (explicitNativeRequest !== undefined) {
+      const spelled = `anthropic@${explicitNativeRequest}`;
+      // A `+mode` / `#speed` marker or a `:N` suffix cannot be honoured by a
+      // lane that forwards the request as it is: refused with the reason,
+      // never dropped — this base's rule for `claude@` (native-route.ts).
+      // Measured on the pristine base: a bare `claude-haiku-5-5+pro` goes to
+      // Anthropic with the marker still in the id.
+      const refusal =
+        out.markers?.mode || out.markers?.speed
+          ? `${spelled}: anthropic@ names the native lane, which forwards the request as it is, so claudish's speed and mode markers cannot apply to it — send the setting in the request body, or name the model without its marker`
+          : /:\d+$/.test(explicitNativeModel(target) ?? "")
+            ? `${spelled}: anthropic@ names the native lane, which serves the request as it is; it takes no :N concurrency suffix`
+            : undefined;
+      if (refusal) {
+        out.refusal = refusal;
+        return nativeHandler;
+      }
+      // Defined: the split only stripped what follows the id.
+      out.nativeModel = explicitNativeModel(target) as string;
+      return nativeHandler;
     }
 
     const invocationMode = detectInvocationMode(target, wasFromModelMap);
@@ -2226,7 +2344,7 @@ export async function createProxyServer(
   ): string | undefined => {
     if (machine == null || machine === "") return undefined;
     if (aliasOnlyExplicitPin(requestedModel)) return undefined;
-    return machineNominalFor(roleFromModelName(requestedModel), machine);
+    return machineNominalFor(roleOfSpelledRequest(requestedModel), machine);
   };
 
   /** Would the native lane have an Anthropic credential to send for this
@@ -2295,6 +2413,11 @@ export async function createProxyServer(
     }
     let target = requestedModel;
     let mapped = false;
+    // #1855: `anthropic@<id>` resolves to the id it names, on the native lane —
+    // read before the role keywords (a substring match) and the machine nominal.
+    // A spelling the launch lists keeps the base's own resolution.
+    const explicitNative = launchListed(target) ? undefined : explicitNativeModel(target);
+    if (explicitNative !== undefined) return { target: explicitNative, mapped: false };
     const req = requestedModel.toLowerCase();
     if (modelMap) {
       if (req.includes("opus") && modelMap.opus) {
@@ -2382,7 +2505,8 @@ export async function createProxyServer(
   ): Promise<string | undefined> => {
     // #1427: a scoped inbound key's allowlisted explicit pin has no role,
     // hence no bucket — the config-arm's `haiku@machine` must not reach it.
-    const role = roleOfRequest(requestedModel, scopedPinFor(c));
+    // #1855: the same for an `anthropic@<id>` the client brought on its own.
+    const role = roleOfSpelledRequest(requestedModel, scopedPinFor(c));
     if (!role || !getFailoverRule(role)) return undefined;
     // #693/#1490: a config arm on this machine (`role@machine`) keys the request
     // on `machine:<name>` — the bucket the loop and the notice builders read.
@@ -2578,7 +2702,9 @@ export async function createProxyServer(
     // allowlist is the operator's decision about the model, so neither the
     // mapping nor the cascade below may rewrite it (see roleOfRequest). No
     // role means no rule, no bucket, no cascade and no fleet state written.
-    let role = roleOfRequest(requestedModel, scopedPin);
+    // #1855: the same for an `anthropic@<id>` request — the native lane, as
+    // named; a spelling the launch lists keeps the base's role.
+    let role = roleOfSpelledRequest(requestedModel, scopedPin);
     // #681: the role the CLIENT asked for — the notices key. `role` above is
     // re-keyed to the jump target mid-request; a served-step record filed under
     // the target role is invisible to the notice reader (it asks for the
@@ -5221,8 +5347,9 @@ export async function createProxyServer(
       // served as named, and NOT a role request (no mapping, no cascade, no
       // config-arm). The mark was set by the auth middleware; the pin is the
       // model's own spelling, so it applies to THIS id only.
+      // #1855 — and for an `anthropic@<id>` the client brought on its own.
       const scopedPin = scopedPinFor(c);
-      const requestRole = roleOfRequest(body.model, scopedPin);
+      const requestRole = roleOfSpelledRequest(body.model, scopedPin);
       const requestBucket = await requestBucketOf(c, body.model);
       // Route. The `await`s are load-bearing: handing a promise back BEFORE it
       // settles lets a rejection escape this try/catch entirely and land in
@@ -5536,8 +5663,9 @@ export async function createProxyServer(
       // token live inside the loop). Inert with no CLAUDISH_FAILOVER_* env.
       // #1427 — and the same scoped-key pin: this ingress shares the auth
       // middleware, so a pinned request must resolve as pinned here too.
+      // #1855 — and the same `anthropic@<id>` exemption.
       const openaiScopedPin = scopedPinFor(c);
-      const openaiRole = roleOfRequest(anthropicBody.model, openaiScopedPin);
+      const openaiRole = roleOfSpelledRequest(anthropicBody.model, openaiScopedPin);
       const openaiBucket = await requestBucketOf(c, anthropicBody.model);
 
       // Inject onset/recovery notices on the Anthropic-shape response BEFORE

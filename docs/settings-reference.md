@@ -388,6 +388,24 @@ A Claude model has two routes:
 A bare Claude name always means the Claude subscription. The Claude API is used only when you
 name it with `anthropic@`, `a@` or `api@`, or pick its row in the model picker.
 
+**A request that names `anthropic@<id>` itself (#1855).** When a REQUEST spells that spec — a
+client's setting, an agent's frontmatter `model:`, an SDK call — the id it names is served as
+named, on Anthropic, and it carries no role: no tier mapping, no machine nominal, no cascade, no
+config-arm, no failover notice. The id reaches Anthropic verbatim (it is the spelling's own wire
+form, not a version pin). Errors and quota walls come back to the caller, and no substitute is
+ever served for the model that was named. The credential is the one a native request takes: the
+request's own, else the process's key; under proxy-key auth the stored key signs it, and a
+keyless request is refused. A `+mode` / `#speed` marker or a `:N` suffix is REFUSED with the
+reason, never dropped: the native lane forwards the request as it is, so claudish's markers cannot
+apply to it.
+
+This is the CLIENT's own spelling. A target the launch chose keeps the route described above (the
+Claude API on your key): a /model row it lists, a slot id it maps, a `--model` or a tier, a
+cascade step, a machine or fleet nominal — and a listed spelling keeps the base's role as well, so
+an armed role still diverts it exactly as before. `a@<id>` and `api@<id>` are not this spelling:
+they name the Claude API as always. `anthropic/<id>` is an OpenRouter vendor path, not this
+spelling.
+
 **Launching.**
 
 ```bash
