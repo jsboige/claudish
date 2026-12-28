@@ -203,7 +203,12 @@ export class AnthropicProviderTransport implements ProviderTransport {
    */
   async enqueueRequest(
     fetchFn: () => Promise<Response>,
-    opts?: { signal?: AbortSignal; busyWaitMs?: number; admissionSignal?: AbortSignal }
+    opts?: {
+      signal?: AbortSignal;
+      busyWaitMs?: number;
+      admissionSignal?: AbortSignal;
+      livenessProbe?: boolean;
+    }
   ): Promise<Response> {
     // opts.busyWaitMs (#431 AC3) — same contract as the openai ladder: the
     // bound rides the FIRST admission only, so a StepBusyError can never be
@@ -221,7 +226,13 @@ export class AnthropicProviderTransport implements ProviderTransport {
       // undefined for a streaming request). A waiter whose client left is
       // spliced out of the FIFO instead of being served a corpse slot when
       // its turn comes: no slot, no upstream call.
-      const release = await this.limiter.acquire(budget, opts?.admissionSignal);
+      //
+      // #1636 — the PROBE flag rides every admission too: a liveness probe
+      // never queues, so on a full cap the limiter refuses it AT ONCE with
+      // ProbeNoSlotError (no waiter, no upstream call).
+      const release = await this.limiter.acquire(budget, opts?.admissionSignal, {
+        livenessProbe: opts?.livenessProbe === true,
+      });
       let response: Response;
       try {
         response = await fn();

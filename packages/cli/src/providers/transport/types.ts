@@ -214,6 +214,16 @@ export interface ProviderTransport {
       busyWaitMs?: number;
       request?: unknown;
       admissionSignal?: AbortSignal;
+      /**
+       * #1636 — this request is a LIVENESS PROBE (`x-claudish-probe: 1`,
+       * handlers/shared/liveness-probe.ts). A transport that holds a limiter
+       * threads the flag to EVERY admission (`acquire(…, { livenessProbe })`):
+       * on a full cap the limiter rejects at once with `ProbeNoSlotError` — no
+       * waiter, no upstream call, nothing billed — and on a free slot the
+       * probe is admitted like any request. `busyWaitMs` is another thing: the
+       * BOUND a normal request's wait may carry.
+       */
+      livenessProbe?: boolean;
     }
   ): Promise<Response>;
 
