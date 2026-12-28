@@ -178,7 +178,11 @@ export interface ProviderTransport {
    * `opts.busyWaitMs` (#431 AC3) bounds the wait for a concurrency SLOT on a
    * marked cascade-step attempt: on expiry the transport rejects with
    * `StepBusyError` and ComposedHandler answers a labeled 529 + skip header.
-   * Undefined (nominal, walk, non-cascade, tests) keeps the unbounded FIFO.
+   * #1651: a role NOMINAL attempt carries the operator's
+   * `CLAUDISH_NOMINAL_QUEUE_WAIT_MS` when set (same rejection; the handler
+   * answers a 529 the relay passes through). Undefined (walk, non-cascade
+   * callers, a nominal with the knob unset) keeps the unbounded FIFO. Either
+   * way the bound covers the FIRST admission only.
    *
    * `opts.request` is the request's own transport value: what
    * {@link transformPayload} returned, or, for a transport without one, the

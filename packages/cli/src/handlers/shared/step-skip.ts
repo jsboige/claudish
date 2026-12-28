@@ -37,14 +37,19 @@
  * reach the loop through the header path below, the seam this wire contract
  * was pinned for.
  *
- * Arrived with main's body; two parts of it are wired on this base today: the
- * request-scoped busy budget (marked by the loop at `markCascadeStepAttempt`,
- * proxy-server.ts, and read by the handler at `enqueueRequest`, #1470) and the
- * eligibility sets (`markStepSkipEligible`, `markCascadeWalkEligible`), whose
- * reader is composed-handler's 1302 patience — the v15 port of #1478, #1481,
- * #1486, #1549 and #1648 (#641). Still without a caller here: the
- * Response-shaped `isConcurrencyRefusalResponse` — this tree's transport 429
- * ladders call `classifyConcurrencyRefusal` on text already read.
+ * Arrived with main's body; wired on this base today: the request-scoped busy
+ * budget (marked by the loop at `markCascadeStepAttempt`, proxy-server.ts, and
+ * read by the handler at `enqueueRequest`, #1470); the eligibility sets
+ * (`markStepSkipEligible`, `markCascadeWalkEligible`), whose reader is
+ * composed-handler's 1302 patience — the v15 port of #1478, #1481, #1486,
+ * #1549 and #1648 (#641); and, since the port of #1652 and #1817, the role
+ * NOMINAL's own bounded slot wait — `readNominalQueueWaitMs` (#1651) with its
+ * request-scoped mark (`markNominalQueueAttempt` / `nominalQueueWaitMs`), the
+ * overflow bound `readNominalOverflowMs` (#1808 b) and the token
+ * `isNominalQueueExpiry` reads (`busy; …; nominal=1`). Still without a caller
+ * here: the Response-shaped `isConcurrencyRefusalResponse` — this tree's
+ * transport 429 ladders call `classifyConcurrencyRefusal` on text already
+ * read.
  */
 
 import { readBodyWithDeadline } from "../../providers/transport/quota-wall.js";
@@ -242,6 +247,113 @@ export function markCascadeStepAttempt(c: object, busyWaitMs: number): void {
 
 export function cascadeStepBusyWaitMs(c: object): number | undefined {
   return busyBudgets.get(c);
+}
+
+// ── #1651 — a bounded slot wait for the role NOMINAL ──────────────────────────
+
+/**
+ * `CLAUDISH_NOMINAL_QUEUE_WAIT_MS` — how long a role NOMINAL attempt may wait
+ * for a concurrency slot (the limiter's FIFO) before the handler answers the
+ * busy 529, marked as a relayed upstream status so a sidecar passes it through
+ * (#1213) and the client's own retry ladder takes over. Read per request.
+ *
+ * Returns 0 — "no bound", the unbounded FIFO exactly as before #1651 — for
+ * unset, empty (compose injects the name as `""`), anything that is not all
+ * digits, and `0`. STRICT integer parse, the `readStepBusyWaitMs` lesson:
+ * `Number.parseInt("330s")` is 330 MILLISECONDS. No clamp on purpose — the
+ * useful value sits between the walk budget (300 s default) and the relay's
+ * header deadline (360 s), far above the #431 step clamp; documented, not
+ * enforced (`docs/reference/budget-failover.md` §"Port to replatform/v15 — a
+ * role nominal's bounded slot wait and its overflow").
+ *
+ * Cascade steps never read it: their bound is #431's, set by the loop.
+ */
+export function readNominalQueueWaitMs(env: NodeJS.ProcessEnv = process.env): number {
+  const raw = (env.CLAUDISH_NOMINAL_QUEUE_WAIT_MS || "").trim();
+  if (!/^\d+$/.test(raw)) return 0;
+  const n = Number.parseInt(raw, 10);
+  return Number.isFinite(n) && n > 0 ? n : 0;
+}
+
+/**
+ * Request-scoped, like the #431 budget and for the same reason: the cached
+ * handler serves nominal and step attempts alike, so only the CALLER knows an
+ * attempt is the role nominal. The cascade loop sets the mark immediately
+ * before the nominal `handler.handle(c, body)` and clears it in a `finally` —
+ * the #299-B walk reuses the SAME context for its step, and a mark left behind
+ * would bound the step with the nominal's value. Kept apart from `busyBudgets`
+ * so the handler can tell which bound expired (the nominal's 529 carries the
+ * relayed-upstream marker; a step's never does — the loop acts on it).
+ */
+const nominalQueueBudgets = new WeakMap<object, number>();
+
+export function markNominalQueueAttempt(c: object, waitMs: number): void {
+  if (waitMs > 0) nominalQueueBudgets.set(c, waitMs);
+  else nominalQueueBudgets.delete(c); // 0 = off — make the absence explicit
+}
+
+export function nominalQueueWaitMs(c: object): number | undefined {
+  return nominalQueueBudgets.get(c);
+}
+
+// ── #1808 (b) — a bounded nominal slot wait that overflows into the cascade ──
+
+/**
+ * `CLAUDISH_FAILOVER_NOMINAL_OVERFLOW_MS` — how long a role NOMINAL attempt
+ * may wait for a concurrency slot before the request OVERFLOWS into the role's
+ * cascade: the #431 busy wire, answered by the nominal this time (#1651's
+ * mark carries the bound), and the #299-B one-shot walk serves the turn from
+ * the first servable NON-LAST step — never the PAYG last rung — with no
+ * failure state. Read per request.
+ *
+ * Returns 0 — OFF, the behavior exactly as before #1808 — for unset, empty
+ * (compose injects the name as `""`), anything that is not all digits, and
+ * `0`. STRICT integer parse, the `readStepBusyWaitMs` lesson:
+ * `Number.parseInt("30s")` is 30 MILLISECONDS. No clamp on purpose.
+ *
+ * Unlike #1651's bound this one belongs BELOW the walk budget
+ * (`CLAUDISH_FAILOVER_WALK_BUDGET_MS`, 300 s by default): the budget is
+ * measured from the request's entry into the cascade and gates the very walk
+ * the overflow rides, so a bound above it overflows into a 529, not a step.
+ *
+ * Setting it changes WHO serves the role — a decision for the operator (and,
+ * on this fleet, the user: #1808), never this reader's.
+ */
+export function readNominalOverflowMs(env: NodeJS.ProcessEnv = process.env): number {
+  const raw = (env.CLAUDISH_FAILOVER_NOMINAL_OVERFLOW_MS || "").trim();
+  if (!/^\d+$/.test(raw)) return 0;
+  const n = Number.parseInt(raw, 10);
+  return Number.isFinite(n) && n > 0 ? n : 0;
+}
+
+/**
+ * The detail token ONLY the role NOMINAL's own queue expiry carries: the #1651
+ * handler branch appends it to the header `buildBusySkipResponse` writes — the
+ * one place that knows the bound which expired was the nominal's mark — so
+ * the wire reads `busy; wait=<n>ms label=<label>; nominal=1`.
+ */
+export const NOMINAL_QUEUE_SKIP_DETAIL = "nominal=1";
+
+/**
+ * Is THIS response the role nominal's own queue expiry — the bounded 529 the
+ * handler answered when a nominal-marked slot wait ran out (#1651's wire)? It
+ * is what tells "OUR queue timed out" apart from "the upstream overloaded",
+ * and the token is the only thing that can: a 529 with reason `busy` is also
+ * what a concurrency refusal takes once its patience ran (#679, #1111 —
+ * `code=1302`) and what the #654 endpoint-budget synth is, and the
+ * relayed-upstream marker (#1213) rides the nominal's own 529 AND every
+ * provider 5xx passed through. Status, reason and marker are each shared;
+ * only this token is not. Read from the header, never from the body (the
+ * handler has already re-enveloped it).
+ */
+export function isNominalQueueExpiry(response: Response): boolean {
+  if (response.status !== 529) return false;
+  const skip = readStepSkip(response);
+  if (skip?.reason !== "busy" || !skip.detail) return false;
+  return skip.detail
+    .split(";")
+    .map((t) => t.trim())
+    .includes(NOMINAL_QUEUE_SKIP_DETAIL);
 }
 
 // ── Step-eligibility marker, request-scoped (#679) ────────────────────────────
