@@ -184,7 +184,7 @@ import {
   resolveUsageLimitResetAt,
 } from "./shared/codex-usage-limit.js";
 import { sseResponseToJson } from "./shared/collect-sse-message.js";
-import { StepBusyError } from "./shared/concurrency-limiter.js";
+import { StepBusyError, isClientGoneError } from "./shared/concurrency-limiter.js";
 import type { ConnectionErrorKind } from "./shared/connection-error.js";
 import {
   buildConnectionErrorMessage,
@@ -726,6 +726,36 @@ export function syncClientAbortSignal(
 ): AbortSignal | undefined {
   if (payload?.stream === true) return undefined;
   return c.req?.raw?.signal;
+}
+
+/**
+ * #1635 — the client-gone signal for the ADMISSION (the concurrency FIFO wait),
+ * bound for every request, streaming or not.
+ *
+ * `syncClientAbortSignal` is `undefined` for `stream:true` because its signal
+ * rides the upstream FETCH, and the streaming path owns its own contract. The
+ * limiter's WAIT needs none of that. `c.req.raw.signal` is the one abort the
+ * server adapter raises when the client closed its connection before the
+ * response was written; during the FIFO wait nothing has been written, so a
+ * queued STREAMING client that closes its socket aborts this signal exactly as
+ * a `stream:false` one does.
+ *
+ * That wider scope is the point. Measured on the hub (po-2025), instance
+ * `505b567a`, 10/12 04:10Z-04:50Z, glm-5.4 only: 45 dead requests, every one
+ * `stream:true`, 0 `stream:false` — an admission signal scoped like the fetch
+ * signal would have spliced none of that population.
+ *
+ * This signal is handed to the transport's admission ONLY and never rides a
+ * fetch: #1209's scoping of the streaming path is untouched.
+ *
+ * The runtime caveat is #1209's and it is measured, not assumed: whether the
+ * adapter aborts `c.req.raw.signal` at all is published on `/health` as
+ * `clientGoneDetect` (`fork/client-gone-detect.ts`). Where the verdict is
+ * `undetected`, this signal never fires and the admission behaves exactly as
+ * it did before #1635 — no claim is made that it does better.
+ */
+export function syncAdmissionSignal(c: Context): AbortSignal | undefined {
+  return c.req?.raw?.signal ?? undefined;
 }
 
 /**
@@ -2053,6 +2083,9 @@ export class ComposedHandler implements ModelHandler {
     // closes its connection — and every site that used to answer only the
     // call's deadline also answers the client's departure.
     const clientGone = syncClientAbortSignal(c, payload);
+    // #1635 — the admission's own signal: the same one for `stream:false`, and
+    // the request's raw signal for `stream:true`. See `syncAdmissionSignal`.
+    const admissionGone = syncAdmissionSignal(c);
     // This hop's entry in an internal call's hop log (advisor gateway only):
     // pushed on entry, so the log lists every hop whose handle() ran, and
     // filled with the signing arm once 5b has signed.
@@ -3265,6 +3298,18 @@ export class ComposedHandler implements ModelHandler {
               // budget — nominal, walk and non-cascade callers read undefined
               // and keep the unbounded FIFO.
               busyWaitMs: cascadeStepBusyWaitMs(c),
+              // #1635 — the CLIENT's signal, so a capped transport's FIFO never
+              // holds a waiter whose client is gone: it is spliced out, no
+              // slot, no upstream call. This is the ADMISSION signal, bound
+              // for `stream:true` too — `clientGone` is undefined there
+              // (#1209), and the measured dead population is streaming. It is a
+              // SEPARATE option from `signal` above: that one is this
+              // attempt's own signal (deadline clamp + call deadline), and it
+              // must not be widened to the client's. The catch below answers a
+              // rejected admission as client-gone, gated on the limiter's
+              // exact marker (never the error class, which transports
+              // re-label).
+              admissionSignal: admissionGone,
             })
           : fetchCurrent());
       } catch (error) {
@@ -3309,6 +3354,31 @@ export class ComposedHandler implements ModelHandler {
       // class (the class is still named in the line, which keeps a genuine
       // provider failure legible when the client happened to leave at the same
       // moment).
+      // #1635 — SPLICED: the limiter refused this admission because the client
+      // had already left. Nothing was issued, so nothing is owed — no stats
+      // event, no failure report or mark, no cascade step, no retry — and the
+      // answer is #1209's marked one. Two arrivals, one refusal: the client
+      // left while the request was queued behind a full cap (a waiter spliced
+      // out of the FIFO), or during a 429 backoff — that sleep holds no slot,
+      // so its retry meets a free one and is refused there too.
+      //
+      // The gate is the limiter's EXACT marker, not the signal: for a
+      // `stream:true` request the fetch signal above is `undefined`, so a
+      // splice keyed on it would fall through to the connection-error ladder
+      // and re-queue the body for a client that is gone. A fetch the client's
+      // own signal cancelled carries no marker and keeps its path below.
+      //
+      // It comes BEFORE the `clientGone?.aborted` branch below: for a
+      // `stream:false` request both are true at once, and the splice is the
+      // more precise fact — nothing was ever issued upstream.
+      if (isClientGoneError(error)) {
+        return this.answerClientGone(
+          `spliced from the concurrency queue — client closed the connection before this attempt took a slot (stream:${
+            payload?.stream === true
+          })`,
+          performance.now() - startTime
+        );
+      }
       if (clientGone?.aborted) {
         return this.answerClientGone(
           `upstream cancelled — stream:false client closed the connection before headers (${

@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { StepBusyError } from "../../handlers/shared/concurrency-limiter.js";
+import { StepBusyError, isClientGoneError } from "../../handlers/shared/concurrency-limiter.js";
 import type { RemoteProvider } from "../../handlers/shared/remote-provider-types.js";
 import { settleWithin } from "../../test-support/settle-within.js";
 import { OpenAIProviderTransport } from "./openai.js";
@@ -10,6 +10,19 @@ const mockProvider: RemoteProvider = {
   apiPath: "/v1/chat/completions",
   apiKeyEnvVar: "OPENCODE_API_KEY",
   prefixes: ["zen@"],
+};
+
+/**
+ * #1487 — a capped transport holds its slot until the response BODY ends, not
+ * until its headers arrive. A consumer that never reads the body therefore
+ * keeps the slot. Every real consumer reads or cancels what it is served; the
+ * capped pins below do the same, so none of them leaves a lease dangling
+ * across a test.
+ */
+const drained = async (p: Promise<Response>): Promise<Response> => {
+  const r = await p;
+  await r.text();
+  return r;
 };
 
 describe("OpenAIProviderTransport.getHeaders()", () => {
@@ -586,4 +599,170 @@ describe("OpenAIProviderTransport holds the concurrency slot for the response bo
       else process.env.CLAUDISH_CONCURRENCY_HOLD = prev;
     }
   }, 5000);
+});
+
+// #1635 — the hub served corpses: a waiter whose client left kept its FIFO
+// place, and when its turn came the transport called the provider anyway
+// (`stop=client-cancel` under 1 s after a 20-min wait). The wiring that kills
+// it: ComposedHandler hands the transport the client's signal, and the
+// transport hands it to the limiter's WAIT. A queued client-gone waiter must
+// make ZERO upstream fetches.
+//
+// PORT NOTE (main → v15) — on this branch the client's signal rides
+// `opts.admissionSignal`, NOT `opts.signal`: `opts.signal` is this attempt's
+// own signal (the deadline clamp, the internal call's deadline and, for a
+// non-streaming request, the client's departure) and it governs the FETCH and
+// the ladder's backoff sleep. #1209 deliberately keeps the STREAMING fetch
+// free of a client signal, and the measured dead population (hub po-2025,
+// 10/12 04:10Z-04:50Z, glm-5.4) was 45 dead requests — every one
+// `stream:true`, 0 `stream:false`. The admission therefore needs its own
+// option, at the client's scope, bound for a streaming request too.
+describe("OpenAIProviderTransport client-gone waiters (#1635)", () => {
+  test("a queued request whose client aborts makes ZERO upstream fetches", async () => {
+    const transport = new OpenAIProviderTransport(mockProvider, "glm-5.2", "test-key", 1);
+    let upstream!: ReadableStreamDefaultController<Uint8Array>;
+    // The holder's open, unread body keeps the only slot taken (#1487).
+    const holder = await transport.enqueueRequest(
+      async () =>
+        new Response(
+          new ReadableStream<Uint8Array>({
+            start(c) {
+              upstream = c;
+            },
+          }),
+          { status: 200 }
+        )
+    );
+    try {
+      const controller = new AbortController();
+      let waiterFetches = 0;
+      const waiter = transport.enqueueRequest(
+        async () => {
+          waiterFetches++;
+          return new Response('{"ok":true}', { status: 200 });
+        },
+        { admissionSignal: controller.signal }
+      );
+      // The waiter is queued behind the holder, its client then leaves.
+      await new Promise((r) => setTimeout(r, 10));
+      controller.abort();
+      const outcome = await settleWithin(waiter, 2000);
+      expect(outcome.status).toBe("rejected");
+      // #1635: the splice keeps the honest AbortError. openai.ts re-labels
+      // every OTHER AbortError as OpenAITimeoutError (and logs "timed out
+      // after 30s"); a client-gone waiter must not inherit that, or each
+      // departure writes a false timeout into the log the incident was
+      // diagnosed from. This assertion pins that bypass too.
+      expect((outcome as { status: "rejected"; reason: Error }).reason.name).toBe("AbortError");
+      expect(waiterFetches).toBe(0); // ZERO upstream calls for the departed client
+    } finally {
+      upstream.close();
+      await holder.text();
+    }
+    // The slot did not leak: the next request is served normally.
+    const next = await transport.enqueueRequest(() =>
+      Promise.resolve(new Response('{"ok":true}', { status: 200 }))
+    );
+    expect(next.status).toBe(200);
+  }, 8000);
+
+  // The review of PR #1638 (mutant O2): handing `acquire` the signal on the
+  // FIRST admission only stayed green on every pin above, while the gate below
+  // promises "a client that left during a 429 backoff must not be served by
+  // the retry either". This holds it: a departure BETWEEN two admissions.
+  test("the client signal applies at EVERY admission: a client that leaves during a 429 backoff gets no retry", async () => {
+    const transport = new OpenAIProviderTransport(mockProvider, "glm-5.2", "test-key", 1);
+    const controller = new AbortController();
+    let bFetches = 0;
+    const b = transport.enqueueRequest(
+      () => {
+        bFetches++;
+        if (bFetches === 1) {
+          // While this request backs off, A takes the only slot and holds it
+          // 1.5 s — the lease outlasts the whole backoff, so the RETRY
+          // admission is certain to find the limiter full (the #431 CR S1
+          // stage). #1487 — A reads its body as it arrives: its lease ends with
+          // its fetch and nothing is left dangling.
+          void drained(
+            transport.enqueueRequest(
+              () =>
+                new Promise<Response>((resolve) => {
+                  setTimeout(() => resolve(new Response('{"ok":true}', { status: 200 })), 1500);
+                })
+            )
+          ).then(() => {});
+          // The client leaves AFTER the first attempt was admitted and BEFORE
+          // the retry asks for its slot.
+          controller.abort();
+          return Promise.resolve(
+            new Response('{"error":"rate limited"}', {
+              status: 429,
+              headers: { "Retry-After": "0" },
+            })
+          );
+        }
+        return Promise.resolve(new Response('{"ok":true}', { status: 200 }));
+      },
+      { admissionSignal: controller.signal }
+    );
+
+    // Pre-fix under the mutant: the retry admitted without the signal, waited
+    // out A's lease and was SERVED to a client that had left.
+    // `settleWithin`, never a bare await: the red is this line, by name.
+    const outcome = await settleWithin(b, 6000);
+    expect(outcome.status).toBe("rejected");
+    expect(isClientGoneError((outcome as { status: "rejected"; reason: unknown }).reason)).toBe(
+      true
+    );
+    expect(bFetches).toBe(1); // the retry was never issued
+  }, 10000);
+
+  // Review of PR #1638, second gap: the pin above keeps the cap FULL at the
+  // retry (A holds the slot past the whole backoff), so it only exercises the
+  // refusal inside the limiter's capacity branch. The ladder sleeps OUTSIDE
+  // the slot; with nobody else queued the retry finds it FREE — and there the
+  // departure was not seen: the retry was admitted and fetched upstream.
+  test("a client that leaves during a 429 backoff gets no retry on a FREE slot either", async () => {
+    const transport = new OpenAIProviderTransport(mockProvider, "glm-5.2", "test-key", 1);
+    const limiter = Reflect.get(transport, "limiter") as { activeCount: number } | undefined;
+    const controller = new AbortController();
+    let bFetches = 0;
+    let firstAnswered!: () => void;
+    const first = new Promise<void>((r) => {
+      firstAnswered = r;
+    });
+    const b = transport.enqueueRequest(
+      () => {
+        bFetches++;
+        if (bFetches === 1) {
+          firstAnswered();
+          // A burst, no quota/plan wording: the ladder sleeps, then retries.
+          return Promise.resolve(
+            new Response('{"error":"rate limited"}', {
+              status: 429,
+              headers: { "Retry-After": "0.5" },
+            })
+          );
+        }
+        return Promise.resolve(new Response('{"ok":true}', { status: 200 }));
+      },
+      { admissionSignal: controller.signal }
+    );
+    await first;
+    // The discarded 429 gives its slot back BEFORE the sleep (#1487): the
+    // retry is certain to find the limiter free — the premise of this pin.
+    const deadline = Date.now() + 2000;
+    while (limiter?.activeCount !== 0) {
+      if (Date.now() > deadline) throw new Error("the discarded 429 kept its slot");
+      await new Promise((r) => setTimeout(r, 5));
+    }
+    controller.abort(); // the client leaves DURING the backoff sleep
+    // Pre-fix: the retry was admitted on the free slot and SERVED to a client
+    // that had left — a second upstream call for nobody.
+    const outcome = await settleWithin(b, 4000);
+    expect(outcome.status).toBe("rejected");
+    const reason = (outcome as { status: "rejected"; reason: unknown }).reason;
+    expect(isClientGoneError(reason)).toBe(true);
+    expect(bFetches).toBe(1); // the retry was never issued
+  }, 10000);
 });

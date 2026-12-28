@@ -203,7 +203,7 @@ export class AnthropicProviderTransport implements ProviderTransport {
    */
   async enqueueRequest(
     fetchFn: () => Promise<Response>,
-    opts?: { signal?: AbortSignal; busyWaitMs?: number }
+    opts?: { signal?: AbortSignal; busyWaitMs?: number; admissionSignal?: AbortSignal }
   ): Promise<Response> {
     // opts.busyWaitMs (#431 AC3) — same contract as the openai ladder: the
     // bound rides the FIRST admission only, so a StepBusyError can never be
@@ -215,7 +215,13 @@ export class AnthropicProviderTransport implements ProviderTransport {
       if (!this.limiter) return fn();
       // #1487 — the slot is held for the response BODY, not for the headers
       // (see OpenAIProviderTransport for the full text).
-      const release = await this.limiter.acquire(budget);
+      //
+      // #1635 — the CLIENT's signal rides the slot WAIT (`opts.admissionSignal`,
+      // not `opts.signal`: the latter is this attempt's own signal and is
+      // undefined for a streaming request). A waiter whose client left is
+      // spliced out of the FIFO instead of being served a corpse slot when
+      // its turn comes: no slot, no upstream call.
+      const release = await this.limiter.acquire(budget, opts?.admissionSignal);
       let response: Response;
       try {
         response = await fn();

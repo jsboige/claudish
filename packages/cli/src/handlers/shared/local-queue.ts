@@ -24,6 +24,7 @@
  */
 
 import { getLogLevel, log } from "../../logger.js";
+import { holdSlotForResponseBody } from "./concurrency-limiter.js";
 
 /**
  * Queued request with Promise callbacks
@@ -123,6 +124,14 @@ export class LocalModelQueue {
       LocalModelQueue.instance = new LocalModelQueue();
     }
     return LocalModelQueue.instance;
+  }
+
+  /**
+   * Test seam: drop the singleton so a spec starts from a fresh queue (its own
+   * maxParallel, counters and empty queue). Production never calls this.
+   */
+  static resetInstanceForTests(): void {
+    LocalModelQueue.instance = null;
   }
 
   /**
@@ -276,6 +285,22 @@ export class LocalModelQueue {
     request.detach?.();
     request.detach = undefined;
 
+    // #1567: a local generation is NOT over at its headers. The slot must bound
+    // concurrent GENERATIONS, not concurrent header waits — so it is held until
+    // the response BODY ends (or is cancelled): the same headers-vs-body class
+    // `holdSlotForResponseBody` already closes for the other limiters (#1487).
+    // Exactly one release per request — by the body wrapper on success, or
+    // inline on an error path that has no body to wait for.
+    let released = false;
+    const release = () => {
+      if (released) return;
+      released = true;
+      this.activeRequests--;
+      if (this.queue.length > 0) {
+        this.processQueue();
+      }
+    };
+
     try {
       const response = await request.fetchFn();
 
@@ -305,16 +330,18 @@ export class LocalModelQueue {
             }
           }
 
-          // Retry succeeded
+          // Retry succeeded — hold the slot until THIS body ends too.
           this.totalProcessed++;
-          request.resolve(retryResponse);
+          request.resolve(
+            holdSlotForResponseBody(retryResponse, release, `${request.providerId} (OOM retry)`)
+          );
           return;
         }
       }
 
-      // Success (no OOM)
+      // Success (no OOM) — hold the slot until the body ends.
       this.totalProcessed++;
-      request.resolve(response);
+      request.resolve(holdSlotForResponseBody(response, release, request.providerId));
     } catch (error) {
       // Network error or other exception
       this.totalErrors++;
@@ -322,13 +349,9 @@ export class LocalModelQueue {
         log(`[LocalQueue] Request failed for ${request.providerId}: ${error}`);
       }
       request.reject(error instanceof Error ? error : new Error(String(error)));
-    } finally {
-      this.activeRequests--;
-
-      // Trigger next batch if queue still has items
-      if (this.queue.length > 0) {
-        this.processQueue();
-      }
+      // No body to hold — an error/abort path releases its slot now, still
+      // advancing the queue: `release()` is the single advance point.
+      release();
     }
   }
 
