@@ -1,65 +1,54 @@
-import { afterAll, describe, expect, test } from "bun:test";
-import { readFileSync } from "node:fs";
-import { catalogOrigin } from "../providers/catalog-client.js";
-import { withBundledListScope } from "../providers/catalog-reachability.js";
-import { RefusingHandler } from "../providers/wire-handler.js";
-import { createHandlerSet } from "./handler-set.js";
+import { describe, test } from "bun:test";
+import { runRoutingContractChild } from "../test-helpers/routing-contract-child.js";
 
-// The test preload gives this file a fresh HOME with no catalog file, and turns
-// the bundled recommended list off; this file is about the bundled list, so it
-// turns it back on.
-const savedBundledList = process.env.CLAUDISH_DISABLE_BUNDLED_LIST;
-process.env.CLAUDISH_DISABLE_BUNDLED_LIST = "0";
-afterAll(() => {
-  if (savedBundledList === undefined) delete process.env.CLAUDISH_DISABLE_BUNDLED_LIST;
-  else process.env.CLAUDISH_DISABLE_BUNDLED_LIST = savedBundledList;
-});
-
-type BundledEntry = { modelId: string; aggregators?: { route?: { routeId?: string } }[] };
-const bundled = JSON.parse(
-  readFileSync(new URL("../providers/bundled-recommended-list.json", import.meta.url), "utf8")
-) as { entries: BundledEntry[] };
-const withoutOpenRouter = bundled.entries.find(
-  (e) => !(e.aggregators ?? []).some((a) => a.route?.routeId === "openrouter")
-)?.modelId;
+/**
+ * An explicit `openrouter@` spec, offline, with the bundled recommended list
+ * as the catalog.
+ *
+ * WHY a child process: the catalog is read at TWO doors — the process
+ * snapshot (`getCatalogSnapshot`) and the disk at the default path
+ * (`readAllModelsCache(ALL_MODELS_CACHE_PATH)`, which `resolveConnection`
+ * reads directly). Pinning the first inside this process leaves the second on
+ * the SHARED home of a CI job, where a sibling file's refresh writes a real
+ * catalog: the refusal then never happens, the handler reaches OpenRouter
+ * instead, and this file's four assertions answer `disk` where `bundled` was
+ * expected. Measured on CI run 52239671480 (job `hermetic · rest 6/9`).
+ *
+ * The checks therefore run in a child process whose HOME is its own
+ * (`runRoutingContractChild`): the catalog path is under a directory no
+ * sibling can write, the bundled list answers, and the shared home is not
+ * touched at all — neither read nor deleted.
+ */
+const CHILD = new URL("./test-helpers/offline-openrouter-child.ts", import.meta.url).pathname;
 
 describe("an explicit openrouter@ spec offline, with the bundled recommended list as the catalog", () => {
-  test("the scope makes the bundled list the catalog", () => {
-    withBundledListScope(() => expect(catalogOrigin()).toBe("bundled"));
-  });
+  test(
+    "the scope makes the bundled list the catalog",
+    () => runRoutingContractChild(CHILD, "scope"),
+    20_000
+  );
 
-  test("a model outside the bundled list is refused", () => {
-    const set = createHandlerSet({ port: 0 });
-    withBundledListScope(() => {
-      const handler = set.openRouter("openrouter@vendor/no-such-model-anywhere", undefined, true);
-      expect(handler).toBeInstanceOf(RefusingHandler);
-    });
-  });
+  test(
+    "a model outside the bundled list is refused",
+    () => runRoutingContractChild(CHILD, "outside"),
+    20_000
+  );
 
-  test("a bundled model with no bundled OpenRouter connection is refused", () => {
-    expect(withoutOpenRouter).toBeDefined();
-    const set = createHandlerSet({ port: 0 });
-    withBundledListScope(() => {
-      const handler = set.openRouter(`openrouter@${withoutOpenRouter}`, undefined, true);
-      expect(handler).toBeInstanceOf(RefusingHandler);
-    });
-  });
+  test(
+    "a bundled model with no bundled OpenRouter connection is refused",
+    () => runRoutingContractChild(CHILD, "no-connection"),
+    20_000
+  );
 
-  test("the refusal answers 400 and names the bundled recommended list", async () => {
-    const set = createHandlerSet({ port: 0 });
-    const handler = withBundledListScope(() =>
-      set.openRouter("openrouter@vendor/no-such-model-anywhere", undefined, true)
-    );
-    const response = await handler.handle({} as never, {});
-    expect(response.status).toBe(400);
-    expect(await response.text()).toContain("not in the bundled recommended list");
-  });
+  test(
+    "the refusal answers 400 and names the bundled recommended list",
+    () => runRoutingContractChild(CHILD, "answer"),
+    20_000
+  );
 
-  test("a hop of a routing chain is not refused: only a named spec is", () => {
-    const set = createHandlerSet({ port: 0 });
-    withBundledListScope(() => {
-      const handler = set.openRouter("openrouter@vendor/no-such-model-anywhere");
-      expect(handler).not.toBeInstanceOf(RefusingHandler);
-    });
-  });
+  test(
+    "a hop of a routing chain is not refused: only a named spec is",
+    () => runRoutingContractChild(CHILD, "hop"),
+    20_000
+  );
 });
