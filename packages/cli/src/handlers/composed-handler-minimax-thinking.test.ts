@@ -10,6 +10,15 @@
  * honors adaptive — live probe 2026-09-23). Non-vacuity: reverting the handler
  * line to `claudeRequest?.thinking?.type === "enabled"` turns the adaptive
  * test red.
+ *
+ * #2071 (v15): the dialect is composed EXPLICITLY in `run()`. v15 never picks
+ * a dialect by model name — the catalog connection (`vendor: "minimax"`) and,
+ * since #2059, the Anthropic-compatible profile supply it in production — and
+ * only the leaf predicate (`client-thinking.ts`) had been carried over: nothing
+ * read it. With no dialect in the composition nothing filtered, so the two
+ * "receives its thinking blocks" rows were green while a real client lost its
+ * reasoning. Composed with the MiniMax dialect on the unmodified tree they go
+ * red (4 fail / 4 pass), which is the measurement #2071 asked for first.
  */
 import { afterEach, describe, expect, test } from "bun:test";
 import { Hono } from "hono";
@@ -94,6 +103,7 @@ function upstreamWithThinking(withSignature = false): Response {
 async function run(thinking: unknown, withSignature = false): Promise<string> {
   const handler = new ComposedHandler(makeTransport(), MODEL, MODEL, 8472, {
     adapter: new AnthropicAPIFormat(MODEL),
+    dialect: new MiniMaxModelDialect(MODEL, "anthropic-sse"),
   });
   const payload: any = {
     model: MODEL,
@@ -139,10 +149,10 @@ describe("MiniMax thinking filter through ComposedHandler (#237 review)", () => 
     expect(body).toContain("It's 12:00.");
   });
 
-  // replatform/v14 (sync #919): the test.skip entries below pin main-only seams that
-  // are not ported to v14 (see the PR #919 landing inventory). Re-enable each as its
-  // port lands.
-  test.skip("disabled client gets the answer without the unrequested thinking", async () => {
+  // #2071: un-skipped. It is the other side of the port — the dialect is
+  // composed, the client said `disabled`, so the filter runs. Red when the
+  // clause in anthropic-sse.ts stops consulting the dialect.
+  test("disabled client gets the answer without the unrequested thinking", async () => {
     delete process.env.CLAUDISH_MINIMAX_THINKING;
     const body = await run({ type: "disabled" });
     expect(body).not.toContain("thinking_delta");
@@ -164,7 +174,16 @@ describe("forced policy passes thinking blocks through (#295 chain)", () => {
   // think for a client that did not ask — so the response's thinking block
   // (and its signature, without which the client cannot legally echo it)
   // must REACH the client, or it can never hold, echo, and restart the chain.
-  test("forced + client silent: the thinking block and signature reach the client", async () => {
+  //
+  // Still main-only, and MEASURED so since #2071 composed the MiniMax dialect
+  // in `run()`: v15 reads no `CLAUDISH_MINIMAX_THINKING` policy, so a silent
+  // client receives no thinking block whatever the env line says — both rows
+  // went red the moment the dialect was in the composition (unmodified v15
+  // tree: 4 fail / 4 pass). Before that they were green for the same wrong
+  // reason as the two rows above: nothing filtered. Re-enable each when the
+  // policy port lands. Until then the forced STATE (emit filter off) is
+  // exercised on the inbound side only, by the #324 B1 block below.
+  test.skip("forced + client silent: the thinking block and signature reach the client", async () => {
     process.env.CLAUDISH_MINIMAX_THINKING = "forced";
     const body = await run(undefined, true);
     expect(body).toContain("thinking_delta");
@@ -174,17 +193,18 @@ describe("forced policy passes thinking blocks through (#295 chain)", () => {
     expect(body).toContain("message_stop");
   });
 
-  test("forced:n budget variant behaves the same", async () => {
+  test.skip("forced:n budget variant behaves the same", async () => {
     process.env.CLAUDISH_MINIMAX_THINKING = "forced:8000";
     const body = await run(undefined);
     expect(body).toContain("thinking_delta");
     expect(body).toContain("message_stop");
   });
 
-  // The filter's original purpose stands when the policy is NOT forced:
-  // passthrough + silent client still strips the unrequested thinking
-  // (the leak this filter exists for, unchanged by #295).
-  test.skip("passthrough policy + silent client: unrequested thinking still stripped", async () => {
+  // The filter's original purpose stands for a client that did not ask:
+  // the leak this filter exists for. #2071 un-skipped the row and dropped
+  // "passthrough policy" from its name — there is no policy on v15; what is
+  // measured is the dialect's filter against a silent client.
+  test("silent client: unrequested thinking still stripped", async () => {
     delete process.env.CLAUDISH_MINIMAX_THINKING;
     const body = await run(undefined);
     expect(body).not.toContain("thinking_delta");

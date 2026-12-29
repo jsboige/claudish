@@ -178,6 +178,7 @@ import {
 // #431 AC3 — the bounded-wait rejection the cascade answers with a skip.
 // #1209 (2/2) — the marked answer to a client that closed its connection.
 import { buildClientGoneResponse } from "./shared/client-gone.js";
+import { clientRequestedThinking } from "./shared/client-thinking.js";
 import {
   type CodexUsageLimit,
   parseCodexUsageLimit,
@@ -5835,6 +5836,9 @@ export class ComposedHandler implements ModelHandler {
           // do the same to the base's wire-keyed `true` for every other model
           // on this wire (qtoken@'s qwen / glm / deepseek models).
           adapter: (this.modelAdapter ?? adapter) as BaseAPIFormat,
+          // Filter only what the client did not ask for (see parser opts) —
+          // `adaptive` is a request too, not just `enabled` (#239, #2071).
+          clientRequestedThinking: clientRequestedThinking(claudeRequest?.thinking),
           onToolCallObserved: observeToolCall,
           // Same seed contract as the other parsers: a synthetic opening after
           // an in-stream error must retain the previous context size.
