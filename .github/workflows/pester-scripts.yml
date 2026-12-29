@@ -73,10 +73,30 @@ jobs:
   pester-scripts:
     runs-on: windows-latest
     timeout-minutes: 30
+    env:
+      # The axis names a LEG (#2089, the port of #1320). The files of each leg
+      # live in scripts/tests/ci-suites.ps1 - one table shared with the
+      # partition guard - so "every *.Tests.ps1 runs in exactly one leg" is a
+      # test, not a comment. ci-pester.ps1 calls the hermetic runner ONCE PER
+      # FILE and prints one FILE-DURATION line per file, so the next drift is
+      # visible before a leg reaches the cap.
+      SUITE: ${{ matrix.suite }}
     strategy:
       fail-fast: false
       matrix:
         shell: [pwsh, powershell]
+        # #2089: the suite axis. Without it each leg runs the WHOLE
+        # scripts/tests directory. The two jobs of this branch were measured
+        # at 1620 s and 1641 s (run 51758320641, 25/12) and 1640 s and 1650 s
+        # (run 51385799956, 23/12) of the 1800 s cap - about 90 % of it, a
+        # cancelled leg away from a scripts PR with no Pester verdict at all.
+        # A leg that crosses the cap is CANCELLED, not failed (#1320's
+        # founding incident: cancelled on main on 30/11 at 12:56Z).
+        # The legs and their files are in scripts/tests/ci-suites.ps1; the
+        # balance is measured on CI walls (run 52439018338, 29/12: the drain
+        # job 985 s / 992 s, the two rest legs rebalanced to about 445 s each
+        # of test time).
+        suite: [drain, rest-1, rest-2]
     steps:
       - uses: actions/checkout@v5
 
@@ -108,14 +128,17 @@ jobs:
         run: |
           $n = (Get-ChildItem -Recurse ./scripts/tests -Filter *.Tests.ps1 | Select-String -Pattern '-Tag HostBound' -SimpleMatch).Count
           Write-Host "HOSTBOUND-EXCLUDED: $n test(s) tagged HostBound skipped on CI (pass on seats; diagnosis: #1096)"
-          & ./scripts/tests/run-pester.ps1 -ExcludeTagFilter HostBound
+          # #2089: the leg is named by the matrix; ci-pester.ps1 resolves it
+          # through scripts/tests/ci-suites.ps1 and runs one file per
+          # invocation, printing the per-file duration of each.
+          & ./scripts/tests/ci-pester.ps1 -Lane pwsh -Suite $env:SUITE -ExcludeTagFilter HostBound
       - name: Pester suite (powershell 5.1, hermetic runner)
         if: matrix.shell == 'powershell'
         shell: powershell
         run: |
           $n = (Get-ChildItem -Recurse ./scripts/tests -Filter *.Tests.ps1 | Select-String -Pattern '-Tag HostBound' -SimpleMatch).Count
           Write-Host "HOSTBOUND-EXCLUDED: $n test(s) tagged HostBound skipped on CI (pass on seats; diagnosis: #1096)"
-          & ./scripts/tests/run-pester51.ps1 -ExcludeTagFilter HostBound
+          & ./scripts/tests/ci-pester.ps1 -Lane win51 -Suite $env:SUITE -ExcludeTagFilter HostBound
 
   # #1918: the Windows-only tests. Two tests of this tree are gated on the
   # Windows platform, both written at the call (no alias, so no describe of
@@ -134,15 +157,17 @@ jobs:
   # packages/ alone never starts it.
   #
   # A JOB OF ITS OWN, not a step of the job above - where this port departs
-  # from main, which has suite legs and puts the step in its shortest. Here
-  # the Pester job is two legs and each runs the whole scripts/tests
-  # directory: 27 min 00 s and 27 min 20 s (pwsh), 27 min 21 s and 27 min 30 s
-  # (powershell), against a 30-minute cap - runs 51758320641 (25/12) and
-  # 51385799956 (23/12). The bun install and the run would cost a leg some
-  # two minutes it does not have, and a leg cancelled at the cap loses its
-  # Pester verdict with it. This job has no interpreter axis (bun is the same
-  # under pwsh and powershell) and a short timeout of its own, so its red is
-  # read on its own line.
+  # from main, which has suite legs and puts the step in its shortest. Until
+  # #2089 the reason was wall: the Pester job was two legs and each ran the
+  # whole scripts/tests directory - 27 min 00 s and 27 min 20 s (pwsh), 27 min
+  # 21 s and 27 min 30 s (powershell), against a 30-minute cap; runs
+  # 51758320641 (25/12) and 51385799956 (23/12). The legs now run one file
+  # list each (scripts/tests/ci-suites.ps1), so that reason is gone. The job
+  # stays separate on its own merits: it has no interpreter axis (bun is the
+  # same under pwsh and powershell) and a short timeout of its own, so its red
+  # is read on its own line, and no Pester leg pays for a bun install. Moving
+  # it into a leg is a decision for the balance #2089 measures, not a
+  # consequence of this port.
   #
   # No Python: the manifest of this tree lists no pytest group. The day one is
   # listed, install a pinned 3.12 here as main does - the wiring pins
