@@ -94,9 +94,19 @@ jobs:
         # founding incident: cancelled on main on 30/11 at 12:56Z).
         # The legs and their files are in scripts/tests/ci-suites.ps1; the
         # balance is measured on CI walls (run 52439018338, 29/12: the drain
-        # job 985 s / 992 s, the two rest legs rebalanced to about 445 s each
-        # of test time).
-        suite: [drain, rest-1, rest-2]
+        # job 985 s / 992 s, the rest legs rebalanced on its per-file walls -
+        # run 52442417953 measured them at 430.8 s / 427.2 s and 448.0 s /
+        # 366.1 s of test time, against 555.3 s / 526.5 s and 286.9 s /
+        # 315.5 s before).
+        # #1689 (the port, #2089): the drain file was the heaviest leg by
+        # far - 960.6 s / 962.4 s of test time against 555.3 s for the next
+        # leg. It is cut in two on a Describe boundary: `drain` is the
+        # gesture, `drain-wait` the wait and its readers, the same cut as
+        # main's. The cap is unchanged and no test is skipped or removed;
+        # the line to hold is 75 % of the cap (1350 s) per drain leg. This
+        # branch has no `drain-lag` leg: the #1617 lag-gate Describe is not
+        # ported here.
+        suite: [drain, drain-wait, rest-1, rest-2]
     steps:
       - uses: actions/checkout@v5
 

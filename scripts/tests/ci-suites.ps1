@@ -24,7 +24,7 @@
 # (run 52439018338, 29/12; pwsh 7 / Windows PowerShell 5.1), the runner
 # calling one file per invocation:
 #
-#   drain                    960.6 s / 962.4 s   1 file
+#   claudish-drain.Tests.ps1   960.6 s / 962.4 s   (one file then; #1689 cut it in two)
 #   fleet-matrix             137.4 s / 136.6 s
 #   watchdog-wedge           132.9 s / 131.0 s
 #   watchdog-relaunch        127.2 s / 116.1 s
@@ -46,16 +46,42 @@
 # on CI. A file can move from one leg to the other on wall drift; the guard
 # stays green either way, the 60 % line (1080 s) is what the balance protects.
 #
-# The drain leg is a ONE-FILE leg because that file alone is the heavy one
-# here (960.6 s of the cap against 443.8 s for the longest rest leg). It is
-# cut in two on a Describe boundary by #2089's third port, which measures the
-# two halves; until then it is the heaviest leg of the three.
+# The drain legs are ONE-FILE legs, each on its own file (#1689, the port of
+# this branch):
+#   - `drain` is THE GESTURE (the -Recreate guards, the cascade guards, the
+#     #368 tick, the admission freeze). As one file with the wait half it was
+#     the heaviest leg of the run above, 960.6 s / 962.4 s against 555.3 s
+#     for the next leg, and it grows with every drain change.
+#   - `drain-wait` is THE WAIT AND ITS READERS (the journal reader, -Detach,
+#     the observe clamp, the /health readers): the other half of that file,
+#     cut on a Describe boundary. The cut is main's, so the two branches hold
+#     the same two halves; the header of claudish-drain.Tests.ps1 says which
+#     Describe is where.
+#
+# The cut, MEASURED on the CI of this port (run 52454076871, 29/12; pwsh 7 /
+# Windows PowerShell 5.1) - the JOB-DURATION of each leg, the runner calling
+# one file per invocation, against the 960.6 s / 962.4 s of the single file:
+#
+#   leg          pwsh       5.1     files   tests
+#   drain        692.2 s    695.6 s     1      54
+#   drain-wait   273.1 s    267.6 s     1      41
+#   rest-1       369.8 s    423.6 s    17     437
+#   rest-2       366.1 s    435.1 s    18     655
+#
+# The heaviest leg of the run is the drain gesture at 695.6 s - 51 % of the
+# line to hold, where the single file stood at 71 % of it.
+# The line to hold is 75 % of the cap (1350 s) for every drain leg. This
+# branch has no `drain-lag` leg: the lag-gate Describe of main (#1617) is
+# not ported here.
 #
 # Pure ASCII on purpose (no BOM needed, see encoding-bom.Tests.ps1).
 function Get-ClaudishPesterSuites {
     return [ordered]@{
         'drain' = @(
             'claudish-drain.Tests.ps1'
+        )
+        'drain-wait' = @(
+            'claudish-drain-wait.Tests.ps1'
         )
         'rest-1' = @(
             'fleet-matrix.Tests.ps1',

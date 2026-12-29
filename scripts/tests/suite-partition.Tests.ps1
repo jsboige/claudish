@@ -11,13 +11,16 @@
 #   - a *.Tests.ps1 in a SUBDIRECTORY: the guard must walk the way the runner
 #     walks, or a nested file is run on CI and invisible here;
 #   - two test files with the same name: the table is keyed by NAME, so a twin
-#     would run in one leg and be indistinguishable here.
+#     would run in one leg and be indistinguishable here;
+#   - a drain leg that grew a second file, or a drain leg that carries the
+#     OTHER drain file (#1689): the drain legs are one-file legs, each on its
+#     own half of the old drain file.
 # It is itself a *.Tests.ps1, so the table must carry it too - the guard eats
 # its own dog food, and a green run proves it does.
 #
 # The leg-SHAPE assertions (which legs exist, how many rest legs, the one-file
-# drain legs of #1689) belong to the ports that shape the legs; this file
-# proves the partition itself, and is true of every one of them.
+# drain legs) live here since the legs have their final shape: `drain`,
+# `drain-wait`, and two rest legs.
 #
 # Pure ASCII on purpose (no BOM needed, see encoding-bom.Tests.ps1).
 Describe 'Pester suite partition (#2089)' {
@@ -33,9 +36,18 @@ Describe 'Pester suite partition (#2089)' {
         }
     }
 
-    It 'declares a drain leg and at least one rest leg' {
-        ($script:SuiteNames -contains 'drain') | Should -BeTrue
-        @($script:SuiteNames | Where-Object { $_ -like 'rest*' }).Count | Should -BeGreaterOrEqual 1
+    It 'declares the drain and drain-wait legs and two rest legs' {
+        @($script:SuiteNames | Where-Object { $_ -like 'rest-*' }) | Should -Be @('rest-1', 'rest-2')
+        @($script:SuiteNames | Where-Object { $_ -like 'drain*' }) | Should -Be @('drain', 'drain-wait')
+    }
+
+    It 'keeps every drain leg a one-file leg, on its own file (#1689)' {
+        $expected = [ordered]@{ 'drain' = 'claudish-drain.Tests.ps1'; 'drain-wait' = 'claudish-drain-wait.Tests.ps1' }
+        foreach ($s in $expected.Keys) {
+            $files = @(Get-ClaudishPesterSuiteFiles $s)
+            $files.Count | Should -Be 1 -Because ("leg '{0}': one file per drain leg is the split of #1689, it carries {1}" -f $s, ($files -join ', '))
+            $files | Should -Be @($expected[$s]) -Because ("leg '{0}' runs its own half of the drain file" -f $s)
+        }
     }
 
     It 'lists only files that exist in this directory' {
