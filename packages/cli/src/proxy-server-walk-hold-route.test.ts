@@ -33,6 +33,12 @@
  *   H11 9 — excluded: no session, the liveness probe, x-claudish-no-failover
  *   H12 5 — the held step SKIPS this request (content refusal: a 200 turn with
  *          `x-claudish-step-skip: content`) ⇒ hold dropped, nominal first
+ *   H13   — review, blocking (P1): after that skip, the answer the NOMINAL
+ *          serves carries no notice naming the held step
+ *   H14   — review, blocking (P2): after that skip, the nominal reads the
+ *          request WITHOUT the held step's request-side note
+ *   H15   — review (P2, the notes armed on the hub): same for the persistence
+ *          note (#1751) and the compaction note (#2030)
  *
  * The route is exercised for real (an ephemeral port, a fetch stub for the
  * upstream) — no `Bun.serve` stub (#604): once a node:http server has lived in
@@ -105,6 +111,10 @@ const SANDBOX_ENV_KEYS = [
   "CLAUDISH_FAILOVER_WALK_HOLD_MS",
   "CLAUDISH_FAILOVER_WALK_HOLD_FRESH_MS",
   "CLAUDISH_FAILOVER_WALK_HOLD_LAST",
+  // #1751 / #2030 — the two other request-side notes a held attempt appends;
+  // listed for the held step only by H15.
+  "CLAUDISH_PERSISTENCE_NOTE_MODELS",
+  "CLAUDISH_COMPACTION_NOTE_MODELS",
   "CLAUDISH_PROXY_KEY",
   "CLAUDISH_PROXY_KEY_PREVIOUS",
   "CLAUDISH_CAPTURE_DIR",
@@ -134,6 +144,9 @@ let endpointStatus: Record<string, number> = {};
  *  which the handler turns into a labeled 200 turn carrying
  *  `x-claudish-step-skip: content; code=DataInspectionFailed`. */
 let endpointShape: Record<string, "content" | undefined> = {};
+/** The request bodies sent to each fake endpoint, in order — what the
+ *  SERVING model reads (#747 / #2004 request-side notes). */
+let sentBodies: Record<string, string[]> = {};
 
 function healthySSE(): Response {
   const chunk = (delta: any, finish_reason: string | null = null) =>
@@ -236,10 +249,11 @@ function writeTestConfig(extra: Record<string, unknown> = {}): void {
   );
 }
 
-/** A turn of a NAMED session — the session is the hold's key. */
+/** A turn of a NAMED session — the session is the hold's key. `text` replaces
+ *  the user's message (H15 sends a condensation). */
 async function postMessage(
   model: string,
-  opts: { session?: string; headers?: Record<string, string> } = {}
+  opts: { session?: string; headers?: Record<string, string>; text?: string } = {}
 ): Promise<Response> {
   return realFetch(`http://127.0.0.1:${PROXY_PORT}/v1/messages`, {
     method: "POST",
@@ -254,7 +268,7 @@ async function postMessage(
       max_tokens: 64,
       stream: false,
       ...(opts.session ? { metadata: { user_id: { session_id: opts.session } } } : {}),
-      messages: [{ role: "user", content: "say hi" }],
+      messages: [{ role: "user", content: opts.text ?? "say hi" }],
     }),
   });
 }
@@ -283,6 +297,7 @@ beforeEach(() => {
   failoverLog = [];
   endpointStatus = {};
   endpointShape = {};
+  sentBodies = {};
   configExisted = existsSync(REAL_CONFIG_PATH);
   configBackup = configExisted ? readFileSync(REAL_CONFIG_PATH, "utf-8") : null;
   mkdirSync(CONFIG_DIR, { recursive: true });
@@ -299,6 +314,8 @@ beforeEach(() => {
     if (!url.startsWith(UPSTREAM_BASE)) return realFetch(input, init);
     const which = url.slice(UPSTREAM_BASE.length + 1, UPSTREAM_BASE.length + 3);
     calls[which] = (calls[which] ?? 0) + 1;
+    if (!sentBodies[which]) sentBodies[which] = [];
+    sentBodies[which].push(typeof init?.body === "string" ? init.body : "");
     const status = endpointStatus[which] ?? (which === "nm" ? 529 : 200);
     if (endpointShape[which] === "content") return contentRefusal400();
     if (status === 529) return overload529();
@@ -627,5 +644,97 @@ describe("#2075 — the walk hold: a served session keeps its step while the nom
     expect(calls.nm).toBe(3);
     expect(giveUps()).toBe(1);
     expect(failoverLog.some((l) => l.includes("[Failover] WALK-HOLD sonnet"))).toBe(false);
+  }, 30_000);
+
+  test("H13 (review P1): a held step that SKIPS leaves no notice on the answer the NOMINAL serves", async () => {
+    await spin();
+    resetWalk();
+    process.env.CLAUDISH_FAILOVER_WALK_HOLD_MS = "60000";
+    await postMessage("claude-sonnet-5", { session: "sess-hold" });
+    expect(calls.s0).toBe(1); // served by s0 → the hold is written
+
+    // The held step now refuses this request on the content class, and the
+    // nominal — the plan that contended — answers. The hold gives up, today's
+    // path runs, and the NOMINAL serves the request.
+    endpointShape.s0 = "content";
+    endpointStatus.nm = 200;
+    const r = await postChat("claude-sonnet-5", "sess-hold");
+    expect(r.status).toBe(200);
+    await r.text();
+    expect(calls.s0).toBe(2); // the held attempt, which refused…
+    expect(calls.nm).toBe(2); // …then the nominal, which served
+    expect(r.headers.get("x-claudish-served-model")).toBe("fake-nom");
+    // #1515 — the notice rides the header on this ingress, and there is none
+    // to ride: the held step did NOT serve this request and the nominal is not
+    // a substitution. Before the fix the header named `s0-ep@fake-s0` "while
+    // the nominal stays contended" on an answer the nominal had just produced.
+    expect(r.headers.get("x-claudish-failover-notice")).toBeNull();
+    // The refusal is announced where it belongs: the countable give-up line.
+    expect(
+      failoverLog.some(
+        (l) => l.includes("[Failover] WALK-HOLD-GIVE-UP sonnet") && l.includes("skip content")
+      )
+    ).toBe(true);
+    expect(failoverLog.some((l) => l.includes("[Failover] WALK-HOLD sonnet"))).toBe(false);
+  }, 30_000);
+
+  test("H14 (review P2): with the request note on, the nominal reads the request WITHOUT the held step's note", async () => {
+    await spin();
+    resetWalk();
+    process.env.CLAUDISH_FAILOVER_WALK_HOLD_MS = "60000";
+    process.env.CLAUDISH_FAILOVER_REQUEST_NOTE = "1"; // #2004: the note the SERVING model reads
+    await postMessage("claude-sonnet-5", { session: "sess-hold" });
+    expect(calls.s0).toBe(1);
+
+    endpointShape.s0 = "content";
+    endpointStatus.nm = 200;
+    sentBodies = {};
+    const r = await postChat("claude-sonnet-5", "sess-hold");
+    expect(r.status).toBe(200);
+    await r.text();
+    // The held step's own attempt DID read its note — that is the #747
+    // contract for the model the request is sent to.
+    expect(sentBodies.s0).toHaveLength(1);
+    expect(sentBodies.s0[0]).toContain("s0-ep@fake-s0");
+    // The nominal is another model: it receives the request the client sent.
+    // The note names a step that refused, and "the nominal did not serve this
+    // request" would be false of the very body it rides on.
+    expect(sentBodies.nm).toHaveLength(1);
+    expect(sentBodies.nm[0]).not.toContain("s0-ep@fake-s0");
+    expect(sentBodies.nm[0]).not.toContain("while the nominal stays contended");
+    expect(sentBodies.nm[0]).not.toContain("You are serving this session as");
+  }, 30_000);
+
+  test("H15 (review P2, the two notes armed on the hub): the nominal reads the request without the held step's persistence and compaction notes", async () => {
+    await spin();
+    resetWalk();
+    process.env.CLAUDISH_FAILOVER_WALK_HOLD_MS = "60000";
+    // #1751 and #2030 — keyed on the concrete that serves, like the serving
+    // note; listed for the HELD step only, so a note found on the nominal's
+    // body can only have leaked from the held attempt.
+    process.env.CLAUDISH_PERSISTENCE_NOTE_MODELS = "fake-s0";
+    process.env.CLAUDISH_COMPACTION_NOTE_MODELS = "fake-s0";
+    await postMessage("claude-sonnet-5", { session: "sess-hold" });
+    expect(calls.s0).toBe(1);
+
+    endpointShape.s0 = "content";
+    endpointStatus.nm = 200;
+    sentBodies = {};
+    // A condensation — the one request the compaction note (#2030) is for.
+    const condensation =
+      "Your task is to create a detailed summary of the conversation so far. Do not call any tools.";
+    const r = await postMessage("claude-sonnet-5", { session: "sess-hold", text: condensation });
+    expect(r.status).toBe(200);
+    await r.text();
+    // The held step's own attempt read both notes.
+    expect(sentBodies.s0).toHaveLength(1);
+    expect(sentBodies.s0[0]).toContain("Operator note (claudish)");
+    expect(sentBodies.s0[0]).toContain("## Compact Instructions");
+    // The nominal is not a listed target and did not refuse: its body carries
+    // neither note — and it is the condensation the client sent.
+    expect(sentBodies.nm).toHaveLength(1);
+    expect(sentBodies.nm[0]).not.toContain("Operator note (claudish)");
+    expect(sentBodies.nm[0]).not.toContain("## Compact Instructions");
+    expect(sentBodies.nm[0]).toContain("create a detailed summary of the conversation so far");
   }, 30_000);
 });

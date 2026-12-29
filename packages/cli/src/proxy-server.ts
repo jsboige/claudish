@@ -2563,6 +2563,25 @@ export async function createProxyServer(
           return { served: walkServed(targetResp) };
         }
         if (targetResp.ok) {
+          // #2075 (review, blocking): a HELD step that answers a step-skip is
+          // NOT serving this request — the 200 shapes are refusals (the
+          // context recovery turn, the content-refusal labeled turn) — and
+          // the caller hands the request back to today's path, where the
+          // NOMINAL serves it. Nothing of this attempt may survive that
+          // hand-off:
+          //  • no notice record — the nominal's own record is a no-op by
+          //    design (`!step && !via` returns early), so a record written
+          //    here would be the one the banner reads, naming a step that
+          //    refused while the nominal served;
+          //  • no notes on the body — the `finally` restores them only while
+          //    `walkNoteServed` is false, so the nominal reads the request the
+          //    client sent, not one annotated for the held step;
+          //  • no success bookkeeping — a refusal is not a step's success.
+          // The answer itself is still returned: the caller cancels it (it
+          // carries the skip header the give-up line reports) and follows
+          // today's path.
+          const heldSkip = serveOpts.hold === true ? readStepSkip(targetResp) : null;
+          if (heldSkip !== null) return { served: walkServed(targetResp) };
           walkNoteServed = true;
           // #1515: this request WAS substituted — the WALK served it —
           // and a substitution is announced (doctrine). The loop's own
