@@ -261,7 +261,10 @@ export async function fetchOpenRouterAnthropicIds(
     for (const row of data ?? []) {
       if (typeof row?.id !== "string") continue;
       const id = normalizeAnthropicModelId(row.id);
-      const version = id && versionSegments(id);
+      // Narrowed by an early exit, not by `id && ...`: that expression types
+      // as `"" | number[] | null`, which `?.` cannot narrow to an array.
+      if (!id) continue;
+      const version = versionSegments(id);
       if (version?.every((n) => n < 1_000)) ids.push(id);
     }
     return ids;
