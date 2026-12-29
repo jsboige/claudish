@@ -298,6 +298,19 @@ export function readClientChatTemplateReasoningEffort(openai: {
   return undefined;
 }
 
+/** Default for a chat-completions request without a client output cap (#2069). */
+export const OPENAI_INGRESS_DEFAULT_MAX_TOKENS = 16_384;
+
+/** Read per request; invalid or absent values fall back to the default. */
+export function openAIIngressDefaultMaxTokens(
+  env: Record<string, string | undefined> = process.env
+): number {
+  const raw = (env.CLAUDISH_OPENAI_INGRESS_MAX_TOKENS ?? "").trim();
+  if (!raw) return OPENAI_INGRESS_DEFAULT_MAX_TOKENS;
+  const n = Number(raw);
+  return Number.isSafeInteger(n) && n >= 1 ? n : OPENAI_INGRESS_DEFAULT_MAX_TOKENS;
+}
+
 /**
  * Convert an OpenAI `/v1/chat/completions` request body to the Anthropic
  * `/v1/messages` request shape. Returns a fresh object; the input is untouched.
@@ -411,7 +424,7 @@ export function convertOpenAIRequestToAnthropic(openai: any): any {
     // o1+/reasoning models use max_completion_tokens.
     out.max_tokens = src.max_completion_tokens;
   } else {
-    out.max_tokens = 4096; // Anthropic requires max_tokens; OpenAI doesn't send it.
+    out.max_tokens = openAIIngressDefaultMaxTokens(); // Anthropic requires a limit; OpenAI may omit it (#2069).
     maxTokensDefaulted = true;
   }
   if (typeof src.temperature === "number") out.temperature = src.temperature;
@@ -439,7 +452,7 @@ export function convertOpenAIRequestToAnthropic(openai: any): any {
   //    the round trip is stable).
   //  - The enabled block always carries a budget ≥ 1024 and < max_tokens: the
   //    native Anthropic lane requires budget_tokens ≥ 1024, Qwen requires
-  //    budget < max_tokens, and the ingress defaults max_tokens to 4096. When
+  //    budget < max_tokens, and the ingress defaults max_tokens to 16384 (#2069). When
   //    there is no room for a legal block (tiny max_tokens), the mapping is
   //    skipped entirely — a logged-none no-op beats an invalid body or silently
   //    inverting the client's ask.
@@ -465,7 +478,7 @@ export function convertOpenAIRequestToAnthropic(openai: any): any {
     } else {
       let budget = fromEffort ?? 2_048;
       if (maxTokensDefaulted) {
-        // The 4096 ceiling is OUR placeholder, not the client's — clamping an
+        // The ceiling is OUR placeholder, not the client's — clamping an
         // explicit "high" (32000) to 4095 would invert the ask downstream
         // (o1/o3 remap 4095 back to "minimal"). Raise the placeholder to fit.
         if (budget >= out.max_tokens) out.max_tokens = budget + 1;

@@ -31,6 +31,7 @@ import { join } from "node:path";
 import { resetFailoverForTests } from "./fork/failover.js";
 import { NOTICE_HEADER } from "./handlers/shared/failover-stream-notice.js";
 import { createProxyServer } from "./proxy-server.js";
+import { sandboxedHomePath } from "./test-support/sandboxed-home-path.js";
 import type { ProxyServer } from "./types.js";
 
 // ---- harness -----------------------------------------------------------------
@@ -42,7 +43,7 @@ const UPSTREAM_PORT = 19951;
 const UPSTREAM_BASE = `http://127.0.0.1:${UPSTREAM_PORT}`;
 
 const CONFIG_DIR = join(homedir(), ".claudish");
-const REAL_CONFIG_PATH = join(CONFIG_DIR, "config.json");
+const REAL_CONFIG_PATH = sandboxedHomePath(join(CONFIG_DIR, "config.json"));
 let configBackup: string | null = null;
 let configExisted = false;
 
@@ -75,11 +76,13 @@ const SANDBOX_ENV_KEYS = [
   "CLAUDISH_PROXY_KEY",
   "CLAUDISH_PROXY_KEY_PREVIOUS",
   "CLAUDISH_CAPTURE_DIR",
+  "CLAUDISH_OPENAI_INGRESS_MAX_TOKENS",
 ];
 const savedEnv: Record<string, string | undefined> = {};
 
 let activeProxy: ProxyServer | null = null;
 const realFetch = globalThis.fetch;
+let upstreamBodies: Record<string, any>[] = [];
 
 /** The served model: a custom endpoint answered by the intercepted fetch. */
 const EP_MODEL = "notice-ep@fake-flash";
@@ -132,11 +135,15 @@ beforeEach(() => {
     savedEnv[k] = process.env[k];
     delete process.env[k];
   }
+  upstreamBodies = [];
   // Intercept only the proxy→endpoint leg; the client→proxy leg (the leg under
   // test) keeps the real fetch.
   globalThis.fetch = (async (input: any, init: any) => {
     const url = typeof input === "string" ? input : String(input?.url ?? "");
-    if (url.startsWith(UPSTREAM_BASE)) return fakeUpstreamSSE();
+    if (url.startsWith(UPSTREAM_BASE)) {
+      upstreamBodies.push(JSON.parse(String(init.body)));
+      return fakeUpstreamSSE();
+    }
     return realFetch(input, init);
   }) as typeof fetch;
 });
@@ -187,6 +194,23 @@ async function askOpenAI(body: unknown, raw = false): Promise<Response> {
 // ---- the pins -----------------------------------------------------------------
 
 describe("#641 G7 — OpenAI ingress on the v14 seams", () => {
+  test("#2069: the absent limit, client limit and operator override reach the upstream", async () => {
+    await spin();
+    const send = async (extra: Record<string, unknown> = {}) => {
+      upstreamBodies = [];
+      const res = await askOpenAI({ model: EP_MODEL, messages: [{ role: "user", content: "hi" }], ...extra });
+      expect(res.status).toBe(200);
+      await res.text();
+      expect(upstreamBodies).toHaveLength(1);
+      return upstreamBodies[0].max_tokens ?? upstreamBodies[0].max_completion_tokens;
+    };
+    expect(await send()).toBe(16_384);
+    expect(await send({ max_tokens: 1500 })).toBe(1500);
+    expect(await send({ max_completion_tokens: 64000 })).toBe(64000);
+    process.env.CLAUDISH_OPENAI_INGRESS_MAX_TOKENS = "4096";
+    expect(await send()).toBe(4096);
+  }, 30_000);
+
   test("non-streaming: translated chat.completion reaches the client, no notice header (inert stays inert)", async () => {
     await spin();
     const res = await askOpenAI({
