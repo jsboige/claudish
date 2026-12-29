@@ -3378,8 +3378,15 @@ export class ComposedHandler implements ModelHandler {
       const signedWith = binding?.auth;
       let received: Response;
       try {
+        // #1667 (v15 port) — an observer transport reads each upstream response
+        // of THIS request, under the artifact it signed with. The wrap is on the
+        // FETCH the queue admits, so an answer the 429 ladder retries is read
+        // like the 200 it finally serves. A transport without the hook, or a
+        // bare fetch (no `enqueueRequest`), goes out exactly as before.
+        const admitted =
+          this.provider.observeUpstreamResponses?.(fetchCurrent, binding) ?? fetchCurrent;
         received = await (this.provider.enqueueRequest
-          ? this.provider.enqueueRequest(fetchCurrent, {
+          ? this.provider.enqueueRequest(admitted, {
               signal: attemptSignal,
               request: transportRequest,
               // #431 AC3: a loop-marked CASCADE STEP attempt carries its own
@@ -3409,7 +3416,7 @@ export class ComposedHandler implements ModelHandler {
               // admitted like any request. The flag rides every admission.
               livenessProbe: isLivenessProbe(c),
             })
-          : fetchCurrent());
+          : admitted());
       } catch (error) {
         clamp.disarm();
         if (signedWith?.arm === "oauth" && signedWith.account?.provider === "openai-codex") {
@@ -5205,6 +5212,11 @@ export class ComposedHandler implements ModelHandler {
         getRequestInit: () => (this.provider.getRequestInit?.() || {}) as Record<string, unknown>,
         enqueueRequest: this.provider.enqueueRequest
           ? (fn, o) => this.provider.enqueueRequest!(fn, { ...o, request: transportRequest })
+          : undefined,
+        // #1667 (v15 port) — a leg's answers are observed like the turn's
+        // first one, under the binding the leg signs with.
+        observeUpstreamResponses: this.provider.observeUpstreamResponses
+          ? (fn, b) => this.provider.observeUpstreamResponses!(fn, b)
           : undefined,
         settleStreamHead: async (res, reissue, signal) => {
           const settled = await this.settleResponsesStreamHead(res, reissue, { signal });

@@ -39,8 +39,10 @@ import { credentials } from "../../auth/credentials/authority.js";
 import { recordSignedArm } from "../../auth/credentials/billing-probe.js";
 import { codexConversationHeaders } from "../../auth/credentials/codex-credential.js";
 import type { RequestAuth } from "../../auth/credentials/types.js";
+import type { AccountAuthLike } from "../../code-mode/ids.js";
 import { accountsFaultArmed } from "../../test-upstream.js";
 import { codexSessionAffinityEnabled, codexSessionId } from "./codex-session-affinity.js";
+import { codexUsageAccountDigest, recordCodexUsage } from "./codex-usage-watch.js";
 import { OpenAIProviderTransport } from "./openai.js";
 import type { AuthBinding, ForceRefreshContext, SignRequestContext } from "./types.js";
 
@@ -92,6 +94,40 @@ export class OpenAICodexTransport extends OpenAIProviderTransport {
    */
   poolConfigured(): boolean {
     return getAccountRegistry().mayHaveConfiguredAccounts("openai-codex");
+  }
+
+  /**
+   * #1667 — every upstream response of a `cx@` request hands its usage
+   * headers to the watcher (codex-usage-watch.ts). The wrap reads headers
+   * only, before any Response is rebuilt around the body, and cannot fail the
+   * request: the watcher never throws, and neither does the read of `headers`.
+   *
+   * The account is the one THIS request signed with — its own artifact's arm
+   * and `chatgpt-account-id` header, through `codexUsageAccountDigest` — never
+   * a field of this shared transport: an account pool rotates accounts between
+   * two requests, and a field written by the last one would file the reading
+   * under a sibling's account. The digest is taken here, at wrap time, from
+   * the binding in hand; a re-sign builds a new attempt and a new wrap.
+   *
+   * Declared on the `ProviderTransport` interface only, not on the base
+   * `OpenAIProviderTransport`: no other OpenAI-compatible transport observes
+   * anything (pinned — the base has no such member).
+   */
+  observeUpstreamResponses(
+    fetchFn: () => Promise<Response>,
+    binding: { auth?: AccountAuthLike | null } | undefined
+  ): () => Promise<Response> {
+    const accountDigest = codexUsageAccountDigest(binding?.auth);
+    return async () => {
+      const response = await fetchFn();
+      try {
+        recordCodexUsage(response.headers, accountDigest);
+      } catch {
+        // Never reached: the watcher fails open. Here so that "cannot fail the
+        // request" is true of this wrap by construction, not by delegation.
+      }
+      return response;
+    };
   }
 
   async signRequest(ctx: SignRequestContext = {}): Promise<RequestAuth> {

@@ -341,6 +341,9 @@ import {
   anthropicUsageHealth,
   clearAnnouncedWallReset,
 } from "./providers/transport/anthropic-usage-watch.js";
+// #1667 (v15 port) — the Codex weekly bucket as the last `cx@` responses
+// reported it (codex-usage-watch.ts). Additive on /health; nothing gates on it.
+import { codexUsageHealth } from "./providers/transport/codex-usage-watch.js";
 import { discoverProviderProbeModel } from "./providers/transport/provider-model-discovery.js";
 import type { ProviderTransport } from "./providers/transport/types.js";
 import {
@@ -4740,6 +4743,14 @@ export async function createProxyServer(
         // process has served no native response yet; on a NOMINAL relay seat
         // the reading an operator wants is the HUB's. Additive; nothing gates.
         anthropicUsage: anthropicUsageHealth(),
+        // #1667 (v15 port) — the Codex WEEKLY subscription bucket as the last
+        // `cx@` responses reported it: one entry per account (keyed by a digest
+        // of the account id), the weekly used percent and its reset, the
+        // purchased credits, and whether the bucket is exhausted — plus when
+        // each reading was taken. Always present: an empty list means THIS
+        // process has served no Codex response yet (on a NOMINAL relay seat the
+        // reading an operator wants is the HUB's). Additive; nothing gates.
+        codexUsage: codexUsageHealth(),
         // #1963 (C) — the stored-key startup probe's verdicts, OPT-IN
         // (CLAUDISH_STORED_KEY_PROBE=1): one entry per probeable variable whose
         // key is present, with the issuer's status and a 12-hex SHA-256 prefix

@@ -77,6 +77,16 @@ export interface LegIssuerDeps<B extends LegAuthBinding = LegAuthBinding> {
     fn: () => Promise<Response>,
     opts?: { signal?: AbortSignal }
   ) => Promise<Response>;
+  /**
+   * #1667 (v15 port) — the transport's response observer
+   * (`ProviderTransport.observeUpstreamResponses`). Where present, the fetch a
+   * leg hands `enqueueRequest` is the one it returns: every answer of the leg
+   * is read, under the binding in hand.
+   */
+  observeUpstreamResponses?: (
+    fn: () => Promise<Response>,
+    binding: B | undefined
+  ) => () => Promise<Response>;
   /** The 7b stream-head settle, abortable by the turn's signal. */
   settleStreamHead: (
     response: Response,
@@ -157,10 +167,14 @@ export function createLegIssuer<B extends LegAuthBinding = LegAuthBinding>(
               sig
             )
           );
+        // #1667 (v15 port) — an observer transport reads each answer this leg
+        // gets, under the binding in hand (after any re-sign). Absent, the leg
+        // fetches exactly as before.
+        const observed = deps.observeUpstreamResponses?.(attempt, binding) ?? attempt;
         try {
           const response = deps.enqueueRequest
-            ? await deps.enqueueRequest(attempt, { signal: sig })
-            : await attempt();
+            ? await deps.enqueueRequest(observed, { signal: sig })
+            : await observed();
           headersAt = now();
           return response;
         } finally {

@@ -1237,6 +1237,152 @@ streams, but an operator capturing `2> file` would read a false zero) — the
 lane report's refusal feed, since a refused request writes no capture (it
 never reaches `logRequest`).
 
+## #1667 — the Codex weekly bucket, read on every served response (grain 1, v15 port)
+
+**An observer, not a policy.** When the OpenAI **weekly** subscription bucket is
+exhausted, the Codex backend keeps answering `200` and bills the **purchased
+(permanent) credits** instead. Every `cx@` response already says so in its
+headers — the two windows the status line scrapes
+(`auth/quota/sources/codex.ts`), and a credits balance nothing read — but the
+serving path read none of them. Measured on the hub 11–12/12: the weekly bucket
+at 0 % from the evening until its reset (~12/12 03:55Z), about **860 credits an
+hour** leaving the balance (22 486 at 19:37Z → 16 806 at 02:13Z), and nobody saw
+it until the console was read by hand.
+
+Grain 1 reads the headers, keeps the last reading per account and says so out
+loud. **It decides nothing**: no route, no refusal, no skip, no mark. What to
+do WHILE the bucket is exhausted is **grain 2 — the user's decision first, no
+code before the answer**. There is no kill switch: nothing about a request
+changes, and the only output is what follows.
+
+### Where it reads (the v15 wiring)
+
+`providers/transport/codex-usage-watch.ts` is the observer. It is **not** a
+field of the shared transport on this branch: v15 keeps **no credential on the
+transport** (the credentials authority mints an artifact per request, and an
+account pool rotates accounts between two requests), so the observer is an
+**optional transport hook**:
+
+| piece | where |
+|---|---|
+| the hook's declaration | `providers/transport/types.ts` — `observeUpstreamResponses?(fetchFn, binding)`, which returns the fetch to actually run |
+| its implementation | `providers/transport/openai-codex.ts` — the Codex transport only; the base `OpenAIProviderTransport` claims no such member |
+| the primary attempt | `handlers/composed-handler.ts` — `attempt` hands `enqueueRequest` the hook's **wrap**, not the bare fetch |
+| a retry leg | `handlers/shared/responses-leg-issuer.ts` — `send` does the same for the leg's own fetch |
+| the field | `proxy-server.ts` — `/health` carries `codexUsage` |
+
+So the reading is taken on **every upstream answer**: the 200 that is served, a
+429 the ladder retries, the answer of a retry leg, a liveness probe's answer.
+Headers only, synchronous, before any `Response` is rebuilt around the body; it
+cannot fail the request — the wrap catches a `headers` getter that throws
+(pinned), and the watcher itself never throws.
+
+**The account a reading belongs to is the one THIS request authenticated as.**
+The key is a digest (`codexUsageAccountDigest`): on the `oauth` arm it is
+code-mode's own account key (`accountKeyFromAuth` — the hash of the
+`chatgpt-account-id` the request sends, not a second hash of the same id), a
+login without an account id gets its own bucket, and the API-key arm (no
+account at all) another. **Never a field of the shared transport**: with a
+rotating pool that would file a reading under a sibling's account. That
+request-scoped rule is pinned twice — two requests on ONE transport answered in
+reverse order, and a wrap that keeps its own account after a later request
+signed another.
+
+### The `/health` field
+
+```json
+"codexUsage": {
+  "accounts": [
+    { "slot": 1, "weeklyUsedPercent": 100, "weeklyResetAt": 1797047700,
+      "creditsBalance": 16806, "creditsHasCredits": true,
+      "exhausted": true, "observedAtMs": 1797041580000 }
+  ]
+}
+```
+
+- **Always present.** `"accounts": []` means *this process has served no Codex
+  response yet* — which is how a build that carries the field is told from one
+  that does not. A relay sidecar in NOMINAL mode never talks to Codex, so its
+  list stays empty: **the reading an operator wants is the hub's**.
+- One entry **per account**, in first-seen order. `slot` is a 1-based ordinal —
+  the only per-account label that ever leaves the process.
+- `weeklyUsedPercent` is the `used-percent` of the window whose
+  `x-codex-<slot>-window-minutes` is 10080. The backend moves it: `secondary` on
+  12/12, `primary` on the hub on 21/12 with `secondary` empty (0 minutes). A
+  response without lengths is read the old way (`secondary`). `weeklyResetAt` is
+  epoch **seconds**, as the header gives it. `exhausted` means **100 % used**.
+- Numbers and booleans only — **never a token, never an account id**: the state
+  is keyed by a digest of the account id, so the id is not even held.
+- A field is **omitted while unknown, never guessed**. `observedAtMs` says how
+  old the reading is: no `cx@` response, no refresh.
+- A missing or unparsable header **changes nothing, per field** — the last
+  known value of that field stands.
+
+### The console lines (countable in `docker logs`)
+
+```text
+[CodexUsage] weekly-exhausted slot=1 weekly=100% reset=2026-12-12T03:55:00.000Z credits=16806
+[CodexUsage] credits-balance slot=1 weekly=100% reset=2026-12-12T03:55:00.000Z credits=16246
+[CodexUsage] weekly-restored slot=1 weekly=12% reset=2026-12-19T03:55:00.000Z credits=16806
+```
+
+| grep | counts |
+|---|---|
+| `grep -F '[CodexUsage] weekly-exhausted'` | the entries into exhaustion — **one line per transition** |
+| `grep -F '[CodexUsage] weekly-restored'` | the exits |
+| `grep -F '[CodexUsage] credits-balance'` | the balance **once an hour while exhausted** |
+| `grep -o 'credits=[0-9.]*'` on those | the balance over time — the burn rate is the slope |
+
+- One line **per transition**. A first reading that is already exhausted **is**
+  announced (the bucket is spent now); a first reading that is fine says
+  nothing.
+- The state is **per process**: a restart into an exhausted bucket (every
+  nightly watchdog restart) writes one `weekly-exhausted` again. Date the lines
+  with `docker logs -t`, and read a count as *transitions since start*.
+- The hourly balance **rides a served response**; it is not a timer. No `cx@`
+  response for three hours, no balance line — and nothing billed.
+- The balance line carries **neither transition token**, so a transition grep
+  counts transitions only.
+
+### Reading it after a deploy
+
+```sh
+curl -s http://<hub>:3000/health | jq .codexUsage          # from the LAN
+docker logs claudish-proxy --since 24h 2>&1 | grep -F '[CodexUsage]'   # on the hub's host
+```
+
+On a NOMINAL sidecar the field is `{"accounts": []}` and the grep is empty —
+by design; read the hub.
+
+### What is measured, and what is not
+
+- **Measured** (bun 1.3.14, this seat): the parser, the detector, the state,
+  the transport hook, the two call sites and the `/health` route — **56 pins in
+  four files**, and **18 mutants killed** (detector ×5, state ×6, hook ×3,
+  wiring ×4), each applied with its own hash and the source restored byte for
+  byte (sha256 compared after every one); the control run on the intact tree
+  was green (56 pass / 0 fail).
+- **Not measured**: the header sets the tests run on are **not a wire
+  recording**. Their names and shapes are those the status line scrapes
+  (`auth/quota/sources/codex.ts`), their values those #1667 reported from the
+  hub. The live read on the hub after
+  deploy is the first contact between this parser and the real backend's
+  headers. A value the parser cannot read shows there as an **omitted field**
+  (fail open), never as a wrong number.
+
+### Differences from `main`
+
+- The **account is the request's own artifact** — main's observer keys on a
+  field of the shared transport, which this branch's account pool would make
+  name a sibling's account.
+- The hook is an **optional member of the `ProviderTransport` interface**, not
+  a method of the base class: only the Codex transport claims one.
+- **No `codexUsageWindows`** on this branch: `claudish usage codex` reads the
+  vendor's usage endpoint (`auth/accounts/usage/codex-wham.ts`), with each
+  window named by its duration.
+- `main` also carries the `#1858` week-long rule (the `10080`-minute window is
+  the weekly one); the same rule is here, in `weeklySlot`.
+
 ## Anthropic's subscription gauges on the native lane (#1876)
 
 `anthropicUsage` on `/health` is the same kind of field for api.anthropic.com:
@@ -1252,9 +1398,9 @@ curl -s http://<hub>:3000/health | jq .anthropicUsage          # from the LAN
 docker logs claudish-proxy --since 24h 2>&1 | grep -F '[AnthropicUsage]'   # on the hub's host
 ```
 
-Port note (v15): this branch has no `codexUsage` field (#1667 is not ported
-yet), so the section stands alone; on `main` it sits beside that one as the
-"sibling on the native lane".
+Port note (v15): its sibling on the Codex lane is the section just above —
+`codexUsage` (#1667, ported on this branch) — so the two fields sit together
+here as they do on `main`.
 # #1505 — throughput cap on a cascade's LAST step (2026-12-07)
 
 A cap on the **rate at which a cascade's last step is asked**, disarmed by
