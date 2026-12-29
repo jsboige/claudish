@@ -350,3 +350,40 @@ A real day costs minutes (7z solid archive: one full decompression, requests
 opened only when a response points at them, once per cascade). The pass is
 never part of CI — the suite pins it on a synthetic corpus; the daily replay is
 an operational run.
+
+## 14. Reading the coverage — the captures without a line (#2052)
+
+#2052's third acceptance criterion is a measurement on a real seat: "request
+captures without a ledger line = 0, or each one named with its reason".
+`scripts/ledger-coverage.py` reads that direction — a CAPTURE without a LINE.
+The backfill of section 13 reads the other way: it CREATES a line from a
+capture.
+
+| | |
+|---|---|
+| the join | `(instance, req_n)`: the capture's envelope `instanceId`, the line's `instance` + `req_n`. The counter alone names nothing (it restarts at every process life, and `pid` is 1 in every container life) |
+| the window | from the OLDEST line of the ledger. Before it a missing line is not a symptom, it is a ledger that did not exist yet: those captures are counted apart (`outside_ledger`), never in the verdict |
+| the reasons | `lost_closed_response` — the response of that life exists and CLOSED (`extra.closed`): the attempt finished, so a line was owed. **This is the #2052 symptom.** `no_response` — no response of that life: the attempt never reached a stream parser, so no line was owed (section 9). `response_not_closed` — the response exists but did not close: the stream was abandoned. `unknown` — the response's `extra` cannot be read: the reason is NOT guessed |
+| in flight | a capture younger than `--grace` (900 s) may still get its line: counted apart, never in the verdict |
+| the exit code | 0 = criterion met, 3 = at least one capture without a line, 2 = a blind spot (the verdict is not "all clear"), 1 = a bad input |
+
+Measured on the seat `myia-po-2027` (29/12, before the fix was deployed on
+it): **24 captures without a line out of 63** — 17 of them with a CLOSED
+response (the attempt finished, the line was lost) and 7 with no response of
+their life. The same seat, after the recreate onto `6755325dc` (17:15:12Z),
+wrote no capture at all — the relay stayed NOMINAL (62 consecutive
+`role=relay-nominal` samples in `mode-transitions.log`) — so the post-fix
+window is empty and the criterion can only be read at the first AUTONOMOUS
+passage.
+
+What the instrument cannot see: a NOMINAL relay forward writes no local
+request capture (the hub holds it); a request refused BEFORE ingestion writes
+neither a capture nor a line; and the reverse count (a line without a
+capture) only means something where the captures of the same period are still
+present — the compaction task purges the loose captures after 30 days and
+never purges the ledger, so a line older than the corpus is counted as
+`purged`, not as a hole.
+
+```bash
+python -I scripts/ledger-coverage.py --capture-dir D:\claudish-captures [--json out.json]
+```
