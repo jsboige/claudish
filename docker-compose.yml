@@ -628,6 +628,11 @@ services:
       # Both compare to "1", so an empty value is off.
       - CLAUDISH_NO_PREDEFINED_ENDPOINTS=${CLAUDISH_NO_PREDEFINED_ENDPOINTS:-}
       - CLAUDISH_ANTIGRAVITY_PLAIN_FETCH=${CLAUDISH_ANTIGRAVITY_PLAIN_FETCH:-}
+      # #2076 — kill switch for the shutdown admission refusal: from the first
+      # instruction of shutdown(), a request received on an inference route is
+      # answered 503 + Retry-After instead of being served and then cut. Read
+      # once per shutdown. "0" restores today's behaviour. Empty = armed.
+      - CLAUDISH_SHUTDOWN_REFUSE=${CLAUDISH_SHUTDOWN_REFUSE:-}
     command: ["--port", "3000", "--host", "0.0.0.0"]
     healthcheck:
       # #1263 — LIVENESS, not "serving". `/health` answers 503
