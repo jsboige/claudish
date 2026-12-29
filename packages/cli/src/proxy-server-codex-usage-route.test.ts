@@ -52,7 +52,7 @@ let backup: string | null = null;
 let savedEnv: Record<string, string | undefined> = {};
 let proxy: ProxyServer | null = null;
 let restoreFetch: (() => void) | null = null;
-let upstream: Record<string, any>[] = [];
+let upstream: Record<string, unknown>[] = [];
 const realFetch = globalThis.fetch;
 const originalGetRequestAuth = credentials.getRequestAuth;
 
@@ -117,7 +117,7 @@ beforeEach(() => {
   ]);
   for (const key of keys) {
     savedEnv[key] = process.env[key];
-    // biome-ignore lint/performance/noDelete: the sandbox starts from UNSET — "" would be read as a value
+    // The sandbox starts from UNSET — "" would be read as a value.
     delete process.env[key];
   }
   process.env.OPENAI_CODEX_API_KEY = "test-key"; // the API-key wire: api.openai.com, stubbed
@@ -148,11 +148,10 @@ afterEach(async () => {
   process.env.CLAUDISH_SHUTDOWN_GRACE_MS = "100";
   await proxy?.shutdown();
   proxy = null;
-  // biome-ignore lint/performance/noDelete: a variable that was UNSET returns to UNSET
+  // A variable that was UNSET returns to UNSET.
   delete process.env.CLAUDISH_SHUTDOWN_GRACE_MS;
   for (const [key, value] of Object.entries(savedEnv)) {
     if (value === undefined) {
-      // biome-ignore lint/performance/noDelete: a variable that was UNSET returns to UNSET
       delete process.env[key];
     } else process.env[key] = value;
   }
