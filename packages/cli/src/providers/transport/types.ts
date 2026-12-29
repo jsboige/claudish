@@ -232,6 +232,23 @@ export interface ProviderTransport {
   ): Promise<Response>;
 
   /**
+   * #1667 (v15 port) — OBSERVE every upstream response of one request. Where a
+   * transport implements this, the fetch handed to {@link enqueueRequest} is
+   * the one this returns: the wrap sits on the FETCH, so an answer the 429
+   * ladder retries is read like the 200 it finally serves. An observer reads
+   * headers only, cannot fail the request, and decides nothing.
+   *
+   * `binding` is THIS request's own artifact — never the transport's state,
+   * which an account pool's rotation would make name a sibling's account. Its
+   * shape is loose on purpose: the handler holds an {@link AuthBinding}, the
+   * Responses leg issuer a binding of its own with the same `auth`.
+   */
+  observeUpstreamResponses?(
+    fetchFn: () => Promise<Response>,
+    binding: { auth?: { arm?: string; headers?: Record<string, string> } | null } | undefined
+  ): () => Promise<Response>;
+
+  /**
    * Optional auth refresh (e.g., OAuth token rotation).
    * Called once before each request if defined.
    *

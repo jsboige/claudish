@@ -20,15 +20,24 @@ function sha256Hex(input: string): string {
 }
 
 /**
- * `sha256("openai-codex\0" + chatgpt-account-id)` from the binding's headers.
- *
- * Defined only when the binding's arm is `"oauth"` and the account-id header
- * is present (`codex-credential.ts` sets it only when the login has an account
- * id). Undefined otherwise: an api-key request, a legacy transport with no
- * binding, or a login without an account id.
+ * The part of a signed artifact the key needs. Loose on purpose: the handler
+ * holds a `RequestAuth`, the Responses leg issuer a binding whose `auth` is
+ * typed `{ arm }` — at run time the same object — and neither needs a cast.
  */
-export function accountKeyFromBinding(binding: AuthBinding | undefined): string | undefined {
-  const auth = binding?.auth;
+export interface AccountAuthLike {
+  arm?: string;
+  headers?: Record<string, string>;
+}
+
+/**
+ * `sha256("openai-codex\0" + chatgpt-account-id)` from the artifact's headers.
+ *
+ * Defined only when the artifact's arm is `"oauth"` and the account-id header
+ * is present (`codex-credential.ts` sets it only when the login has an account
+ * id). Undefined otherwise: an api-key request, or a login without an account
+ * id.
+ */
+export function accountKeyFromAuth(auth: AccountAuthLike | null | undefined): string | undefined {
   if (!auth || auth.arm !== "oauth") return undefined;
   let accountId: string | undefined;
   for (const [name, value] of Object.entries(auth.headers ?? {})) {
@@ -39,6 +48,14 @@ export function accountKeyFromBinding(binding: AuthBinding | undefined): string 
   }
   if (!accountId) return undefined;
   return sha256Hex(`openai-codex\0${accountId}`);
+}
+
+/**
+ * The same key, from a transport binding: `sha256("openai-codex\0" +
+ * chatgpt-account-id)` of the request that holds it.
+ */
+export function accountKeyFromBinding(binding: AuthBinding | undefined): string | undefined {
+  return accountKeyFromAuth(binding?.auth);
 }
 
 /**
