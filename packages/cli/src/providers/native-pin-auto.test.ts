@@ -24,15 +24,18 @@ import { setConfigFileOverride } from "../config-override.js";
 import type { AggregatorEntry } from "../model-loader.js";
 import { getRunModelMapping } from "../profile-config.js";
 import { resolveNativeModelPin } from "../proxy-server.js";
+import { hangUntilAborted, installStubFetch } from "../test-support/stub-fetch.js";
 import type { SlimModelEntry } from "./all-models-cache.js";
 import { _resetCatalogClient, _setCatalogEntriesForTest } from "./catalog-client.js";
 import type { NativeFamily } from "./native-pin-auto.js";
 import {
   applyNativePinOverride,
   compareClaudeFamilyVersions,
+  fetchOpenRouterAnthropicIds,
   findNewestAnthropicFamilyMember,
   normalizeAnthropicModelId,
   pickNativePinUpdates,
+  pinAfterModelRefusal,
   setNativePinOverridesForTests,
   startNativePinAutoWatch,
 } from "./native-pin-auto.js";
@@ -205,7 +208,12 @@ describe("pickNativePinUpdates (pure decision)", () => {
   test("a configured older opus yields one update", () => {
     const updates = pickNativePinUpdates({ opus: "claude-opus-5" }, LIVE_LIKE);
     expect(updates).toEqual([
-      { family: "opus", configured: "claude-opus-5", newest: "claude-opus-5-5" },
+      {
+        family: "opus",
+        configured: "claude-opus-5",
+        newest: "claude-opus-5-5",
+        source: "catalog",
+      },
     ]);
   });
 
@@ -306,7 +314,13 @@ describe("startNativePinAutoWatch (gate + dedup)", () => {
     const lines: string[] = [];
     const stop = startNativePinAutoWatch(
       { opus: "claude-opus-5" },
-      { notify: (l) => lines.push(l), intervalMs: 20, firstDelayMs: 5, resolver: stubResolver }
+      {
+        notify: (l) => lines.push(l),
+        intervalMs: 20,
+        firstDelayMs: 5,
+        resolver: stubResolver,
+        openRouterIds: async () => [],
+      }
     );
     await new Promise((r) => setTimeout(r, 120));
     stop();
@@ -324,7 +338,13 @@ describe("startNativePinAutoWatch (gate + dedup)", () => {
     const lines: string[] = [];
     const stop = startNativePinAutoWatch(
       { opus: "claude-opus-5" },
-      { notify: (l) => lines.push(l), intervalMs: 20, firstDelayMs: 5, resolver: stubResolver }
+      {
+        notify: (l) => lines.push(l),
+        intervalMs: 20,
+        firstDelayMs: 5,
+        resolver: stubResolver,
+        openRouterIds: async () => [],
+      }
     );
     await new Promise((r) => setTimeout(r, 120));
     stop();
@@ -344,7 +364,13 @@ describe("startNativePinAutoWatch (gate + dedup)", () => {
     };
     const stop = startNativePinAutoWatch(
       { opus: "claude-opus-5" },
-      { notify: (l) => lines.push(l), intervalMs: 20, firstDelayMs: 5, resolver: failing }
+      {
+        notify: (l) => lines.push(l),
+        intervalMs: 20,
+        firstDelayMs: 5,
+        resolver: failing,
+        openRouterIds: async () => [],
+      }
     );
     await new Promise((r) => setTimeout(r, 80));
     stop();
@@ -469,5 +495,240 @@ describe("startNativePinAutoWatch (#1246 — the watch never takes the process d
       expect(line).toContain("[NativePin] check failed");
       expect(line).toContain("configured[family]");
     }
+  });
+});
+
+// #1854 — measured 2026-12-21: at 22:36Z OpenRouter listed Opus 5.6 (created
+// 21:19Z) while the hosted catalog still knew 5.5 as the newest Opus, so the
+// hub, gate on, kept the fleet on 5.5 until the pin was moved by hand.
+//
+// v15 adaptation (row 3): the catalog is seeded through `_setCatalogEntriesForTest`
+// (catalog-client) and the aggregator rows are this base's vocabulary
+// (`sourceProviderId` / `externalModelId`), exactly like the rest of this file.
+describe("second source and refusal (#1854)", () => {
+  const stubResolver = {
+    ensureReady: async () => {},
+    refreshCatalog: async () => ({ kind: "refreshed", modelCount: 4 }),
+  };
+  /** The rows OpenRouter's list carried, decoys included. */
+  const OPENROUTER_ROWS = [
+    "anthropic/claude-opus-5.6",
+    "anthropic/claude-opus-5.5",
+    "anthropic/claude-opus-5.5:batch",
+    "~anthropic/claude-opus-latest",
+    "anthropic/claude-opus-9.9-preview",
+    "anthropic/claude-opus-5-20261221",
+    "someone/claude-opus-9.9",
+    "anthropic/claude-mythos-5.2",
+    "openai/gpt-6.2-sol",
+  ].map((id) => ({ id }));
+  const refusal = (id: string) =>
+    Response.json(
+      { type: "error", error: { type: "not_found_error", message: `model: ${id}` } },
+      { status: 404 }
+    );
+
+  let restoreFetch: (() => void) | null = null;
+  afterEach(() => {
+    restoreFetch?.();
+    restoreFetch = null;
+    delete process.env.CLAUDISH_NATIVE_PIN_AUTO;
+  });
+
+  async function watch(
+    configured: Partial<Record<NativeFamily, string>>,
+    openRouterIds: (() => Promise<string[]>) | undefined,
+    resolver: typeof stubResolver = stubResolver
+  ): Promise<string[]> {
+    const lines: string[] = [];
+    const stop = startNativePinAutoWatch(configured, {
+      notify: (l) => lines.push(l),
+      intervalMs: 20,
+      firstDelayMs: 5,
+      resolver,
+      openRouterIds,
+    });
+    await new Promise((r) => setTimeout(r, 100));
+    stop();
+    return lines;
+  }
+
+  test("the 21/12 release replayed: hosted catalog at 5.5, OpenRouter at 5.6 — the pin moves", async () => {
+    _setCatalogEntriesForTest(LIVE_LIKE);
+    process.env.CLAUDISH_NATIVE_PIN_AUTO = "on";
+    const urls: string[] = [];
+    restoreFetch = installStubFetch((req) => {
+      urls.push(req.url);
+      expect(req.headers.get("authorization")).toBeNull();
+      return Response.json({ data: OPENROUTER_ROWS });
+    });
+    const lines = await watch({ opus: "claude-opus-5-5", sonnet: "glm-coding@glm-5.4" }, undefined);
+    expect(urls[0]).toBe("https://openrouter.ai/api/v1/models");
+    expect(lines).toEqual([
+      "[NativePin] adopted newer anthropic opus: 'claude-opus-5-5' → 'claude-opus-5-6' (CLAUDISH_NATIVE_PIN_AUTO=on, source=openrouter)",
+    ]);
+    expect(resolveNativeModelPin("claude-opus", { opus: "claude-opus-5-5" })).toBe(
+      "claude-opus-5-6"
+    );
+  });
+
+  test("gate off: no outbound request, notify-only on what the hosted catalog knows", async () => {
+    _setCatalogEntriesForTest(LIVE_LIKE);
+    let fetches = 0;
+    restoreFetch = installStubFetch(() => {
+      fetches++;
+      return Response.json({ data: OPENROUTER_ROWS });
+    });
+    const lines = await watch({ opus: "claude-opus-5" }, undefined);
+    expect(fetches).toBe(0);
+    expect(lines.length).toBe(1);
+    expect(lines[0]).toContain("catalog='claude-opus-5-5'");
+  });
+
+  test("a hosted catalog that throws does not silence the second source", async () => {
+    _setCatalogEntriesForTest(LIVE_LIKE);
+    process.env.CLAUDISH_NATIVE_PIN_AUTO = "on";
+    const down = async () => {
+      throw new Error("offline");
+    };
+    const lines = await watch({ opus: "claude-opus-5-5" }, async () => ["claude-opus-5-6"], {
+      ensureReady: down,
+      refreshCatalog: down,
+    });
+    expect(lines.length).toBe(1);
+    expect(applyNativePinOverride("claude-opus-5-5")).toBe("claude-opus-5-6");
+  });
+
+  test("a tick where OpenRouter is silent never takes the pin back down", async () => {
+    _setCatalogEntriesForTest(LIVE_LIKE); // knows 5-5, newer than the configured 5
+    process.env.CLAUDISH_NATIVE_PIN_AUTO = "on";
+    let tick = 0;
+    const lines = await watch({ opus: "claude-opus-5" }, async () =>
+      tick++ === 0 ? ["claude-opus-5-6"] : []
+    );
+    expect(tick).toBeGreaterThan(1);
+    expect(lines.length).toBe(1);
+    expect(applyNativePinOverride("claude-opus-5")).toBe("claude-opus-5-6");
+  });
+
+  test("the reader keeps plain anthropic versions only, and every failure is an empty list", async () => {
+    restoreFetch = installStubFetch(() => Response.json({ data: [...OPENROUTER_ROWS, {}, null] }));
+    expect(await fetchOpenRouterAnthropicIds()).toEqual(["claude-opus-5-6", "claude-opus-5-5"]);
+    restoreFetch();
+    const failures: Array<(req: Request) => Response | Promise<Response>> = [
+      () => Response.json({ data: OPENROUTER_ROWS }, { status: 503 }),
+      () => new Response("<html>"),
+      () => Response.json({ data: "x" }),
+      () => Promise.reject(new Error("offline")),
+      hangUntilAborted,
+    ];
+    for (const answer of failures) {
+      restoreFetch = installStubFetch(answer);
+      expect(await fetchOpenRouterAnthropicIds(30)).toEqual([]);
+      restoreFetch();
+    }
+    restoreFetch = null;
+  });
+
+  test("a refused adoption returns the pin to the configured id, once, and is never adopted again", async () => {
+    _setCatalogEntriesForTest(LIVE_LIKE);
+    process.env.CLAUDISH_NATIVE_PIN_AUTO = "on";
+    await watch({ opus: "claude-opus-5-5" }, async () => ["claude-opus-5-6"]);
+    const map = { opus: "claude-opus-5-5" };
+    expect(resolveNativeModelPin("claude-opus", map)).toBe("claude-opus-5-6");
+
+    const lines: string[] = [];
+    const refuse = () =>
+      pinAfterModelRefusal("claude-opus", "claude-opus-5-6", refusal("claude-opus-5-6"), (l) =>
+        lines.push(l)
+      );
+    expect(await refuse()).toBe("claude-opus-5-5");
+    expect(await refuse()).toBe("claude-opus-5-5"); // a request already in flight
+    expect(lines.length).toBe(1);
+    expect(lines[0]).toContain("refused the adopted 'claude-opus-5-6'");
+    expect(applyNativePinOverride("claude-opus-5-5")).toBe("claude-opus-5-5");
+
+    // The list still carries it: neither source may bring it back.
+    _setCatalogEntriesForTest([
+      ...LIVE_LIKE,
+      {
+        modelId: "claude-opus-5-6",
+        aliases: [],
+        aggregators: [agg("anthropic", "claude-opus-5-6", "scrape_verified")],
+      },
+    ]);
+    expect(await watch({ opus: "claude-opus-5-5" }, async () => ["claude-opus-5-6"])).toEqual([]);
+    expect(applyNativePinOverride("claude-opus-5-5")).toBe("claude-opus-5-5");
+    // A later release is adopted as usual.
+    await watch({ opus: "claude-opus-5-5" }, async () => ["claude-opus-5-6", "claude-opus-5-7"]);
+    expect(applyNativePinOverride("claude-opus-5-5")).toBe("claude-opus-5-7");
+  });
+
+  test("a refusal after two adoptions returns to the first one, not to the configured id", async () => {
+    process.env.CLAUDISH_NATIVE_PIN_AUTO = "on";
+    await watch({ opus: "claude-opus-5-5" }, async () => ["claude-opus-5-6"]);
+    await watch({ opus: "claude-opus-5-5" }, async () => ["claude-opus-5-6", "claude-opus-5-7"]);
+    expect(
+      await pinAfterModelRefusal(
+        "claude-opus",
+        "claude-opus-5-7",
+        refusal("claude-opus-5-7"),
+        () => {}
+      )
+    ).toBe("claude-opus-5-6");
+    expect(applyNativePinOverride("claude-opus-5-5")).toBe("claude-opus-5-6");
+  });
+
+  test("a late refusal of an older adoption does not move the newer pin", async () => {
+    process.env.CLAUDISH_NATIVE_PIN_AUTO = "on";
+    await watch({ opus: "claude-opus-5-5" }, async () => ["claude-opus-5-6"]);
+    await watch({ opus: "claude-opus-5-5" }, async () => ["claude-opus-5-7"]);
+    await pinAfterModelRefusal(
+      "claude-opus",
+      "claude-opus-5-6",
+      refusal("claude-opus-5-6"),
+      () => {}
+    );
+    expect(applyNativePinOverride("claude-opus-5-5")).toBe("claude-opus-5-7");
+  });
+
+  test("the hosted catalog is named when both sources know the same id", () => {
+    const picked = pickNativePinUpdates({ opus: "claude-opus-5" }, LIVE_LIKE, [
+      "claude-opus-5-5",
+      "claude-sonnet-9",
+    ]);
+    expect(picked.map((u) => [u.family, u.newest, u.source])).toEqual([
+      ["opus", "claude-opus-5-5", "catalog"],
+    ]);
+  });
+
+  test("any other answer leaves the pin alone", async () => {
+    process.env.CLAUDISH_NATIVE_PIN_AUTO = "on";
+    await watch({ opus: "claude-opus-5-5" }, async () => ["claude-opus-5-6"]);
+    const id = "claude-opus-5-6";
+    const err = (status: number, type: string, message: string) =>
+      Response.json({ type: "error", error: { type, message } }, { status });
+    const cases: Array<[string, string, Response]> = [
+      // A served answer is never read, whatever it says: its body is the client's stream.
+      ["claude-opus", id, err(200, "not_found_error", `model: ${id}`)],
+      ["claude-opus", id, err(429, "rate_limit_error", `model: ${id}`)],
+      ["claude-opus", id, err(404, "invalid_request_error", `model: ${id}`)],
+      ["claude-opus", id, err(404, "not_found_error", "file_123 not found")],
+      ["claude-opus", id, new Response("<html>404</html>", { status: 404 })],
+      ["claude-opus", id, Response.json(null, { status: 404 })],
+      ["claude-opus", id, Response.json({}, { status: 404 })],
+      // A configured pin that 404s is the operator's to fix.
+      ["claude-opus", "claude-opus-5-5", refusal("claude-opus-5-5")],
+      // An explicit provider spelling names an exact model.
+      [`anthropic@${id}`, id, refusal(id)],
+    ];
+    const lines: string[] = [];
+    for (const [requested, pinned, response] of cases) {
+      expect(
+        await pinAfterModelRefusal(requested, pinned, response, (l) => lines.push(l))
+      ).toBeNull();
+    }
+    expect(lines).toEqual([]);
+    expect(applyNativePinOverride("claude-opus-5-5")).toBe(id);
   });
 });
