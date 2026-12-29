@@ -93,8 +93,9 @@ jobs:
         # A leg that crosses the cap is CANCELLED, not failed (#1320's
         # founding incident: cancelled on main on 30/11 at 12:56Z).
         # The legs and their files are in scripts/tests/ci-suites.ps1; the
-        # balance is measured (seat walls of 29/12: drain 1001.7 s, rest-1
-        # 477 s, rest-2 501 s of test time).
+        # balance is measured on CI walls (run 52439018338, 29/12: the drain
+        # job 985 s / 992 s, the two rest legs rebalanced to about 445 s each
+        # of test time).
         suite: [drain, rest-1, rest-2]
     steps:
       - uses: actions/checkout@v5

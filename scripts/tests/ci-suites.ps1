@@ -19,29 +19,37 @@
 # cancelled on main on 30/11 at 12:56Z). The legs grow with every new test
 # file, and each one eats the 150-180 s that are left.
 #
-# The balance is MEASURED, not alphabetical. Walls are per file, on the seat
-# (po-2027, 29/12), the runner calling one file per invocation - the same
-# shape the CI leg has, so the per-file cost includes the process start:
+# The balance is MEASURED, not alphabetical - and measured WHERE THE LEG RUNS.
+# The walls below are the FILE-DURATION lines of the CI run of this port
+# (run 52439018338, 29/12; pwsh 7 / Windows PowerShell 5.1), the runner
+# calling one file per invocation:
 #
-#   drain              1001.7 s (pwsh 7) / 980.5 s (5.1)   1 file
-#   fleet-matrix        155.1 s / 171.1 s
-#   capture-archive     100.2 s / 110.6 s
-#   windows-only-manifest 99.5 s / 76.6 s
-#   the 31 other files  7.1 s .. 36.7 s
+#   drain                    960.6 s / 962.4 s   1 file
+#   fleet-matrix             137.4 s / 136.6 s
+#   watchdog-wedge           132.9 s / 131.0 s
+#   watchdog-relaunch        127.2 s / 116.1 s
+#   watchdog-fatal-streak     89.3 s /  83.0 s
+#   capture-archive           51.5 s /  57.2 s
+#   watchdog-gap              50.2 s /  49.1 s
+#   windows-only-manifest     30.7 s /  52.0 s
+#   the 28 other files       2.3 s .. 22.0 s
 #
-# The rest files are spread longest-first on max(pwsh, 5.1), so the two rest
-# legs land at 477 s and 501 s of test time - and each leg pays its own
-# process start per file, which is why the legs are split rather than kept as
-# one: a single rest leg would carry every file of the directory.
+# A SEAT WALL DOES NOT ALWAYS TRANSFER. The first table of this port was
+# balanced on the seat (po-2027) and landed at 555.3 s / 526.5 s against
+# 286.9 s / 315.5 s on the runner: claudish-watchdog-wedge takes 33.7 s on the
+# seat and about 130 s on CI, and watchdog-relaunch and watchdog-fatal-streak
+# rise the same way - on BOTH interpreters of that run.
+# The rest files are spread longest-first on max(pwsh, 5.1) of the CI walls,
+# which lands the two rest legs at 443.8 s and 446.1 s of CI test time.
 #
-# Placement rule: a new *.Tests.ps1 goes into exactly one rest leg, measured.
-# A file could move from one leg to the other on wall drift; the guard stays
-# green either way, the 60 % line (1080 s) is what the balance protects.
+# Placement rule: a new *.Tests.ps1 goes into exactly one rest leg, measured
+# on CI. A file can move from one leg to the other on wall drift; the guard
+# stays green either way, the 60 % line (1080 s) is what the balance protects.
 #
 # The drain leg is a ONE-FILE leg because that file alone is the heavy one
-# here (1001.7 s of the 1862.5 s the whole directory takes on this seat).
-# It is cut in two on a Describe boundary by #2089's third port, which
-# measures the two halves; until then it is the heaviest leg of the three.
+# here (960.6 s of the cap against 443.8 s for the longest rest leg). It is
+# cut in two on a Describe boundary by #2089's third port, which measures the
+# two halves; until then it is the heaviest leg of the three.
 #
 # Pure ASCII on purpose (no BOM needed, see encoding-bom.Tests.ps1).
 function Get-ClaudishPesterSuites {
@@ -51,42 +59,42 @@ function Get-ClaudishPesterSuites {
         )
         'rest-1' = @(
             'fleet-matrix.Tests.ps1',
-            'claudish-watchdog-wedge.Tests.ps1',
-            'claudish-watchdog-relaunch.Tests.ps1',
-            'claudish-failover-events.Tests.ps1',
-            'watchdog-sidecar-native.Tests.ps1',
-            'iis-pool-recycle-guard.Tests.ps1',
-            'sidecar-vintage.Tests.ps1',
+            'claudish-watchdog-fatal-streak.Tests.ps1',
+            'claudish-capture-archive.Tests.ps1',
             'claudish-watchdog-gap.Tests.ps1',
-            'compress-captures-slot.Tests.ps1',
-            'claudish-split-brain-scan.Tests.ps1',
-            'seat-readiness-audit.Tests.ps1',
-            'claudish-sidecar-host-watchdog.Tests.ps1',
-            'claudish-mode-watch.Tests.ps1',
-            'claudish-watchdog-probe-verdicts.Tests.ps1',
-            'install-sidecar-eap.Tests.ps1',
+            'watchdog-sidecar-native.Tests.ps1',
+            'runner-hermetic.Tests.ps1',
+            'iis-pool-recycle-guard.Tests.ps1',
+            'claudish-eventloop-sampler.Tests.ps1',
+            'sidecar-vintage.Tests.ps1',
             'claudish-docker-events.Tests.ps1',
-            'suite-partition.Tests.ps1'
+            'claudish-split-brain-scan.Tests.ps1',
+            'claudish-watchdog-probe-verdicts.Tests.ps1',
+            'traffic-anthropic.Tests.ps1',
+            'claudish-engine-watchdog-decisions.Tests.ps1',
+            'claudish-watchdog-container-relaunch.Tests.ps1',
+            'claudish-sidecar-host-watchdog.Tests.ps1',
+            'claudish-reconcile-register.Tests.ps1'
         )
         'rest-2' = @(
-            'claudish-capture-archive.Tests.ps1',
+            'claudish-watchdog-wedge.Tests.ps1',
+            'claudish-watchdog-relaunch.Tests.ps1',
             'windows-only-manifest.Tests.ps1',
+            'claudish-failover-events.Tests.ps1',
+            'claudish-engine.Tests.ps1',
             'compress-captures-exit.Tests.ps1',
+            'relay-autostart.Tests.ps1',
             'session-watch.Tests.ps1',
             'iis49-retention.Tests.ps1',
-            'claudish-watchdog-fatal-streak.Tests.ps1',
-            'relay-autostart.Tests.ps1',
-            'claudish-engine.Tests.ps1',
-            'runner-hermetic.Tests.ps1',
             'claudish-model-version-watch.Tests.ps1',
-            'claudish-archive-readers.Tests.ps1',
-            'traffic-anthropic.Tests.ps1',
+            'compress-captures-slot.Tests.ps1',
+            'seat-readiness-audit.Tests.ps1',
+            'claudish-mode-watch.Tests.ps1',
             'traffic-live-session-loop.Tests.ps1',
-            'claudish-eventloop-sampler.Tests.ps1',
-            'claudish-watchdog-container-relaunch.Tests.ps1',
-            'claudish-reconcile-register.Tests.ps1',
+            'install-sidecar-eap.Tests.ps1',
+            'claudish-archive-readers.Tests.ps1',
             'encoding-bom.Tests.ps1',
-            'claudish-engine-watchdog-decisions.Tests.ps1'
+            'suite-partition.Tests.ps1'
         )
     }
 }
