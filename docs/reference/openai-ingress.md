@@ -155,7 +155,7 @@ and `ComposedHandler`'s step **5a-quater** writes it back. The converted body is
 - **The answer is never refused.** Where the field is not sent, the request is served and the
   answer is unconstrained; the console line is the only trace of it, and there is no schema
   emulation on the other wires.
-- **Built-in providers are left out by the lane marker** (`forwardsResponseFormat`, set by the
+- **Built-in providers are left out by the lane marker** (`customOpenaiEndpoint`, set by the
   custom-endpoint loader only), although some of them accept the field: sending it to one of them
   is a separate decision, per provider.
 - **Strict-schema endpoints (`omitReasoningContent`) receive it**: it is a standard OpenAI field,
@@ -196,6 +196,67 @@ value is therefore sent as is, whatever the thinking setting.
 
 Pins: `proxy-server-openai-ingress-response-format.test.ts` (route level: verbatim write, shape,
 each excluded lane, native lane included, cascade walk, relay forward).
+
+## The engine's own depth knob: `chat_template_kwargs.reasoning_effort` (#1872)
+
+A client that writes `chat_template_kwargs.reasoning_effort` names the **engine's** depth knob (vLLM
+and its kin), not OpenAI's budget knob. The converter folds only the top-level `reasoning_effort`
+into the house `thinking` budget (#435), so the nested field was dropped at the edge and the engine
+applied its own default — measured 22/12 on `main`: 296 output tokens through the hub against 117
+for the same ask direct. Port of main's #1895.
+
+**The carriage** is the one above: the route reads the value off the original OpenAI body, puts it
+in the Hono Context (`CLIENT_CHAT_TEMPLATE_REASONING_EFFORT_CONTEXT_KEY`), and `ComposedHandler`'s
+step **5a-ter** writes it back at the path the client named. The converted body is unchanged on
+every lane.
+
+| Lane that serves the attempt | the client's depth |
+|---|---|
+| Custom endpoint on the OpenAI wire (`openai` simple or complex, `litellm`) | written verbatim |
+| Custom endpoint on another wire (`streamFormat: "anthropic-sse"`, Anthropic transport) | not written, silent |
+| Built-in provider on the OpenAI wire (`oai@`, `or@`, `glm@`, `gc@`, `ds@`, …) | not written, silent |
+| Native lane (`claude-*` served by `NativeHandler`) | not written — no key is ever set |
+| Endpoint with `omitReasoningContent` (strict schema) | not written: `chat_template_kwargs` is a house extension, unlike `response_format` |
+
+- **Accepted levels**: `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, exactly as spelled. Anything
+  else is dropped with one `[Effort]` console line that names the value's JS type, never its
+  content (#1999); the request is still served and the engine's default applies. `HIGH` is unknown:
+  rewriting a client's value is how a proxy starts answering a question nobody asked.
+- **No console line when the lane does not take it** — unlike `response_format`: a depth the engine
+  did not receive has no observable signature to confuse it with, and the strict-schema and wire
+  skips are the same class of "this lane does not speak that field".
+- **Precedence**: a value already on the wire wins, then the client's value, then
+  `--model-params` last (the operator's word). The "already on the wire" case is step 5w: an
+  endpoint that declares `reasoning.effort.path` at that pointer had its mapping written first.
+- **The lane marker is `customOpenaiEndpoint`**, renamed from `forwardsResponseFormat` in this
+  port: two carried fields share one lane, and the old name had outgrown itself. On `main` the same
+  lane is the presence of `reasoningEffortKnob`.
+
+**What this port does NOT carry, and why.** Main's #1895 stands on two option-shaped seams that
+this branch does not have — `effortTarget` (#667: the client's effort onto
+`chat_template_kwargs.reasoning_effort`) and the thinking-off switch (#783: `enable_thinking:
+false`), plus its own `reasoningEffortOff`. On this base a custom endpoint **declares its wire**
+(`declared-wire.ts`), and step 5w shapes the request from that declaration, so the same behaviours
+are config, not code:
+
+| What main does with an option | what this base does with a declaration |
+|---|---|
+| `effortTarget: "chat_template_kwargs.reasoning_effort"` (#667) | `wire.reasoning.effort.path: "/chat_template_kwargs/reasoning_effort"` (and `values`, the endpoint's own levels) |
+| thinking off → `enable_thinking: false` (#783) | `wire.reasoning.disable: [{ path: "/chat_template_kwargs/enable_thinking", value: false }]` |
+| `reasoningEffortOff: "low"` (#1872: thinking off is a depth) | `wire.reasoning.disable: [{ path: "/chat_template_kwargs/reasoning_effort", value: "low" }]` |
+
+The two `disable` rows are green on the base without this port (D2, D3 below); the first one is
+not, because until the port the field never arrived at the declared pointer (D1).
+
+**A known limit, stated.** A client that sends BOTH a depth and `enable_thinking: false` to an
+endpoint that declares nothing gets only the depth on this base (R6): the off-switch is the
+endpoint's declaration. Declare it, as the table above shows.
+
+Pins: `proxy-server-openai-ingress-reasoning-effort.test.ts` (route level: R1–R10 each lane; D1–D3
+the declared wire), `composed-handler-reasoning-effort-1872.test.ts` (handler level, U1–U8: each
+conjunct of the gate, the verbatim write, the precedence). The `test.skip` entries of
+`composed-handler-thinking-off.test.ts` and `composed-handler-effort-mapping.test.ts` stay skipped:
+they pin main's option seams, which this port does not introduce.
 
 ## Response translators
 

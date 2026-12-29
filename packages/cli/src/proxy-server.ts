@@ -211,9 +211,11 @@ import {
   noticePolicyForIngress,
 } from "./handlers/shared/failover-stream-notice.js";
 import {
+  CLIENT_CHAT_TEMPLATE_REASONING_EFFORT_CONTEXT_KEY,
   CLIENT_RESPONSE_FORMAT_CONTEXT_KEY,
   CLIENT_TOOLS_CONTEXT_KEY,
   convertOpenAIRequestToAnthropic,
+  readClientChatTemplateReasoningEffort,
   readClientResponseFormat,
   readClientTools,
 } from "./handlers/shared/format/openai-request-to-anthropic.js";
@@ -5599,6 +5601,19 @@ export async function createProxyServer(
         (c as { set: (key: string, value: unknown) => void }).set(
           CLIENT_RESPONSE_FORMAT_CONTEXT_KEY,
           clientResponseFormat
+        );
+      }
+      // #1872 — the client's `chat_template_kwargs.reasoning_effort` is the
+      // ENGINE's own depth knob, not OpenAI's budget knob: the converter folds
+      // only the top-level `reasoning_effort` into the house `thinking` block
+      // (#435). Same carriage as #1993 above — the Context, never the
+      // converted body — and ComposedHandler's step 5a-ter writes it back on
+      // the OpenAI wire of a custom endpoint only.
+      const clientDepth = readClientChatTemplateReasoningEffort(openaiBody);
+      if (clientDepth !== undefined) {
+        (c as { set: (key: string, value: unknown) => void }).set(
+          CLIENT_CHAT_TEMPLATE_REASONING_EFFORT_CONTEXT_KEY,
+          clientDepth
         );
       }
       const wantsStream = openaiBody.stream === true;

@@ -235,6 +235,70 @@ export function readClientResponseFormat(openai: {
 }
 
 /**
+ * #1872 — the client's `chat_template_kwargs.reasoning_effort`, the depth knob
+ * of an engine whose chat template reads it (vLLM and its kin).
+ *
+ * The Anthropic request shape has no room for it, so the converter below
+ * writes nothing of it; the route puts the client's value in the Hono Context
+ * under this key and ComposedHandler writes it back, on the OpenAI wire of a
+ * custom endpoint only (composed-handler.ts, step 5a-ter). The converted body
+ * keeps today's shape and bytes, for every lane.
+ *
+ * This is NOT OpenAI's budget knob: `reasoning_effort` at the top level is
+ * folded into the house `thinking` budget below (#435), while the value under
+ * `chat_template_kwargs` is the ENGINE's own depth setting and is carried
+ * verbatim. Measured 22/12 (main, #1872): an engine that reads this field
+ * alone spent 117 output tokens where the hub's path cost 296, because the
+ * nested field was dropped at the edge and the engine applied its own default.
+ */
+export const CLIENT_CHAT_TEMPLATE_REASONING_EFFORT_CONTEXT_KEY =
+  "claudishClientChatTemplateReasoningEffort";
+
+/**
+ * #1872 — the levels carried, exactly as spelled. The wire's own effort
+ * vocabulary (`WIRE_EFFORT_ORDER`: none…max) minus `none`: "none" is a way of
+ * turning reasoning OFF, which this field is not — a client asking for no
+ * reasoning says `enable_thinking: false` (#435), and that ask is served by
+ * the endpoint's declared `disable` assignments.
+ *
+ * Anything else is "unknown": dropped with a log line, never thrown, never
+ * refused — the engine's own default applies. The client's string is carried
+ * verbatim, so `HIGH` is unknown too: the knob is the engine's, its levels are
+ * lowercase, and rewriting a client's value is how a proxy starts answering a
+ * question nobody asked.
+ */
+export const CLIENT_CHAT_TEMPLATE_REASONING_EFFORT_LEVELS: ReadonlySet<string> = new Set([
+  "minimal",
+  "low",
+  "medium",
+  "high",
+  "xhigh",
+  "max",
+]);
+
+/**
+ * #1872 — read the client's `chat_template_kwargs.reasoning_effort` off the
+ * ORIGINAL OpenAI body (the converted body carries nothing of it). Returns the
+ * value to write, or `undefined` when there is nothing to carry.
+ */
+export function readClientChatTemplateReasoningEffort(openai: {
+  chat_template_kwargs?: { reasoning_effort?: unknown; [key: string]: unknown };
+  [key: string]: unknown;
+}): string | undefined {
+  const raw = openai?.chat_template_kwargs?.reasoning_effort;
+  if (raw === undefined) return undefined;
+  if (typeof raw === "string" && CLIENT_CHAT_TEMPLATE_REASONING_EFFORT_LEVELS.has(raw)) {
+    return raw;
+  }
+  // #1999 on this base: the line names the JS type, never the client's content.
+  log(
+    `[Effort] chat_template_kwargs.reasoning_effort dropped at the OpenAI ingress — not a known level (got ${typeof raw}) — serving without it (#1872)`,
+    true
+  );
+  return undefined;
+}
+
+/**
  * Convert an OpenAI `/v1/chat/completions` request body to the Anthropic
  * `/v1/messages` request shape. Returns a fresh object; the input is untouched.
  */

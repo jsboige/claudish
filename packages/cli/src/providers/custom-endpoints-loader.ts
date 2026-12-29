@@ -556,7 +556,7 @@ function buildSimpleHandler(
       adapter: openAiFamilyAdapter(wire.api, finalModel),
       tokenStrategy: "delta-aware",
       omitReasoningContent: ep.omitReasoningContent,
-      forwardsResponseFormat: true,
+      customOpenaiEndpoint: true,
       ...ctx.sharedOpts,
       connection,
     });
@@ -609,7 +609,7 @@ function buildComplexHandler(
       const adapter = new LiteLLMAPIFormat(finalModel, baseUrl);
       return new ComposedHandler(transport, ctx.targetModel, finalModel, ctx.port, {
         adapter,
-        forwardsResponseFormat: true,
+        customOpenaiEndpoint: true,
         ...ctx.sharedOpts,
         connection,
       });
@@ -635,7 +635,7 @@ function buildComplexHandler(
         adapter: openAiFamilyAdapter(wire.api, finalModel),
         tokenStrategy: "delta-aware",
         omitReasoningContent: ep.omitReasoningContent,
-        forwardsResponseFormat: true,
+        customOpenaiEndpoint: true,
         ...ctx.sharedOpts,
         connection,
       });
