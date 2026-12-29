@@ -676,9 +676,19 @@ exit 1
 '@
         [System.IO.File]::WriteAllText((Join-Path $tickDir 'tick-exit1.ps1'), $exit1Body, $utf8)
 
+        # #1689 -- the wedged fixture keeps a clock of its OWN, which the pin
+        # reads after the kill: it records its process (pid and start time,
+        # so a reused pid is not mistaken for it), then a marker 10 s into
+        # its clock, then sleeps on to 60 s. Killed at the bound (5 s), it
+        # writes the first line and never the marker. The tail sits beyond
+        # the ~26 s the drain still spends after the bound, so a collector
+        # nobody killed is still there to be seen when the drain returns.
         $hangBody = @'
 param([string]$Container, [string]$ClaudishHome, [string]$HealthUrl)
-Start-Sleep -Seconds 45
+Set-Content -LiteralPath (Join-Path $ClaudishHome 'tick-hang.started') -Value ("{0}|{1}" -f $PID, (Get-Process -Id $PID).StartTime.Ticks)
+Start-Sleep -Seconds 10
+Set-Content -LiteralPath (Join-Path $ClaudishHome 'tick-hang.alive10') -Value 'alive 10 s into its own clock'
+Start-Sleep -Seconds 50
 '@
         [System.IO.File]::WriteAllText((Join-Path $tickDir 'tick-hang.ps1'), $hangBody, $utf8)
 
@@ -726,19 +736,50 @@ Start-Sleep -Seconds 45
         Reset-DrainFixture
         [System.IO.File]::WriteAllText((Join-Path $script:ShimDir 'ps_out.txt'), 'claudish-proxy running', (New-Object System.Text.ASCIIEncoding))
         [System.IO.File]::WriteAllText((Join-Path $script:ShimDir 'inspect_out.txt'), "PATH=/usr/bin`n", (New-Object System.Text.ASCIIEncoding))
-        $sw = [System.Diagnostics.Stopwatch]::StartNew()
+        # #1689 -- the bound is read off the FIXTURE's own clock, never off a
+        # stopwatch around the run. The stopwatch (28.5-32.2 s measured against
+        # a 30 s ceiling) priced the machine's load, not the bound: it went
+        # red once under full-suite load. The fixture writes `started` (pid
+        # and start time), then a marker 10 s into its own clock. Asked for
+        # 5 s, the drain must leave exactly the first line.
+        $startedFile = Join-Path $script:TickHome 'tick-hang.started'
+        $alive10File = Join-Path $script:TickHome 'tick-hang.alive10'
+        Remove-Item -LiteralPath $startedFile, $alive10File -Force -ErrorAction SilentlyContinue
         $r = Invoke-ClaudishDrainedRestart -Reason 'tick-hang' -Url 'http://127.0.0.1:1' -Recreate -EnvFile $script:TickEnv `
             -FreezeClaudishHome $script:TickHome `
-            -FailoverTickCollectorPath (Join-Path $tickDir 'tick-hang.ps1') -FailoverTickTimeoutSec 3
-        $sw.Stop()
+            -FailoverTickCollectorPath (Join-Path $tickDir 'tick-hang.ps1') -FailoverTickTimeoutSec 5
         $r | Should -BeTrue
         $log = Get-DrainLogText
-        $log | Should -Match ([regex]::Escape('FAILOVER-TICK killed after 3s bound'))
+        $log | Should -Match ([regex]::Escape('FAILOVER-TICK killed after 5s bound'))
         $log | Should -Match 'OUTCOME success'
-        # The whole run must fit far inside the fixture's 45 s sleep: the
-        # bound, not the fixture, ended the wait. (With the bound mutated
-        # away this assert trips AND the kill line vanishes.)
-        $sw.Elapsed.TotalSeconds | Should -BeLessThan 30
+        # (a) The fixture ran at all. Without its first line this pin proves
+        # nothing (the collector was killed before it could start): an
+        # inconclusive pin is a failure, never a pass.
+        Test-Path -LiteralPath $startedFile | Should -BeTrue -Because 'the wedged fixture never wrote its first line: it was killed before it started, the pin is inconclusive'
+        $parts = ((Get-Content -LiteralPath $startedFile -Raw).Trim()) -split '\|'
+        $fixturePid = [int]$parts[0]
+        $fixtureStart = [long]$parts[1]
+        # (b) The recorded PROCESS is dead. The start time is compared too, so
+        # a reused pid is not mistaken for the fixture, and a process this
+        # host still lists is asked whether it has exited (measured 13/12: a
+        # killed child is no longer listed 500 ms later, handle held or not).
+        $deadline = [DateTime]::UtcNow.AddSeconds(5)
+        do {
+            $alive = $false
+            $proc = Get-Process -Id $fixturePid -ErrorAction SilentlyContinue
+            if ($proc) {
+                try {
+                    if ($proc.StartTime.Ticks -eq $fixtureStart -and -not $proc.HasExited) { $alive = $true }
+                } catch { $alive = $false }
+            }
+            if (-not $alive) { break }
+            Start-Sleep -Milliseconds 100
+        } while ([DateTime]::UtcNow -lt $deadline)
+        $alive | Should -BeFalse -Because 'the wedged collector process outlived the drain: nothing killed it at the bound'
+        # (c) Dead inside its own first 10 s, twice the bound. A marker here
+        # means the wait outlasted the bound (bound read late, or a default)
+        # or that the collector was never killed at all.
+        Test-Path -LiteralPath $alive10File | Should -BeFalse -Because 'the fixture was still alive 10 s into its own clock: the wait outlasted the 5 s bound'
     }
 
     It 'a THROWING launch (Start-Process fails) is swallowed — drain success, OUTCOME success, labeled tick failure' {
