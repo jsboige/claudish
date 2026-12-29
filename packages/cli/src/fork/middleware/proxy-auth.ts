@@ -31,6 +31,7 @@ import { matchesProxyKey } from "../../handlers/shared/proxy-keys.js";
 import { logStderr } from "../../logger.js";
 import type { ClaudishProfileConfig } from "../../profile-config.js";
 import { parseModelSpec } from "../../providers/model-parser.js";
+import { CONSUMER_KEY_HEADER, CONSUMER_KEY_MAX_ITEMS, parseConsumerKeys } from "../server/relay.js";
 import { noteProxyAuthRefusal } from "./proxy-auth-refusals.js";
 
 /**
@@ -78,16 +79,81 @@ export function createProxyAuthMiddleware(
     const authHeader = c.req.header("authorization");
     const apiKeyHeader = c.req.header("x-api-key");
     const proxyKeyHeader = c.req.header("x-proxy-key");
+    // #1445 — the relay's carrier for the client's own x-api-key / x-proxy-key,
+    // which the hop deletes or overwrites in its own headers (relay.ts
+    // forwardToUpstream). An HTTP list once two values rode the hop.
+    const consumerKeys = parseConsumerKeys(c.req.header(CONSUMER_KEY_HEADER));
+    // #2082 — over the bound: refused, never truncated (a dropped item could be
+    // the scoped key that narrows this request). Same wording doctrine as the
+    // refusals below: isQuotaExhaustion must never arm on it.
+    if (consumerKeys === null) {
+      logStderr(`[InboundKey] refused oversized ${CONSUMER_KEY_HEADER} list`);
+      return c.json(
+        wrapAnthropicError(
+          403,
+          `[InboundKey] ${CONSUMER_KEY_HEADER} carries more than ${CONSUMER_KEY_MAX_ITEMS} items — present one key per request`,
+          "permission_error"
+        ),
+        403
+      );
+    }
 
     const bearerToken = authHeader?.startsWith("Bearer ") ? authHeader.slice(7) : authHeader;
 
     const provided = proxyKeyHeader || apiKeyHeader || bearerToken;
 
+    // #1445 — the credential that AUTHENTICATED the hop is not always the
+    // credential that DECIDES the scope. A relayed request carries the
+    // cluster key in `x-proxy-key` (injected by the sidecar, see
+    // relay.ts forwardToUpstream) AND the consumer's own key in
+    // `authorization` (kept) or CONSUMER_KEY_HEADER (re-homed from the
+    // overwritten x-proxy-key / deleted x-api-key). Reading only `provided`
+    // made every relayed request a fleet-key request: the scoped allowlist
+    // was not merely bypassed, it was never consulted, and the #1427 explicit
+    // pin never applied either.
+    //
+    // So EVERY credential presented is evaluated for a scope hit, and a
+    // scoped hit governs the scope decision whatever the cluster key says.
+    // `provided` stays untouched below: it still decides the fleet-key
+    // checks (the native exemption's keyless mark and the 401), where the
+    // hop's own authentication is the right reading.
+    const presented = [proxyKeyHeader, apiKeyHeader, bearerToken, ...consumerKeys].filter(
+      (cred, index, all): cred is string =>
+        typeof cred === "string" && cred.length > 0 && all.indexOf(cred) === index
+    );
+
     // #400 — scoped inbound keys: gate BEFORE the native exemption. A scoped
     // key sees only its allowlist, on every ingress route this middleware
     // covers (/v1/messages, /v1/chat/completions, count_tokens included).
     if (inboundKeys.length > 0 && typeof model === "string" && model.length > 0) {
-      const scoped = matchesInboundKey(provided, inboundKeys);
+      // Every scoped entry among the credentials presented, in carrier order.
+      // The same key value in two carriers is one credential: `presented` is
+      // already deduped by value, and a value belongs to one entry only
+      // (resolveInboundKeys refuses duplicates), so an entry is hit at most once.
+      const scopedHits = presented
+        .map((cred) => matchesInboundKey(cred, inboundKeys))
+        .filter((hit): hit is InboundKeyEntry => hit !== null);
+      // A scope can only NARROW what a request reaches. With two different
+      // scoped keys presented, taking the first hit in carrier order would let
+      // the WIDER one win by header choice, and no allowlist is defined as the
+      // intersection of two others — so the request is refused. No legitimate
+      // client presents two different scoped keys; refusing is the narrowest
+      // answer. Names only, never a value. Countable marker via logStderr
+      // (the hub runs with debug off — #212 lesson). Same wording doctrine as
+      // the 403 below: isQuotaExhaustion must never arm on this refusal.
+      if (scopedHits.length > 1) {
+        const names = scopedHits.map((entry) => entry.name).join(", ");
+        logStderr(`[InboundKey] refused conflicting keys=${names} model=${model}`);
+        return c.json(
+          wrapAnthropicError(
+            403,
+            `[InboundKey] conflicting keys (${names}) — present one scoped key per request`,
+            "permission_error"
+          ),
+          403
+        );
+      }
+      const scoped = scopedHits[0];
       if (scoped) {
         markInboundKey(c.req.raw, scoped.name);
         if (!inboundModelAllowed(scoped, model)) {
