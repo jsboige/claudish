@@ -317,7 +317,7 @@ import {
   getCustomEndpointResult,
 } from "./providers/endpoint-registration.js";
 import { parseModelSpec } from "./providers/model-parser.js";
-import { applyNativePinOverride } from "./providers/native-pin-auto.js";
+import { applyNativePinOverride, pinAfterModelRefusal } from "./providers/native-pin-auto.js";
 import {
   claudeSubscriptionSpecRefusal,
   nativeRouteFor,
@@ -3685,6 +3685,18 @@ export async function createProxyServer(
         );
         try {
           response = await handler.handle(c, body);
+          // #1854: an auto-adopted version Anthropic does not know costs this
+          // request one round trip, never its turn — the pin goes back and the
+          // same body is resent once with the version it replaced. Only an
+          // ADOPTED id is repaired here (the module knows the id it took);
+          // a configured pin that 404s is the operator's to fix.
+          const restoredPin = pinnedModel
+            ? await pinAfterModelRefusal(modelBeforePin, pinnedModel, response)
+            : null;
+          if (restoredPin) {
+            body.model = restoredPin;
+            response = await handler.handle(c, body);
+          }
         } finally {
           markNominalQueueAttempt(c, 0);
         }
