@@ -10,12 +10,23 @@
 # would accept the drift this file exists to catch (a step moved under the
 # wrong job, a lost guard), because the drift IS valid YAML.
 #
-# One thing this port does differently from main, and pins: there is no suite
-# axis on this branch, so the Pester job is two legs that each run the whole
-# scripts/tests directory, measured at 27 min 00 s / 27 min 20 s (pwsh) and
-# 27 min 21 s / 27 min 30 s (powershell) against a 30-minute cap (runs
-# 51758320641, 51385799956). The Windows-only run is therefore a JOB of its
-# own in pester-scripts.yml; no Pester step may carry it.
+# One thing this port does differently from main, and pins: the Windows-only
+# run is a JOB of its own in pester-scripts.yml, not a step of a Pester leg as
+# on main. It has no interpreter axis (bun is the same under both) and a short
+# timeout of its own, so its red is read on its own line and no Pester leg
+# pays for its bun install; no Pester step may carry it.
+#
+# The suite axis (#2089, the port of #1320) is pinned here for what the Pester
+# guard cannot see: suite-partition.Tests.ps1 proves the TABLE (every
+# *.Tests.ps1 in exactly one leg), but only the workflow says which legs CI
+# starts. A leg of the table missing from the matrix is green everywhere and
+# never runs; a step that loses its -Suite runs the whole directory again, at
+# 90 % of the cap; a SUITE env dropped from the job turns $env:SUITE empty.
+# Until #2089 this file pinned the opposite ("no suite axis on this branch,
+# two legs that each run the whole scripts/tests directory, 27 min 00 s / 27
+# min 20 s (pwsh) and 27 min 21 s / 27 min 30 s (powershell) against the
+# 30-minute cap, runs 51758320641, 51385799956"): those three pins went red
+# in CI on the PR that introduced the axis (run 52442417966, 29/12).
 #
 # This file is scanned by the guard like every scripts/**/*.py: it carries no
 # Windows-only marker text.
@@ -29,6 +40,7 @@ _ROOT = os.path.dirname(os.path.dirname(_HERE))
 PESTER = os.path.join(_ROOT, ".github", "workflows", "pester-scripts.yml")
 TEST = os.path.join(_ROOT, ".github", "workflows", "test.yml")
 TABLE = os.path.join(_ROOT, "scripts", "tests", "windows-only-tests.ps1")
+SUITES = os.path.join(_ROOT, "scripts", "tests", "ci-suites.ps1")
 GATE = os.path.join(_ROOT, "scripts", "tests", "windows-only-manifest.Tests.ps1")
 
 FAILS = []
@@ -223,11 +235,29 @@ def main():
     pester_blocks = steps_of(pester, "pester-scripts")
     check("the pester-scripts job is found in its own workflow", len(pester_blocks) > 0,
           "jobs: %s" % re.findall(r"^  ([A-Za-z0-9_-]+):\s*$", pester, re.M))
-    check("no Pester step runs the Windows-only runner: the legs sit at 90 % of their cap",
+    check("no Pester step runs the Windows-only runner: it is a job of its own on this branch",
           steps_running(pester_blocks, "ci-windows-only.ps1") == [],
           "candidates: %s" % [label(b) for b in steps_running(pester_blocks, "ci-windows-only.ps1")])
-    check("the Pester job declares no suite axis on this branch (why the run is a job of its own)",
-          re.search(r"^\s+suite:\s*\[", pester, re.M) is None)
+
+    # ---- the suite axis (#2089, the port of #1320) ----
+    declared = re.search(r"^\s+suite:\s*\[([^\]]+)\]", pester, re.M)
+    check("the Pester job declares its suite axis", declared is not None,
+          "no `suite: [...]` line: the legs would run the whole scripts/tests directory again")
+    pester_job = job_block(pester, "pester-scripts")
+    check("the job hands its leg to the steps as SUITE from the matrix",
+          re.search(r"^\s+SUITE:\s*\$\{\{\s*matrix\.suite\s*\}\}\s*$", pester_job, re.M) is not None,
+          "without it $env:SUITE is empty and the step runs the whole directory")
+    suites = read(SUITES)
+    legs = re.findall(r"^        '([a-z0-9-]+)' = @\(\n(.*?)^        \)", suites, re.M | re.S)
+    leg_names = [name for name, body in legs]
+    if declared is not None:
+        matrix_legs = [s.strip() for s in declared.group(1).split(",")]
+        check("every matrix leg is a leg of the table (an unknown leg stops the step at exit 2)",
+              all(m in leg_names for m in matrix_legs), "%s vs %s" % (matrix_legs, leg_names))
+        check("every leg of the table is in the matrix (a leg left out never runs in CI)",
+              all(n in matrix_legs for n in leg_names), "%s vs %s" % (matrix_legs, leg_names))
+    else:
+        check("the table of legs is read (never green on an empty read)", len(leg_names) > 0, str(leg_names))
 
     blocks = steps_of(pester, "windows-only")
     check("the windows-only job is found", len(blocks) > 0,
@@ -302,17 +332,32 @@ def main():
               m.group(1) if m else "?")
         check("the bun pin is not `latest`", re.search(r"bun-version:\s*latest", pins["bun"]) is None)
 
-    # ---- the Pester legs still run the whole scripts/tests directory ----
-    for runner in ("run-pester.ps1", "run-pester51.ps1"):
-        hits = steps_running(pester_blocks, runner)
-        check("%s is run by exactly one Pester step" % runner, len(hits) == 1,
+    # ---- each Pester step runs the LEG the matrix names, through ci-pester.ps1 ----
+    # ci-pester.ps1 is the one entry point: it resolves -Suite through the
+    # table (ci-suites.ps1) and calls the hermetic runner ONCE PER FILE,
+    # printing a FILE-DURATION line for each. Without -Suite it runs the whole
+    # directory - the 90 % of the cap this axis exists to leave (#2089).
+    for lane, shell in (("pwsh", "pwsh"), ("win51", "powershell")):
+        hits = [b for b in pester_blocks
+                if any("ci-pester.ps1" in c and "-Lane %s" % lane in c
+                       for c in parse_step(b)["run"])]
+        check("ci-pester.ps1 is run by exactly one step of the %s lane" % lane, len(hits) == 1,
               "steps: %s" % [label(b) for b in hits])
-        if hits:
-            cmd = [c for c in parse_step(hits[0])["run"] if runner in c]
-            check("%s takes the whole scripts/tests directory (no -Path narrowing)" % runner,
-                  not any(re.search(r"-Path\b", c) for c in cmd), str(cmd))
+        if not hits:
+            continue
+        step = hits[0]
+        info = parse_step(step)
+        cmd = [c for c in info["run"] if "ci-pester.ps1" in c]
+        check("the %s step runs the leg the matrix names (-Suite $env:SUITE), never the whole directory" % lane,
+              len(cmd) == 1 and re.search(r"-Suite\s+\$env:SUITE\b", cmd[0]) is not None, str(cmd))
+        check("the %s step excludes the HostBound tag on CI, loudly (#1096)" % lane,
+              any(re.search(r"-ExcludeTagFilter\s+HostBound\b", c) for c in cmd), str(cmd))
+        check("the %s step is gated on its own matrix shell and runs under that interpreter" % lane,
+              info["if"] == ["matrix.shell == '%s'" % shell]
+              and re.search(r"^\s+shell:\s*%s\s*$" % shell, step, re.M) is not None,
+              "if: %s" % info["if"])
     check("the job still has its timeout (the #1032 pin's object)",
-          re.search(r"^\s+timeout-minutes:\s*\d+", job_block(pester, "pester-scripts"), re.M) is not None)
+          re.search(r"^\s+timeout-minutes:\s*\d+", pester_job, re.M) is not None)
 
     # ---- 2. the guard also runs where the Windows job never starts ----
     tblocks = steps_of(test, "typecheck")
@@ -327,7 +372,7 @@ def main():
         check("the ubuntu half is not gated away by an if:", g["if"] == [], str(g["if"]))
         check("test.yml is not path-filtered on pull_request (the guard must see every PR)",
               not re.search(r"^  pull_request:\s*\n\s+paths:", test, re.M))
-    check("the Pester trigger is NOT widened to packages/** (minutes for two 27-minute legs)",
+    check("the Pester trigger is NOT widened to packages/** (runner minutes for every leg)",
           not re.search(r"^\s+- '?packages/", pester, re.M),
           "the guard in test.yml is what covers a packages-only PR instead")
 
@@ -389,7 +434,7 @@ def main():
             ("scripts/tests/test_windows_only_manifest.py", False,
              "the Python pins stay behind the .py exclusion: test.yml runs them on every PR"),
             ("scripts/tests/test_windows_only_ci_wiring.py", False,
-             "same: a Python-only PR does not pay for two 27-minute Windows legs"),
+             "same: a Python-only PR does not pay for the Pester legs"),
             ("scripts/tests/some_other_probe.py", False,
              "#1937 stays intact: an unrelated Python file does not pay for the legs"),
             ("packages/cli/src/cwd-env-control.test.ts", False,
@@ -402,8 +447,15 @@ def main():
           not re.search(r"^\s+- '?scripts/tests/\*\*", pester, re.M),
           "only the files whose change changes the Windows-only run are added back")
 
-    # ---- 3. the Pester gate of the readers exists, and runs in both lanes ----
+    # ---- 3. the Pester gate of the readers sits in exactly one rest leg ----
+    # A leg is a file list of ci-suites.ps1. The gate must run exactly once,
+    # and not in a drain leg: the drain leg is a one-file leg (#2089, the port
+    # of #1689 on main).
     check("the Pester gate of the readers is a file of the suite the legs walk", os.path.isfile(GATE), GATE)
+    placed = [name for name, body in legs if "'windows-only-manifest.Tests.ps1'" in body]
+    check("the Pester gate of the readers is placed in exactly one leg", len(placed) == 1, str(placed))
+    if placed:
+        check("that leg is a rest leg (a drain leg is a one-file leg)", placed[0].startswith("rest-"), placed[0])
 
     # ---- 4. the two shebang files stay LF on every checkout ----
     # Measured on the windows-latest runner (PR #2048, 2026-12-27): with the
