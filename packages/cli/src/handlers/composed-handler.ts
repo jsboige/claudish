@@ -223,6 +223,7 @@ import {
 import { inlineSystemAsUserText } from "./shared/format/inline-system.js";
 import { stripReasoningContent } from "./shared/format/openai-messages.js";
 import {
+  CLIENT_CHAT_TEMPLATE_REASONING_EFFORT_CONTEXT_KEY,
   CLIENT_OPENAI_TOOLS,
   CLIENT_RESPONSE_FORMAT_CONTEXT_KEY,
   CLIENT_TOOLS_CONTEXT_KEY,
@@ -657,14 +658,23 @@ export interface ComposedHandlerOptions {
    */
   codeMode?: CodeModeSetting;
   /**
-   * #1993 — this lane takes the client's `response_format` (step 5a-quater).
-   * The custom-endpoint loader sets it on the OpenAI-wire transports only
-   * (simple `openai`, complex `openai` and `litellm`); no built-in provider
-   * receives it, although a built-in provider speaks `openai-sse` too. On
-   * `main` the marker is the presence of #1872's `reasoningEffortKnob`, which
-   * this branch does not carry yet.
+   * This handler serves a CUSTOM endpoint on an OpenAI-wire transport (simple
+   * `openai`, complex `openai` and `litellm`), where a custom endpoint is a
+   * transport the user declared. It is the LANE marker for every client field
+   * carried through the Hono Context and written back on the wire: the
+   * `response_format` (#1993, step 5a-quater) and the engine's own
+   * `chat_template_kwargs.reasoning_effort` (#1872, step 5a-ter). No built-in
+   * provider receives it, although a built-in provider speaks `openai-sse`
+   * too: the wire alone must not hand the client's field to it. The wire is
+   * judged separately at each step, because a custom endpoint may declare
+   * another one (`streamFormat: "anthropic-sse"`).
+   *
+   * Named for what it is since the port of #1872: it was
+   * `forwardsResponseFormat`, a name that outgrew itself the moment two
+   * fields shared it. On `main` the same lane is the presence of
+   * `reasoningEffortKnob`.
    */
-  forwardsResponseFormat?: boolean;
+  customOpenaiEndpoint?: boolean;
   /**
    * Test seam for the session-event registry. Defaults to the process-wide
    * singleton. Only tests should pass this.
@@ -2475,7 +2485,7 @@ export class ComposedHandler implements ModelHandler {
 
     // 5a-quater. #1993 — the client's `response_format`: the /v1/chat/completions
     // route puts it in the Context, and it is written here verbatim on the
-    // OpenAI wire of a custom endpoint (`forwardsResponseFormat`). Any other
+    // OpenAI wire of a custom endpoint (`customOpenaiEndpoint`). Any other
     // lane does not receive it and says so on the console: a dropped format
     // answers free text with a 200, which the client cannot tell from
     // disobedience. Judged per handler, so a cascade step onto another wire
@@ -2485,7 +2495,7 @@ export class ComposedHandler implements ModelHandler {
     );
     if (clientResponseFormat !== undefined) {
       const wire = this.resolveStreamFormat();
-      if (this.options.forwardsResponseFormat === true && wire === "openai-sse") {
+      if (this.options.customOpenaiEndpoint === true && wire === "openai-sse") {
         (requestPayload as { response_format?: unknown }).response_format = clientResponseFormat;
       } else {
         log(responseFormatNotSentLine(this.provider.displayName, wire), true);
@@ -2603,6 +2613,60 @@ export class ComposedHandler implements ModelHandler {
         registry: this.options.sessionEventRegistry,
         cachePath: this.options.catalogCachePath,
       });
+    }
+
+    // 5a-ter. #1872 — the engine's own depth knob, carried from the OpenAI
+    // ingress. A client that writes `chat_template_kwargs.reasoning_effort`
+    // names the engine's OWN knob (the converter folds only OpenAI's
+    // top-level `reasoning_effort` into the house `thinking` budget, #435),
+    // so the value is carried verbatim and written back where the client put
+    // it. It rides the Hono Context (the /v1/chat/completions route sets it
+    // after the conversion), never the converted body: that body is what the
+    // native lane serializes and what the capture writes, so its keys and
+    // bytes stay today's on every lane.
+    //
+    // The LANE gate comes first (`customOpenaiEndpoint`): a custom endpoint on
+    // the OpenAI wire, and no built-in provider — a built-in provider speaks
+    // the same wire, and the wire alone must not hand the client's field to
+    // it. Then the wire itself (a custom endpoint may declare another one,
+    // `streamFormat: "anthropic-sse"`) and the strict-schema skip, which is
+    // #1993's and #783's: a backend that rejects unknown fields is never
+    // handed a new one.
+    //
+    // A request from the native /v1/messages lane carries no key at all, so
+    // this block is inert there — its wire bytes are unchanged. The Context
+    // key outlives a first attempt, so the gate is judged per handler: a
+    // cascade step that falls from a custom endpoint onto a built-in provider
+    // writes nothing either.
+    //
+    // Precedence: a value ALREADY on the wire wins. That is step 5w's
+    // declared-wire mapping (the endpoint's own `reasoning.effort.path`), and
+    // 5w runs first on purpose: the endpoint's declaration outranks a client's
+    // guess about its own depth. `--model-params` still comes last, after
+    // this block: the operator's word beats both.
+    if (this.options.customOpenaiEndpoint === true) {
+      const wire = this.resolveStreamFormat();
+      if (wire === "openai-sse" && !this.options.omitReasoningContent) {
+        const payload = requestPayload as {
+          chat_template_kwargs?: Record<string, unknown>;
+          [key: string]: unknown;
+        };
+        if (payload.chat_template_kwargs?.reasoning_effort === undefined) {
+          // Hono's `Context` is generic over its Variables; this app declares
+          // none, so `c.get(<house key>)` does not typecheck. Reading through
+          // the narrow `get` shape keeps the cast local.
+          const clientValue = (c as { get?: (key: string) => unknown })?.get?.(
+            CLIENT_CHAT_TEMPLATE_REASONING_EFFORT_CONTEXT_KEY
+          );
+          if (typeof clientValue === "string") {
+            const prior = payload.chat_template_kwargs ?? {};
+            payload.chat_template_kwargs = { ...prior, reasoning_effort: clientValue };
+            log(
+              `[Effort] client chat_template_kwargs.reasoning_effort carried unchanged to ${this.provider.displayName} (#1872)`
+            );
+          }
+        }
+      }
     }
 
     // 5a. --model-params: the user's last word on the payload.
