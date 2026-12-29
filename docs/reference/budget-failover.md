@@ -1363,8 +1363,9 @@ by design; read the hub.
   byte (sha256 compared after every one); the control run on the intact tree
   was green (56 pass / 0 fail).
 - **Not measured**: the header sets the tests run on are **not a wire
-  recording**. Their names and shapes are those `claudish quota codex` parses,
-  their values those #1667 reported from the hub. The live read on the hub after
+  recording**. Their names and shapes are those the status line scrapes
+  (`auth/quota/sources/codex.ts`), their values those #1667 reported from the
+  hub. The live read on the hub after
   deploy is the first contact between this parser and the real backend's
   headers. A value the parser cannot read shows there as an **omitted field**
   (fail open), never as a wrong number.
