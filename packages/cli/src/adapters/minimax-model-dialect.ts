@@ -154,19 +154,25 @@ export class MiniMaxModelDialect extends BaseAPIFormat {
    * opaque base64 blob and matches neither, so a foreign block carried in by a
    * session that switched provider stays stripped.
    *
-   * GATED ON THE EMIT FILTER (coordinator review, #1362): the exemption opens
-   * only when `shouldFilterThinking()` above is FALSE — the two filters of the
-   * #295 chain open together. With the emit filter ON nothing of the model's
-   * own reaches the client, so it never comes back in a history, and an
-   * exemption here would preserve nothing of ours while KEEPING a foreign
-   * block main's default strips (a cascade step that emitted an unsigned block
-   * on a wire which does not filter). On v14 today `shouldFilterThinking()` is
-   * unconditionally true, so this override returns false for every block:
-   * byte-equivalent to main's `passthrough` default. When main's policy-aware
-   * `shouldFilterThinking()` lands (#295/#324), the same line yields exactly
-   * main's behaviour — `forced`/`effort`/`default-effort` open it (then the
-   * shape check decides), every other policy keeps it shut — with the policy
-   * read in one place only.
+   * GATED ON THE DIALECT'S OWN ANSWER (coordinator review, #1362): the
+   * exemption opens only when `shouldFilterThinking()` above is FALSE — the
+   * two filters of the #295 chain were meant to open together. On v15 that
+   * answer is unconditionally true, so this override returns false for every
+   * block: the same as main's `passthrough` default, where the exemption opens
+   * under `forced`/`effort`/`default-effort` only. When main's policy-aware
+   * gate lands (#295/#324) the same line yields exactly main's behaviour, with
+   * the policy read in one place only.
+   *
+   * NOT THE CLIENT'S REQUEST (#2071). Since the second half of #239 the EMIT
+   * filter is `shouldFilterThinking() && the client did not ask`
+   * (`anthropic-sse.ts`), so a client that sent `enabled` or `adaptive` DOES
+   * receive the block; this gate does not follow it. The block that client
+   * echoes back is still stripped here, exactly as on main under `passthrough`
+   * — pinned on the upstream request body by "passthrough policy: the echoed
+   * M3 block is still stripped". Per #324 B1 (measured on main) an M3 turn
+   * that loses its own block cannot restart thinking on a tool continuation.
+   * Opening the exemption for a client that asked is a decision of its own,
+   * with a measurement of its own; it is not taken by #2071.
    *
    * Never the carried marker: `claudish-carried:v1:…` is neither unsigned nor
    * 64-hex lowercase, so a carried block is always stripped here.

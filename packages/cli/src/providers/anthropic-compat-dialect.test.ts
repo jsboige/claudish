@@ -383,27 +383,29 @@ describe("the profile's response — a dialect on this wire filters thinking blo
   // asks the dialect `shouldFilterThinking()`, whose base rule is the wire
   // itself (`anthropic-sse` → true): a thinking block the upstream sends is
   // not shown to the client, and the remaining blocks are re-numbered. Without
-  // a dialect the Layer 1 converter answers, and it answers false. `main` sent
-  // the same as the dialect rows here: its name factory always handed these
-  // ids their dialect.
+  // a dialect the Layer 1 converter answers, and it answers false.
+  //
+  // #2071, the second half of #239: the filter is the dialect's answer AND
+  // the client not having asked. The first table used to send `enabled` and
+  // assert `["text"]` for these two ids — pinning, as expected behaviour, the
+  // loss of the very reasoning the client had requested.
   test.each([
     ["kimi-coding", "k3.1-pro"],
     ["minimax-coding", "MiniMax-M3.1-Flash"],
-  ])("%s@%s: an upstream thinking block is not forwarded", async (provider, model) => {
-    const stream = await readThroughProfile(
-      provider,
-      model,
-      turn({ type: "enabled", budget_tokens: 2048 }),
-      anthropicTail(true)
-    );
+  ])("%s@%s: a client that did not ask gets no thinking block", async (provider, model) => {
+    const stream = await readThroughProfile(provider, model, turn(), anthropicTail(true));
     expect(blocksShownTo(stream)).toEqual(["text"]);
   });
 
   test.each([
+    // The dialect filters on this wire, but the client asked: the block is its
+    // answer and is delivered.
+    ["kimi-coding", "k3.1-pro"],
+    ["minimax-coding", "MiniMax-M3.1-Flash"],
     // No dialect on this profile for these: the block is forwarded as it came.
     ["z-ai", "glm-5"],
     ["qwen-coding", "qwen3.7-plus"],
-  ])("%s@%s: an upstream thinking block is forwarded", async (provider, model) => {
+  ])("%s@%s: a client that asked for thinking receives the block", async (provider, model) => {
     const stream = await readThroughProfile(
       provider,
       model,

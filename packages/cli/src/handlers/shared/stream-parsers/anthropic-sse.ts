@@ -65,6 +65,15 @@ interface AnthropicPassthroughOpts {
   /** Optional adapter — used to check shouldFilterThinking(). */
   adapter?: BaseAPIFormat;
   /**
+   * True when the CLIENT's original request asked for thinking — `enabled` OR
+   * `adaptive` (`clientRequestedThinking()`, #239). A thinking filter declared
+   * by the adapter must not strip the blocks of a client that asked for them:
+   * MiniMax honors what the client sends, so those blocks are its answer, not
+   * a leak. Absent or false keeps the filter: unrequested thinking is still
+   * removed, which is what the filter exists for (#237).
+   */
+  clientRequestedThinking?: boolean;
+  /**
    * Called once per `tool_use` block start, for the token tracker's tool count.
    * Tool-argument interception is not this parser's job: it happens at the hook
    * response seam, above every parser.
@@ -121,7 +130,13 @@ export function createAnthropicPassthroughStream(
   let lastActivity = Date.now();
   let pingInterval: ReturnType<typeof setInterval> | null = null;
 
-  const filterThinking = opts.adapter?.shouldFilterThinking() ?? false;
+  // The dialect declares a filter; the client's own request can waive it
+  // (#2071, the second half of #239). MiniMax answers an `enabled` or
+  // `adaptive` request WITH thinking blocks: stripping them there lost the
+  // reasoning the client asked for, and a Kimi client asking `enabled` got a
+  // bare answer on this wire. What the client did not ask for is still removed.
+  const filterThinking =
+    (opts.adapter?.shouldFilterThinking() ?? false) && opts.clientRequestedThinking !== true;
 
   // Capture pipeline (#641 blocker-2 port) — TTFT anchors and response capture.
   // Headers arrived when this stream was built; the first upstream `data:` line
