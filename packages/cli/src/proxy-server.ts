@@ -97,6 +97,15 @@ import {
   relayHealthFields,
   requestLoopedBack,
 } from "./fork/server/relay.js";
+// #2076 — the shutdown admission gate: a request received after the stop
+// signal is refused (503) instead of being served and then cut. The rule, its
+// bounds and its wording live in fork/server/shutdown-refusal.ts.
+import {
+  emitShutdownRefusalCount,
+  isShutdownRefusedRequest,
+  refuseAfterStop,
+  shutdownRefuseEnabled,
+} from "./fork/server/shutdown-refusal.js";
 import { storedKeyProbeHealth } from "./fork/server/stored-key-probe.js";
 // #641 G2 — fork/server re-attachment (relay shell). The stream registry feeds
 // /health's liveness fields and bounds shutdown by consumable work; relay.ts is
@@ -5870,8 +5879,31 @@ export async function createProxyServer(
   //                 Bun-native consumer sharing the process.
   // Bun.serve touches no globals, so the whole class of problem is gone rather
   // than patched up afterwards.
+  // #2076 — the shutdown admission gate. `refusingAfterStop` flips on the
+  // FIRST instruction of `shutdown()` (below), and every request the server
+  // still receives on an inference route from then on is answered by the gate
+  // in `fetch` — before the capture, before the routing, before any relay
+  // forward and any provider call. Measured 28/12 on the hub: 18 requests in
+  // 30 s of grace, 10 of them cut mid-answer at the exit. The rule, its bounds
+  // and its wording live in fork/server/shutdown-refusal.ts.
+  //
+  // v15 port: this base's shutdown is Bun.serve's (#641 G2), not main's
+  // @hono/node-server. The gate lands in the same place — the first thing a
+  // request meets — and the difference is stated in the port's note: the
+  // listening socket here stays open for the whole grace (this base waits for
+  // the stream registry to drain before `server.stop(true)`, #631), so the
+  // gate — not a closed listener — is what refuses the late requests.
+  let refusingAfterStop = false;
+  let refusedAfterStop = 0;
+
   const server = Bun.serve({
     fetch(req, srv) {
+      // #2076 — the first thing a request meets once the stop signal has
+      // landed. Only this branch is async: the serving path is untouched.
+      if (refusingAfterStop && isShutdownRefusedRequest(req)) {
+        refusedAfterStop++;
+        return refuseAfterStop(req);
+      }
       // Capture pipeline (fork extension): remember the direct remote address.
       // It is recorded as the additive `remote` field ONLY — never as `src`,
       // never in the filename, whose vocabulary turn-autopsy's REQ_RE pins to
@@ -5935,6 +5967,19 @@ export async function createProxyServer(
     getActiveStreams: () => streamTracker.getActiveStreams(),
     ...(advisorPanel ? { advisorPanel } : {}),
     shutdown: async () => {
+      // #2076 — the FIRST instruction, so that "received after the stop
+      // signal" has an exact meaning: everything the server receives from
+      // here on is refused (the gate in `fetch` above). Read once per
+      // shutdown; `CLAUDISH_SHUTDOWN_REFUSE=0` keeps this base's behaviour,
+      // where such a request is served and then cut.
+      //
+      // v15 port: main also marked the responses in progress whose headers
+      // had not left yet with `Connection: close` (it holds the Node response
+      // objects in `inFlight`). Bun.serve exposes no per-response header
+      // state, so that half has no equivalent here — this base closes the
+      // connections itself at the end of the grace (`server.stop(true)`).
+      const refusing = shutdownRefuseEnabled();
+      if (refusing) refusingAfterStop = true;
       // CR #1456 point 1: v14 builds and tears down servers IN-PROCESS, so a
       // timer left running would outlive its server and print one
       // `[EventLoop] lag=` line per block PER BUILT SERVER (main's design is
@@ -5960,6 +6005,10 @@ export async function createProxyServer(
       // `true` = close active connections too, so nothing keeps the port
       // alive after shutdown resolves (idle keep-alives included).
       await server.stop(true);
+      // #2076 (6) — one line at the end: how many requests the gate refused.
+      // After the cut, since nothing can arrive past it. A zero is written
+      // too: the line's presence says the gate was armed and counted.
+      if (refusing) emitShutdownRefusalCount(refusedAfterStop);
       // The advisor chains were handed over at startup; the proxy owns them.
       if (advisorRuntime) await shutdownAdvisorChains(advisorRuntime.chains.values());
       // "No episode may outlive the process that owns its timers" —
