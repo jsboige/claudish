@@ -1,0 +1,114 @@
+# One source of truth for the CI suite partition on replatform/v15 (#2089).
+#
+# The `pester-scripts` matrix names a LEG; the files each leg runs live here,
+# not in the workflow, so that two readers share them:
+#   - scripts/tests/ci-pester.ps1 resolves -Suite through this table and runs
+#     exactly those files (one hermetic runner invocation per file);
+#   - scripts/tests/suite-partition.Tests.ps1 PROVES the partition: every
+#     *.Tests.ps1 in this directory appears in exactly one leg and every name
+#     listed exists. A new test file turns that guard red until it is placed
+#     here - the next drift is a red guard, not a cancelled leg.
+# The directory walk is shared too (Get-ClaudishPesterTestFiles, below): the
+# runner and the guard list the same files, subdirectories included.
+#
+# WHY A LEG AXIS AT ALL: without it each job runs the WHOLE scripts/tests
+# directory. The two jobs of this branch were measured at 1620 s and 1641 s
+# (run 51758320641, 25/12) and 1640 s and 1650 s (run 51385799956, 23/12) of
+# the 1800 s cap - about 90 % of it. A leg that crosses the cap is CANCELLED,
+# not failed: it returns no Pester verdict at all (#1320's founding incident:
+# cancelled on main on 30/11 at 12:56Z). The legs grow with every new test
+# file, and each one eats the 150-180 s that are left.
+#
+# The balance is MEASURED, not alphabetical. Walls are per file, on the seat
+# (po-2027, 29/12), the runner calling one file per invocation - the same
+# shape the CI leg has, so the per-file cost includes the process start:
+#
+#   drain              1001.7 s (pwsh 7) / 980.5 s (5.1)   1 file
+#   fleet-matrix        155.1 s / 171.1 s
+#   capture-archive     100.2 s / 110.6 s
+#   windows-only-manifest 99.5 s / 76.6 s
+#   the 31 other files  7.1 s .. 36.7 s
+#
+# The rest files are spread longest-first on max(pwsh, 5.1), so the two rest
+# legs land at 477 s and 501 s of test time - and each leg pays its own
+# process start per file, which is why the legs are split rather than kept as
+# one: a single rest leg would carry every file of the directory.
+#
+# Placement rule: a new *.Tests.ps1 goes into exactly one rest leg, measured.
+# A file could move from one leg to the other on wall drift; the guard stays
+# green either way, the 60 % line (1080 s) is what the balance protects.
+#
+# The drain leg is a ONE-FILE leg because that file alone is the heavy one
+# here (1001.7 s of the 1862.5 s the whole directory takes on this seat).
+# It is cut in two on a Describe boundary by #2089's third port, which
+# measures the two halves; until then it is the heaviest leg of the three.
+#
+# Pure ASCII on purpose (no BOM needed, see encoding-bom.Tests.ps1).
+function Get-ClaudishPesterSuites {
+    return [ordered]@{
+        'drain' = @(
+            'claudish-drain.Tests.ps1'
+        )
+        'rest-1' = @(
+            'fleet-matrix.Tests.ps1',
+            'claudish-watchdog-wedge.Tests.ps1',
+            'claudish-watchdog-relaunch.Tests.ps1',
+            'claudish-failover-events.Tests.ps1',
+            'watchdog-sidecar-native.Tests.ps1',
+            'iis-pool-recycle-guard.Tests.ps1',
+            'sidecar-vintage.Tests.ps1',
+            'claudish-watchdog-gap.Tests.ps1',
+            'compress-captures-slot.Tests.ps1',
+            'claudish-split-brain-scan.Tests.ps1',
+            'seat-readiness-audit.Tests.ps1',
+            'claudish-sidecar-host-watchdog.Tests.ps1',
+            'claudish-mode-watch.Tests.ps1',
+            'claudish-watchdog-probe-verdicts.Tests.ps1',
+            'install-sidecar-eap.Tests.ps1',
+            'claudish-docker-events.Tests.ps1',
+            'suite-partition.Tests.ps1'
+        )
+        'rest-2' = @(
+            'claudish-capture-archive.Tests.ps1',
+            'windows-only-manifest.Tests.ps1',
+            'compress-captures-exit.Tests.ps1',
+            'session-watch.Tests.ps1',
+            'iis49-retention.Tests.ps1',
+            'claudish-watchdog-fatal-streak.Tests.ps1',
+            'relay-autostart.Tests.ps1',
+            'claudish-engine.Tests.ps1',
+            'runner-hermetic.Tests.ps1',
+            'claudish-model-version-watch.Tests.ps1',
+            'claudish-archive-readers.Tests.ps1',
+            'traffic-anthropic.Tests.ps1',
+            'traffic-live-session-loop.Tests.ps1',
+            'claudish-eventloop-sampler.Tests.ps1',
+            'claudish-watchdog-container-relaunch.Tests.ps1',
+            'claudish-reconcile-register.Tests.ps1',
+            'encoding-bom.Tests.ps1',
+            'claudish-engine-watchdog-decisions.Tests.ps1'
+        )
+    }
+}
+
+function Get-ClaudishPesterSuiteNames {
+    return @((Get-ClaudishPesterSuites).Keys)
+}
+
+# $null for an unknown suite, so a caller can refuse loudly instead of
+# running an empty selection.
+function Get-ClaudishPesterSuiteFiles {
+    param([string]$Suite)
+    $t = Get-ClaudishPesterSuites
+    if (-not $t.Contains($Suite)) { return $null }
+    return @($t[$Suite])
+}
+
+# Every suite file under a tests directory: recursive, files only, sorted by
+# name (the full path breaks a tie). ONE walk for the runner (ci-pester.ps1)
+# and the guard (suite-partition.Tests.ps1).
+function Get-ClaudishPesterTestFiles {
+    param([Parameter(Mandatory = $true)][string]$TestsDir)
+    return @(Get-ChildItem -Path $TestsDir -Recurse -Filter *.Tests.ps1 -File |
+        Sort-Object Name, FullName)
+}
