@@ -186,8 +186,16 @@ credential material — not even an env-var NAME; same rule as `captureBindWrite
 the config **the process actually loaded** — the 13/12 incident class (`{}` written by a test run
 outside the tree, ~11 h of served nothing, found by its victims): the shape makes an empty config
 readable as `0/0/0` before any request lands on it. Alongside it, a start whose loaded config holds
-**no credentialed provider at all** writes ONE greppable console line (`[Proxy] configShape: …`);
-a normal start writes nothing. "Credentialed" is config-scoped per the rescope: an `apiKeys` entry
+**no credentialed provider at all** writes ONE greppable line (`[Proxy] configShape: …`);
+a normal start writes nothing. **On this base that line goes to stderr**, through `logStderr` — the
+`[Failover] configured=` boot line's channel (`[claudish] `-prefixed in the container log, and kept
+by the always-on structural log because it starts with `[Proxy]`) — never main's `log(line, true)`:
+that one prints to stdout, and this base's hermetic children read a spawned proxy's stdout as
+exactly ONE JSON line — the routed-hop contract (`test-helpers/routing-contract-child.ts`), the
+Muse probe child (`N5`, `proxy-server.muse-code.test.ts`) and the default-provider child
+(`handlers/default-provider-e2e.test.ts`). On stdout the line turned **12 pins** red on the port
+PR's first CI run; the route pins now hold the line on stderr and stdout clean.
+"Credentialed" is config-scoped per the rescope: an `apiKeys` entry
 with a non-empty value or a `customEndpoints` entry — CLI-passed keys (`openrouterApiKey`,
 `anthropicApiKey`) are not config and do not count. The counts are a **startup snapshot** (the one
 boot read, never a second `loadConfig()` on the health path): a config edited while the process runs

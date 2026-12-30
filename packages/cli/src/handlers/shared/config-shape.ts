@@ -17,8 +17,10 @@
  *     field is ungated and fleet-read; it must never carry credential
  *     material — not even an env-var NAME). Precedent: `captureBindWrite`
  *     (#291).
- *   - ONE greppable console line at start, only when the loaded config holds
- *     no credentialed provider at all. A normal start writes nothing.
+ *   - ONE greppable startup line, only when the loaded config holds no
+ *     credentialed provider at all. A normal start writes nothing. On this
+ *     base it is written to STDERR (`logStderr`), never to stdout — this
+ *     base's probe-proxy contract parses a spawned proxy's stdout.
  *
  * "Credentialed provider" here is CONFIG-scoped, per the rescope ("read from
  * the config the process actually loaded"): an `apiKeys` entry whose value is
@@ -26,7 +28,10 @@
  * arguments (`openrouterApiKey`, `anthropicApiKey`) are NOT config and do not
  * count — the line's wording names the config, so it never overclaims.
  *
- * v15 difference (the only one): the config may be `undefined`. On this base
+ * v15 differences (two). (1) The line's CHANNEL: stderr here, stdout on main
+ * (`log(line, true)`) — a spawned proxy's stdout is a JSON contract on this
+ * base, so main's wiring fails its routed-hop pins. (2) The config may be
+ * `undefined`. On this base
  * the proxy keeps ONE snapshot (`configSnapshot`), typed
  * `ClaudishProfileConfig | undefined`. `loadConfig()` already answers its
  * defaults for a missing, unreadable or invalid FILE, so the snapshot stays
@@ -95,9 +100,13 @@ export function hasNoCredentialedProvider(config: LoadedConfig): boolean {
  * The line states the CONFIG fact only: it never predicts routing, which
  * also reads provider env vars and CLI-passed keys the predicate cannot see.
  *
- * Emitted through `log(line, true)` — `forceConsole` prints it to stdout on
- * every entry point; the durable log-file tiers only exist where the logger
- * was initialized (`initLogger`, called from `index.ts`).
+ * Emitted at startup through `logStderr(line)` — this base's operator-facing
+ * channel (the `[Failover] configured=` boot line's): stderr, or the
+ * diagnostics pane when one is open, plus the file tiers `log()` keeps (the
+ * line starts with `[Proxy]`, so the always-on structural log takes it). It
+ * is deliberately NOT `log(line, true)` as on main: that prints to stdout,
+ * and this base's probe-proxy contract parses a spawned proxy's stdout as one
+ * JSON line. On stderr the line carries the logger's `[claudish] ` prefix.
  */
 export function configShapeStartupLine(config: LoadedConfig): string | null {
   if (!hasNoCredentialedProvider(config)) return null;

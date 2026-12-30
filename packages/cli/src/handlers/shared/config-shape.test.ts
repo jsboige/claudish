@@ -216,10 +216,15 @@ describe("#1695 — the v15 case: the config read threw", () => {
 
   test("nothing loaded and the defaults a boot runs on share one shape", () => {
     // `loadConfig()` answers `{ ...DEFAULT_CONFIG }` for a missing file; that
-    // object carries none of the three keys. So the undefined snapshot and the
-    // defaults snapshot must agree on both surfaces — an operator reading
-    // 0/0/0 cannot tell the two starts apart, and must not be misled.
-    const defaults = { version: "1.0.0", defaultProfile: "default", profiles: {} } as unknown as ClaudishProfileConfig;
+    // object carries none of the three keys (a stand-in for the private
+    // constant is enough). So the undefined snapshot and the defaults snapshot
+    // must agree on both surfaces — an operator reading 0/0/0 cannot tell the
+    // two starts apart, and must not be misled.
+    const defaults: ClaudishProfileConfig = {
+      version: "1.0.0",
+      defaultProfile: "default",
+      profiles: {},
+    };
     expect(configShapeOf(undefined)).toEqual(configShapeOf(defaults));
     expect(configShapeStartupLine(undefined)).toBe(configShapeStartupLine(defaults));
   });

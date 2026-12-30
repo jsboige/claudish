@@ -1225,10 +1225,15 @@ export async function createProxyServer(
   // module reads that as the empty shape (0/0/0), which is what a boot on the
   // builtin-only providers actually holds. `/health` publishes the counts; the
   // line is written ONLY on a start whose loaded config holds no credentialed
-  // provider at all — a normal start writes nothing.
+  // provider at all — a normal start writes nothing. It goes through
+  // `logStderr`, this base's startup-diagnostic channel (the `[Failover]
+  // configured=` boot line's), NEVER through `log(line, true)`: that prints to
+  // stdout, and this base's probe-proxy contract parses a spawned proxy's
+  // stdout as one JSON line (test-helpers/routing-contract-child.ts) — a
+  // startup line there fails every routed-hop pin.
   const configShape = configShapeOf(configSnapshot);
   const configShapeLine = configShapeStartupLine(configSnapshot);
-  if (configShapeLine) log(configShapeLine, true);
+  if (configShapeLine) logStderr(configShapeLine);
 
   // Load the hook engine before any handler is built and before the first
   // request, so no request sees a half-loaded registry. Memoised per process.

@@ -20,7 +20,8 @@
  *    process actually loaded (the empty-config incident shape AND a populated
  *    fixture);
  *  - the startup line is emitted EXACTLY on the zero-provider start and NOT
- *    on a populated one (the `log(line, true)` → console wiring);
+ *    on a populated one, through `logStderr` → stderr, and NEVER on stdout
+ *    (this base's probe-proxy contract parses a spawned proxy's stdout);
  *  - the published field carries numbers only — no key name, no value, from
  *    either fixture (the route-level half of the mutation pins);
  *  - the field is a STARTUP snapshot: a config edited while the process runs
@@ -70,9 +71,13 @@ const SANDBOX_ENV_KEYS = [
 const savedEnv: Record<string, string | undefined> = {};
 
 let activeProxy: ProxyServer | null = null;
-let logged: string[] = [];
+/** The stderr lines the startup wrote (`logStderr` writes through `process.stderr.write`). */
+let stderrLines: string[] = [];
+/** The stdout lines the startup wrote — the probe-proxy contract's channel. */
+let stdoutLines: string[] = [];
 let realConsoleLog: typeof console.log;
-/** True while `console.log` is the capture — a second spin in one test must not capture the capture. */
+let realStderrWrite: typeof process.stderr.write;
+/** True while the capture is installed — a second spin in one test must not capture the capture. */
 let capturing = false;
 
 /** The populated fixture: every name and value is one a leak would show. */
@@ -104,6 +109,7 @@ beforeEach(() => {
 afterEach(async () => {
   if (capturing) {
     console.log = realConsoleLog;
+    process.stderr.write = realStderrWrite;
     capturing = false;
   }
   if (activeProxy) {
@@ -119,14 +125,22 @@ afterEach(async () => {
   rmSync(scratchDir, { recursive: true, force: true });
 });
 
-/** Spin the proxy against the config the override names; capture console.log. */
+/** Spin the proxy against the config the override names; capture both streams. */
 async function spin(): Promise<void> {
-  logged = [];
+  stderrLines = [];
+  stdoutLines = [];
   if (!capturing) {
     realConsoleLog = console.log;
+    realStderrWrite = process.stderr.write.bind(process.stderr);
     console.log = (...args: unknown[]) => {
-      logged.push(args.map((a) => String(a)).join(" "));
+      stdoutLines.push(args.map((a) => String(a)).join(" "));
     };
+    // `logStderr` writes through `process.stderr.write` (not `console.error`,
+    // which Bun sends straight to fd 2) — so this patch is what sees the line.
+    process.stderr.write = ((chunk: unknown) => {
+      stderrLines.push(typeof chunk === "string" ? chunk : String(chunk));
+      return true;
+    }) as typeof process.stderr.write;
     capturing = true;
   }
   activeProxy = await createProxyServer(0, undefined, undefined, false, undefined, undefined, {
@@ -140,9 +154,15 @@ async function healthBody(): Promise<Record<string, unknown>> {
   return (await res.json()) as Record<string, unknown>;
 }
 
-/** The lines the startup wrote through `log(line, true)`. */
+/** The startup lines that carry the shape — on STDERR, this base's channel. */
 function shapeLines(): string[] {
-  return logged.filter((l) => l.includes("configShape"));
+  return stderrLines.filter((l) => l.includes("configShape"));
+}
+
+/** The same marker on STDOUT — it must stay empty: a spawned proxy's stdout
+ *  is a JSON contract on this base (`test-helpers/routing-contract-child.ts`). */
+function shapeLinesOnStdout(): string[] {
+  return stdoutLines.filter((l) => l.includes("configShape"));
 }
 
 describe("#1695 — the empty-config shape on /health and the one line", () => {
@@ -154,13 +174,18 @@ describe("#1695 — the empty-config shape on /health and the one line", () => {
     const body = await healthBody();
     expect(body.configShape).toEqual(EMPTY_SHAPE);
 
-    // The wiring pin: log(line, true) reached the console — once, naming the
+    // The wiring pin: `logStderr(line)` reached stderr — once, naming the
     // fact. Other startup chatter (if any) is filtered by the marker.
     const lines = shapeLines();
     expect(lines).toHaveLength(1);
     expect(lines[0]).toContain("apiKeys=0");
     expect(lines[0]).toContain("customEndpoints=0");
     expect(lines[0]).toContain("#1695");
+
+    // The CHANNEL is the point on this base: the line is on stderr, and
+    // stdout stays clean — main's `log(line, true)` lands here and fails
+    // every routed-hop pin of the probe-proxy contract.
+    expect(shapeLinesOnStdout()).toHaveLength(0);
   }, 30_000);
 });
 
