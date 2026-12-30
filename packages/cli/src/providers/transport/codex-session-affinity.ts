@@ -33,8 +33,8 @@
  * PREFIX affinity (#2112) covers the request that has no session. Before it,
  * such a request kept the pre-#886 wire — a fresh `x-` UUID, no `session-id`,
  * no key — and so never met its own cached prefix: on 2026-12-29, 3 % of the
- * 2 069 sessionless answers read the cache, against 96–99 % with a session,
- * and they were half of the fresh input of the plan. The id is a digest of the
+ * 2 069 sessionless answers read the cache, against 98 % with a session,
+ * and they were 35 % of the fresh input of the plan. The id is a digest of the
  * request's OWN beginning (`codexPrefixAffinityId`): two requests share it only
  * when they start with the same text, which is exactly when the cache can serve
  * both. #66 point 3 (one drawer for every caller is "structurally wrong") still

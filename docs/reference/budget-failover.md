@@ -1012,7 +1012,7 @@ The ChatGPT backend reads a prompt from its cache only when the request returns 
 
 Both switches are read per request; in a container a new value enters at the next recreate (#310). A raw-string `user_id` (the ingress `user` field) enters the digest, so two end users never share an id. There is no process-wide id: #66 ruled out one drawer for every caller.
 
-**Measured before the change (hub ledger, 2026-12-29).** 2 069 sessionless answers of 10 151, about 24 M fresh input tokens, which is half of the lane's; 3 % of them read the cache, against 96–99 % with a session.
+**Measured before the change (hub ledger, 2026-12-29).** 2 069 sessionless answers of 10 151, 24.1 M of its 68.5 M fresh input tokens (35 %); 3 % of them read the cache, against 98 % with a session.
 
 **Measured on the backend (2026-12-30, six calls sharing a 16 000-token prefix).** On `gpt-6-luna`, no repeat call read the cache without a stable id, and all five did with one (15 744 tokens each).
 
