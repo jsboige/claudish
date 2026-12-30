@@ -127,6 +127,13 @@ beforeEach(() => {
           format: "openai",
           apiKey: "test-key",
         },
+        "window-ep": {
+          kind: "simple",
+          url: `${UPSTREAM_BASE}/v1`,
+          format: "openai",
+          apiKey: "test-key",
+          contextLimit: 20_000,
+        },
       },
     }),
     "utf-8"
@@ -207,6 +214,11 @@ describe("#641 G7 — OpenAI ingress on the v14 seams", () => {
     expect(await send()).toBe(16_384);
     expect(await send({ max_tokens: 1500 })).toBe(1500);
     expect(await send({ max_completion_tokens: 64000 })).toBe(64000);
+    const longPrompt = [{ role: "user", content: "x".repeat(20_000) }];
+    const bounded = await send({ model: "window-ep@fake-flash", messages: longPrompt });
+    expect(bounded).toBeGreaterThan(4096);
+    expect(bounded).toBeLessThan(16_384);
+    expect(await send({ model: "window-ep@fake-flash", messages: longPrompt, max_tokens: 16_384 })).toBe(16_384);
     process.env.CLAUDISH_OPENAI_INGRESS_MAX_TOKENS = "4096";
     expect(await send()).toBe(4096);
   }, 30_000);

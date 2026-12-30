@@ -34,11 +34,15 @@ empty values fall back to 16 384. Either client-supplied numeric field still tak
 This is a ceiling, not a reservation. The compose environment must include the knob at container
 creation; changing a compose value requires a recreate.
 
-**v15 limitation:** unlike main's #431/#441 path, this branch does not have those downstream
-output and remaining-window clamps. Its catalog wire's `outputLimitToSend` preserves a limit
-already present in the request, so the ingress placeholder is not replaced by a catalog ceiling.
-A model with a smaller output ceiling or a prompt near its window may reject the raised limit;
-set the knob to 4096 to restore the previous default. These bounds are not claimed as ported.
+On the composed path, the ingress marks its placeholder in request context. After request hooks,
+the handler bounds that placeholder by a known catalog output ceiling and by the remaining room
+in a stated or declared context window, when available. As on main, a remaining-window bound
+below `min(requested, 4096)` is not applied: the refusal/recovery path remains responsible.
+If a hook has changed the placeholder, the bound is not applied. The request's own numeric limit
+is never treated as a placeholder. This is narrower than main's #431/#441 clamps, which also
+bound client-supplied limits; the native path is not bounded by this handler. Unknown limits and
+the below-floor band can still be refused by an upstream; set the knob to 4096 to restore the
+previous default.
 
 ## Request-side thinking controls (#435)
 

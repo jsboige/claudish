@@ -298,6 +298,9 @@ export function readClientChatTemplateReasoningEffort(openai: {
   return undefined;
 }
 
+/** The route marks a placeholder beside the body, across hooks and cascade attempts. */
+export const INGRESS_DEFAULT_LIMIT_CONTEXT_KEY = "claudishIngressDefaultLimit";
+
 /** Default for a chat-completions request without a client output cap (#2069). */
 export const OPENAI_INGRESS_DEFAULT_MAX_TOKENS = 16_384;
 
