@@ -1,0 +1,196 @@
+#!/usr/bin/env python3
+"""Pins for scripts/lane-relaunch.py (user mandate 30/12).
+
+What would hurt: two sessions on one lane, a session the user cannot find in
+the VS Code history, a consent answered in the user's place, a turn cut while
+handing a session back. No client is started and no real transcript is read.
+
+Run standalone: python -I scripts/tests/test_lane_relaunch.py
+"""
+
+import contextlib
+import importlib.util
+import io
+import json
+import pathlib
+import shutil
+import sys
+import tempfile
+from datetime import datetime, timezone
+
+SCRIPT = pathlib.Path(__file__).resolve().parents[1] / "lane-relaunch.py"
+spec = importlib.util.spec_from_file_location("lane_relaunch", SCRIPT)
+tool = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(tool)
+
+NOW = datetime(2026, 12, 30, 15, 0, tzinfo=timezone.utc)
+OLD = "aaaaaaaa-0000-0000-0000-000000000000"
+HANDED = "2026-12-30T14:00:00Z"
+
+
+def session(sid=OLD, crons=(), human="2026-12-30T13:00:00Z", wrote="2026-12-30T14:01:00Z"):
+    return {"session": sid, "short": sid[:8], "last_human": human, "last_write": wrote,
+            "crons": [{"id": c, "silent_since": s} for c, s in crons]}
+
+
+def judge(sessions, handovers=None, live=()):
+    return tool.judge(sessions, {OLD: HANDED} if handovers is None else handovers, list(live), NOW, 5)
+
+
+def test_a_handed_over_lane_is_ready(_root):
+    reasons, old = judge([session()])
+    assert reasons == [], reasons
+    assert old[0] == OLD
+
+
+def test_each_reason_refuses(_root):
+    cases = {
+        "still holds cron": judge([session(crons=[("c1", None)])]),
+        "posted a [HANDOVER]": judge([session()], handovers={OLD: None}),
+        "after the handover": judge([session(human="2026-12-30T14:30:00Z")]),
+        "wrote": judge([session(wrote="2026-12-30T14:58:00Z")]),
+        "already runs": judge([session()], live=[{"id": "b1", "name": "n", "state": "working"}]),
+        "nothing handed over": judge([]),
+    }
+    for words, (reasons, _old) in cases.items():
+        assert len(reasons) == 1 and words in reasons[0], (words, reasons)
+
+
+def test_a_newer_session_of_the_lane_refuses(_root):
+    newer = session("bbbbbbbb-0000-0000-0000-000000000000", human="2026-12-30T14:20:00Z")
+    reasons, _old = judge([session(), newer])
+    assert any("bbbbbbbb" in r for r in reasons), reasons
+
+
+def test_a_silent_cron_and_a_stopped_session_do_not_refuse(_root):
+    reasons, _old = judge([session(crons=[("c1", "2026-12-29T00:00:00Z")])],
+                          live=[{"id": "b1", "name": "n", "state": "stopped"}])
+    assert reasons == [], reasons
+
+
+def post(content, action="append", tags=None, at=HANDED):
+    given = {"action": action, "content": content}
+    if tags:
+        given["tags"] = tags
+    return json.dumps({"timestamp": at, "message": {"content": [
+        {"type": "tool_use", "name": "mcp__roo-state-manager__roosync_dashboard", "input": given}]}})
+
+
+def test_only_a_post_that_opens_with_the_tag_is_a_handover(root):
+    def read(*lines):
+        path = root / "t.jsonl"
+        path.write_text("\n".join(lines), encoding="utf-8")
+        return tool.handover_at(path)
+    assert read(post("[HANDOVER] lane rendue")) == HANDED
+    assert read(post("**[HANDOVER]** lane rendue")) == HANDED
+    assert read(post("fin", tags=["HANDOVER"])) == HANDED
+    assert read(post("[INFO] no [HANDOVER] seen yet")) is None
+    assert read(post("[HANDOVER]", action="read")) is None
+
+
+def test_the_environment_of_the_caller_is_dropped(_root):
+    kept = tool.clean_env({"CLAUDECODE": "1", "CLAUDE_CODE_CHILD_SESSION": "1", "ANTHROPIC_BASE_URL": "x",
+                           "VSCODE_PID": "1", "MCP_TIMEOUT": "1", "PATH": "p", "USERPROFILE": "u"})
+    assert kept == {"PATH": "p", "USERPROFILE": "u"}, kept
+
+
+def with_lane(root, sessions, client, trusted=True, argv=()):
+    """Run main() on a fake home; `client` answers instead of Claude Code."""
+    clone = root / "clone"
+    clone.mkdir(exist_ok=True)
+    (clone / ".mcp.json").write_text('{"mcpServers": {"known": {}, "stranger": {}}}', encoding="utf-8")
+    (root / ".claude.json").write_text(json.dumps({
+        "projects": {str(clone): {"hasTrustDialogAccepted": trusted}},
+        "mcpServers": {"known": {"env": {"K": "SECRET-VALUE"}}}}), encoding="utf-8")
+    folder = root / ".claude/projects/lane"
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / (OLD + ".jsonl")).write_text(post("[HANDOVER] rendu"), encoding="utf-8")
+    calls = []
+
+    def fake(args, cwd=None, timeout=90):
+        calls.append((args, cwd))
+        return client(args)
+    saved = tool.HOME, tool.run_client, tool.seat_report
+    tool.HOME, tool.run_client = root, fake
+    tool.seat_report = lambda workspace, hours: {"workspace": "lane", "sessions": sessions}
+    out = io.StringIO()
+    try:
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+            code = tool.main(["--lane", "m:w", "--workspace", str(clone), *argv])
+    finally:
+        tool.HOME, tool.run_client, tool.seat_report = saved
+    return code, out.getvalue(), [c for c in calls if "--bg" in c[0]], str(clone)
+
+
+def answers(start=(0, "backgrounded \u00b7 1234abcd \u00b7 n\n", "")):
+    return lambda args: (0, "[]", "") if args[0] == "agents" else start
+
+
+def test_a_dry_run_starts_nothing(root):
+    code, out, started, _clone = with_lane(root, [session()], answers())
+    assert code == 0 and "READY" in out and started == [], out
+
+
+def test_apply_starts_one_named_session_in_the_trusted_folder(root):
+    code, out, started, clone = with_lane(root, [session()], answers(), argv=["--apply", "--model", "opus[1m]"])
+    assert code == 0 and "id=1234abcd" in out, out
+    (args, cwd), = started
+    assert args[args.index("-n") + 1].startswith("m:w - relancee ")
+    assert "--strict-mcp-config" in args and args[args.index("--model") + 1] == "opus[1m]"
+    assert tool.norm(cwd) == tool.norm(clone)
+    assert "stranger" in out and "SECRET-VALUE" not in out
+
+
+def test_apply_on_a_refused_lane_starts_nothing(root):
+    code, out, started, _clone = with_lane(root, [session(crons=[("c1", None)])], answers(), argv=["--apply"])
+    assert code == 1 and "REFUSED" in out and started == [], out
+
+
+def test_the_two_consents_stay_with_the_user(root):
+    code, out, started, _clone = with_lane(root, [session()], answers(), trusted=False, argv=["--apply"])
+    assert code == 1 and "not trusted" in out and started == [], out
+    code, out, _started, _clone = with_lane(
+        root, [session()], answers((1, "", "requires accepting the disclaimer first")), argv=["--apply"])
+    assert code == 1 and "--dangerously-skip-permissions" in out, out
+
+
+def test_giving_back_does_not_cut_a_turn(_root):
+    stops = []
+
+    def fake(args, cwd=None, timeout=90):
+        if args[0] == "agents":
+            return 0, json.dumps([{"kind": "background", "id": "1234abcd", "name": "n", "state": "working",
+                                   "status": "busy", "sessionId": "s"}, {"kind": "interactive", "id": "x"}]), ""
+        stops.append(args)
+        return 0, "", ""
+    saved, tool.run_client = tool.run_client, fake
+    try:
+        with contextlib.redirect_stdout(io.StringIO()):
+            assert tool.main(["--give-back", "1234abcd"]) == 1 and stops == []
+            assert tool.main(["--give-back", "1234abcd", "--now"]) == 0 and stops == [["stop", "1234abcd"]]
+            assert tool.main(["--give-back", "ffff"]) == 1 and len(stops) == 1
+    finally:
+        tool.run_client = saved
+
+
+PINS = [value for name, value in sorted(globals().items()) if name.startswith("test_")]
+
+
+def main():
+    failed = 0
+    for pin in PINS:
+        root = pathlib.Path(tempfile.mkdtemp(prefix="lane-relaunch-"))
+        try:
+            pin(root)
+            print("ok   " + pin.__name__)
+        except Exception as exc:  # report every pin
+            failed += 1
+            print("FAIL %s: %s: %s" % (pin.__name__, type(exc).__name__, exc))
+        finally:
+            shutil.rmtree(root, ignore_errors=True)
+    print("test_lane_relaunch: %d pin(s), %d failed" % (len(PINS), failed))
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
