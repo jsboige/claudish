@@ -32,10 +32,19 @@
  * v14's producers today: the loop itself (`handleWithCascade` classifies a
  * step's own error body with `isContextOverflowError` (`request-shape.ts`) and
  * writes a `context` skip directly — it would be its own reader otherwise),
- * the loop-construction sites (`unroutable` #769, `busy` #654), and the two
- * handler-side emitters — `media` (#575, row 7a) and `busy` (#684) — which
- * reach the loop through the header path below, the seam this wire contract
- * was pinned for.
+ * the loop-construction sites (`unroutable` #769, `busy` #654), and the
+ * handler-side emitters — `media` (#575, row 7a), `busy` (#684) and `content`
+ * (#1828, see below) — which reach the loop through the header path below, the
+ * seam this wire contract was pinned for.
+ *
+ * `content` (#1828) is the labeled turn a provider's content-moderation
+ * refusal answers (measured: HTTP 400, `DataInspectionFailed`, an SSE error
+ * frame), with a `code=` detail. It rides HTTP 200 like main's `context` turn,
+ * for the same reason: nothing served, so the success bookkeeping must not
+ * run. A `content` skip is the exception on the dwell pin: the refusal is
+ * about the REQUEST's text, not the step and not the session, so the session's
+ * pin is left exactly as it was, and its labeled turn never runs the success
+ * bookkeeping on ANY rung.
  *
  * Arrived with main's body; wired on this base today: the request-scoped busy
  * budget (marked by the loop at `markCascadeStepAttempt`, proxy-server.ts, and
@@ -56,15 +65,25 @@ import { readBodyWithDeadline } from "../../providers/transport/quota-wall.js";
 
 export const STEP_SKIP_HEADER = "x-claudish-step-skip";
 
-export type StepSkipReason = "context" | "busy" | "media" | "unroutable";
+export type StepSkipReason = "context" | "busy" | "media" | "unroutable" | "content";
 
 /** Every reason the loop will act on. A producer adding one must extend this
  *  AND `readStepSkip` together — a header the reader drops is a silent no-op.
  *  `unroutable` (#769) is produced on the loop's OWN refusal only — no upstream
  *  ever carries it, so no response-shape skip fires on it. Produced on v14
  *  today: `context` (loop, #815), `unroutable` (loop construction, #769),
- *  `busy` (budget gate, #654), `media` (handler emitter, #575). */
-const STEP_SKIP_REASONS: readonly StepSkipReason[] = ["context", "busy", "media", "unroutable"];
+ *  `busy` (budget gate, #654), `media` (handler emitter, #575). `content`
+ *  (#1828) is produced by ComposedHandler's content-refusal turn, and only
+ *  while `CLAUDISH_FAILOVER_CONTENT_SKIP` is not "0": that switch decides
+ *  whether the header exists at all, so `stepSkipDisabled` (#431) does not
+ *  gate it. */
+const STEP_SKIP_REASONS: readonly StepSkipReason[] = [
+  "context",
+  "busy",
+  "media",
+  "unroutable",
+  "content",
+];
 
 export interface StepSkipInfo {
   reason: StepSkipReason;

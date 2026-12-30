@@ -2122,13 +2122,13 @@ function heldStepsWorthSkipping(
  *    voids its stamp, bounding an intermittent step to one switch per mark
  *    cycle.
  *  - A #431 skip of the PINNED step yields and re-pins at the successor — the
- *    skipped step cannot take this session's request. EXCEPT a media refusal
- *    (#1998), which says nothing about the session: the pin is kept untouched,
- *    and none is written where the walk landed.
+ *    skipped step cannot take this session's request. EXCEPT for the two
+ *    request-property refusals, which say nothing about the session: a content
+ *    refusal (#1828) keeps the pin untouched, and a media refusal (#1998) keeps
+ *    it too and writes none where the walk landed.
  *  - A BUSY step is left for `CLAUDISH_FAILOVER_BUSY_HOLD_MS` (#2080), not for a
  *    dwell: while the hold lives the walk skips the step, keeps a pin that sat
- *    on it and writes none at the successor. v15 port: main's paragraph also
- *    names the content refusal (#1828), a path this base does not carry.
+ *    on it and writes none at the successor.
  *  - Nominal (stepIndex -1) is never pinned: pinning it would feed a session
  *    into an armed wall when its own refusal just caused the arm.
  */
@@ -2148,6 +2148,16 @@ export function resolveFailoverTargetForSession(
    * protection and hold unchanged). */
   requestedModel?: string | null,
   /**
+   * #1828: step indexes THIS request skipped on a provider content-moderation
+   * refusal. They are skipped like #431's (the caller passes them in
+   * `skipSteps` too, so the walk reaches the successor), but the refusal
+   * says something about the REQUEST — its text — and nothing about the
+   * step or the session: the dwell pin is neither yielded nor moved nor
+   * created, and the session's next request resolves its pinned step again.
+   * Undefined for every caller without such a skip — the pre-#1828 walk.
+   */
+  requestOnlySkips?: ReadonlySet<number>,
+  /**
    * #1998: the subset of `skipSteps` the engine refused on the prompt's IMAGE
    * COUNT (`x-claudish-step-skip: media`, #575). The walk is unchanged — those
    * indexes sit in `skipSteps` too, so the successor serves THIS request — but
@@ -2156,13 +2166,11 @@ export function resolveFailoverTargetForSession(
    * writes no mark, so #619's recovery stamp never post-dates `pinnedAt`;
    * measured on the hub 25/12, haiku, session …75c8f33b: 968 requests on
    * `gpt-6-luna` over 9 h 48 after ONE image refused step 0). A live pin on a
-   * media-skipped step is kept as it was, and none is written where the walk
-   * landed — whatever ELSE the walk skipped: a busy or context refusal at a
-   * LATER step does not make the media-skipped step unservable for the
-   * session's image-free requests. Undefined for every caller without such a
-   * skip. v15 port: main carries a `requestOnlySkips` (#1828) parameter before
-   * this one — this base has no content-skip path, so `mediaSkips` is the last
-   * parameter here.
+   * media-skipped step is kept as it was (the #1828 reading), and none is
+   * written where the walk landed — whatever ELSE the walk skipped: a busy or
+   * context refusal at a LATER step does not make the media-skipped step
+   * unservable for the session's image-free requests. Undefined for every
+   * caller without such a skip.
    */
   mediaSkips?: ReadonlySet<number>
 ): { step: FailoverStep | null; stepIndex: number } {
@@ -2194,8 +2202,11 @@ export function resolveFailoverTargetForSession(
   // forfeited below instead of re-pinned at the walk's next step.
   let pinnedDiedNonQuota = false;
   let diedStepIndex = -1;
-  // #1998 — set when a live pin's step is in `mediaSkips`: the pin does not
-  // hold for this resolution but is neither deleted nor moved.
+  // #1828 — set when a live pin's step is in `requestOnlySkips`: the walk
+  // below serves the successor for THIS resolution, the pin is not touched.
+  let requestOnlyYield = false;
+  // #1998 — set when a live pin's step is in `mediaSkips`: like #1828, the pin
+  // does not hold for this resolution but is neither deleted nor moved.
   let mediaKeptPin = false;
 
   if (pin && pin.until > now) {
@@ -2215,14 +2226,23 @@ export function resolveFailoverTargetForSession(
         `[Failover] DWELL ${role} session …${sessionKey.slice(-8)} yielded — step ${pin.stepIndex} excluded for this machine (CLAUDISH_FAILOVER_STEP_EXCLUDE); re-resolving`
       );
     } else if (mediaSkips?.has(pin.stepIndex)) {
-      // #1998: the pinned step refused THIS request's IMAGES. The refusal is a
-      // property of the request, not of the step or the session: the walk
-      // serves the successor for THIS resolution, and the pin is neither
-      // deleted nor moved nor renewed. Not deleting it is what keeps a WALL's
-      // protection: a pin a quota wall wrote at this step would otherwise be
-      // dropped, and the session's next image-free request would go and probe
-      // the walled step.
+      // #1998: the pinned step refused THIS request's IMAGES. Same reading as
+      // #1828 one branch below — the refusal is a property of the request, not
+      // of the step or the session: the walk serves the successor for THIS
+      // resolution, and the pin is neither deleted nor moved nor renewed. Not
+      // deleting it is what keeps a WALL's protection: a pin a quota wall
+      // wrote at this step would otherwise be dropped, and the session's next
+      // image-free request would go and probe the walled step.
       mediaKeptPin = true;
+    } else if (requestOnlySkips?.has(pin.stepIndex)) {
+      // #1828: the pinned step refused THIS request's text. The pin does not
+      // hold for this resolution (the walk below reaches the successor) but
+      // it is neither deleted nor moved: the refusal is a property of the
+      // request, so the session's very next request resolves this step again.
+      requestOnlyYield = true;
+      logStderr(
+        `[Failover] DWELL ${role} session …${sessionKey.slice(-8)} kept on step ${pin.stepIndex} — content refusal for this request only (#1828)`
+      );
     } else if (heldSteps?.has(pin.stepIndex)) {
       // #2080: the pinned step had no free slot a moment ago. The pin is kept
       // as it was, for the reason #1998 gives above, and resumes when the hold
@@ -2330,6 +2350,13 @@ export function resolveFailoverTargetForSession(
   }
 
   const resolved = resolveFailoverTarget(role, bucket, effSkips, machine, requestedModel);
+  // #1828: a request that skipped a step on a content refusal writes NO dwell
+  // state. A pinned session keeps its pin exactly as it was — neither moved to
+  // the successor nor deleted, should the walk find nothing to serve it. An
+  // unpinned one is not pinned at the successor: its next request re-decides
+  // from the walk and skips the refused step again (one cheap 400), instead of
+  // riding the successor for a dwell and switching back when it lapses.
+  if (requestOnlyYield || (requestOnlySkips?.size ?? 0) > 0) return resolved;
   if ((mediaSkips?.size ?? 0) > 0) {
     // #1998: a walk that skipped a step on the request's image count writes no
     // pin — not at the walk's step, which is too deep for the session's
