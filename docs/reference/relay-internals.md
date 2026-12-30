@@ -180,6 +180,30 @@ a backward step silently drops samples. The line's wall time comes from `docker 
 clock the sidecar transitions are read on. Appended keys only (#156/#439 discipline); nothing
 in the data path or the health route gates on them.
 
+**`/health` also publishes `configShape` (#1695, v15 port of #1787)** — `{apiKeys, customEndpoints, routingRules}`,
+**counts only, never a name or a value** (the field is ungated and fleet-read; it must never carry
+credential material — not even an env-var NAME; same rule as `captureBindWrite`, #291). It counts
+the config **the process actually loaded** — the 13/12 incident class (`{}` written by a test run
+outside the tree, ~11 h of served nothing, found by its victims): the shape makes an empty config
+readable as `0/0/0` before any request lands on it. Alongside it, a start whose loaded config holds
+**no credentialed provider at all** writes ONE greppable line (`[Proxy] configShape: …`);
+a normal start writes nothing. **On this base that line goes to stderr**, through `logStderr` — the
+`[Failover] configured=` boot line's channel (`[claudish] `-prefixed in the container log, and kept
+by the always-on structural log because it starts with `[Proxy]`) — never main's `log(line, true)`:
+that one prints to stdout, and this base's hermetic children read a spawned proxy's stdout as
+exactly ONE JSON line — the routed-hop contract (`test-helpers/routing-contract-child.ts`), the
+Muse probe child (`N5`, `proxy-server.muse-code.test.ts`) and the default-provider child
+(`handlers/default-provider-e2e.test.ts`). On stdout the line turned **12 pins** red on the port
+PR's first CI run; the route pins now hold the line on stderr and stdout clean.
+"Credentialed" is config-scoped per the rescope: an `apiKeys` entry
+with a non-empty value or a `customEndpoints` entry — CLI-passed keys (`openrouterApiKey`,
+`anthropicApiKey`) are not config and do not count. The counts are a **startup snapshot** (the one
+boot read, never a second `loadConfig()` on the health path): a config edited while the process runs
+reaches the field at the next start. Pins: `handlers/shared/config-shape.test.ts` +
+`proxy-server-config-shape-route.test.ts` (mutation evidence on the PR). On this base the route
+pins name their scratch config through the **config-file override** (`setConfigFileOverride`,
+`--config`/`CLAUDISH_CONFIG`), not main's `CLAUDISH_CONFIG_PATH` (#791), which is not ported here.
+
 **Client impact beyond the 502s — #410 owns the defect; the *timing tie* now holds.** The Zod
 rejection is real and measured: `config.json` carried `maxConcurrency: 16`, the image then in
 service (07/10) caps at 8, and an endpoint failing validation is dropped whole (by design, with a

@@ -160,13 +160,14 @@ async function send(
   // the key is what lets a `kimi-coding` row reach the stub.
   const savedKey = process.env.KIMI_CODING_API_KEY;
   process.env.KIMI_CODING_API_KEY = "coding-plan-fixture";
-  // The api-key half memoizes its resolution per process (api-key-credential.ts;
-  // `invalidate()` drops the memo). A test file that ran earlier in the SAME
-  // `bun test` process with no key set left "absent" memoized, and the variable
-  // set on the line above is not re-read: every `kimi-coding` row then stopped
-  // at the 400 (measured 2026-12-30, CI run 52792190836, slice rest-9of27,
-  // behind proxy-server-upstream-error-marker.test.ts). Dropped here, and again
-  // on the way out so the fixture key stays memoized for nobody.
+  // The credential memoizes its answer for the life of the process, an ABSENCE
+  // included (`""` in `ApiKeyCredentialProvider`), and answers from that memo
+  // before the environment is read again. A file that resolved `kimi-coding`
+  // while this key was absent — the proxy server's readiness sweep does —
+  // therefore leaves an empty memo behind for every file after it in the same
+  // `bun test` process, and the key set here never reaches the wire. Forget
+  // the memo on the way in, and on the way out so this fixture key outlives
+  // no `send()`.
   credentials.invalidate("kimi-coding");
   try {
     const app = new Hono();
@@ -565,5 +566,16 @@ describe("the request path — where it reaches that profile, and what it sends 
     } finally {
       await handler.shutdown();
     }
+  });
+});
+
+describe("the fixture key — this file's own credential hygiene", () => {
+  test("a send() leaves no memo of the fixture key behind", async () => {
+    await sendThroughProfile("kimi-coding", "k3.1-pro", turn(DISABLED));
+    // Read AFTER the request, with the environment restored: a credential that
+    // still held the fixture would sign with it. A fresh read signs with the
+    // real key or not at all, so the pin holds in every environment.
+    const auth = await credentials.getRequestAuth("kimi-coding", { model: "probe" });
+    expect(auth.headers.Authorization).not.toBe("Bearer coding-plan-fixture");
   });
 });
