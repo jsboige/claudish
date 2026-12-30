@@ -1,6 +1,9 @@
 import { describe, expect, test } from "bun:test";
 import { declaredWire } from "../../../providers/declared-wire.js";
-import { shapeRequestFromWire, wireChoicesFromClaudeRequest } from "../../../providers/wire-request.js";
+import {
+  shapeRequestFromWire,
+  wireChoicesFromClaudeRequest,
+} from "../../../providers/wire-request.js";
 import {
   CLIENT_OPENAI_TOOLS,
   clientToolStrict,
@@ -304,9 +307,13 @@ describe("#2069 — ingress output default", () => {
 
   test("valid knob values and invalid values", () => {
     for (const raw of [undefined, "", "0", "-1", "1.5", "NaN", "9007199254740992"]) {
-      expect(openAIIngressDefaultMaxTokens({ CLAUDISH_OPENAI_INGRESS_MAX_TOKENS: raw })).toBe(16_384);
+      expect(openAIIngressDefaultMaxTokens({ CLAUDISH_OPENAI_INGRESS_MAX_TOKENS: raw })).toBe(
+        16_384
+      );
     }
-    expect(openAIIngressDefaultMaxTokens({ CLAUDISH_OPENAI_INGRESS_MAX_TOKENS: " 4096 " })).toBe(4096);
+    expect(openAIIngressDefaultMaxTokens({ CLAUDISH_OPENAI_INGRESS_MAX_TOKENS: " 4096 " })).toBe(
+      4096
+    );
   });
 
   test("v15 wire keeps the inserted placeholder even with a smaller catalog ceiling", () => {
@@ -326,7 +333,9 @@ describe("#2069 — ingress output default", () => {
       expect(convertOpenAIRequestToAnthropic(base).max_tokens).toBe(4096);
       for (const cap of [1, 1500, 16384, 64000]) {
         expect(convertOpenAIRequestToAnthropic({ ...base, max_tokens: cap }).max_tokens).toBe(cap);
-        expect(convertOpenAIRequestToAnthropic({ ...base, max_completion_tokens: cap }).max_tokens).toBe(cap);
+        expect(
+          convertOpenAIRequestToAnthropic({ ...base, max_completion_tokens: cap }).max_tokens
+        ).toBe(cap);
       }
       process.env.CLAUDISH_OPENAI_INGRESS_MAX_TOKENS = "";
       expect(convertOpenAIRequestToAnthropic(base).max_tokens).toBe(16_384);

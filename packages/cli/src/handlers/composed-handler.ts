@@ -179,7 +179,6 @@ import {
 // #1209 (2/2) — the marked answer to a client that closed its connection.
 import { buildClientGoneResponse } from "./shared/client-gone.js";
 import { clientRequestedThinking } from "./shared/client-thinking.js";
-import { boundIngressDefault } from "./shared/ingress-default-limit.js";
 import {
   type CodexUsageLimit,
   parseCodexUsageLimit,
@@ -235,6 +234,7 @@ import {
 import { removeProviderRefusedText } from "./shared/format/provider-refused-text.js";
 import { aliasToolsForProvider } from "./shared/format/tool-name-alias.js";
 import { toolReferencesAsText } from "./shared/format/tool-reference-text.js";
+import { boundIngressDefault } from "./shared/ingress-default-limit.js";
 import { isLivenessProbe } from "./shared/liveness-probe.js";
 // #575 (#431 row 7a): the engine's per-prompt image cap — a request-SHAPE
 // incapacity classified from the 400 body and answered as a `media` step-skip.

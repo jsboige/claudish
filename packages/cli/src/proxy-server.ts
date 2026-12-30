@@ -5828,7 +5828,10 @@ export async function createProxyServer(
       }
 
       const anthropicBody = convertOpenAIRequestToAnthropic(openaiBody);
-      if (typeof openaiBody.max_tokens !== "number" && typeof openaiBody.max_completion_tokens !== "number") {
+      if (
+        typeof openaiBody.max_tokens !== "number" &&
+        typeof openaiBody.max_completion_tokens !== "number"
+      ) {
         (c as { set: (key: string, value: unknown) => void }).set(
           INGRESS_DEFAULT_LIMIT_CONTEXT_KEY,
           anthropicBody.max_tokens

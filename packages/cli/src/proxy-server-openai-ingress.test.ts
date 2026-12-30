@@ -205,7 +205,11 @@ describe("#641 G7 — OpenAI ingress on the v14 seams", () => {
     await spin();
     const send = async (extra: Record<string, unknown> = {}) => {
       upstreamBodies = [];
-      const res = await askOpenAI({ model: EP_MODEL, messages: [{ role: "user", content: "hi" }], ...extra });
+      const res = await askOpenAI({
+        model: EP_MODEL,
+        messages: [{ role: "user", content: "hi" }],
+        ...extra,
+      });
       expect(res.status).toBe(200);
       await res.text();
       expect(upstreamBodies).toHaveLength(1);
@@ -218,7 +222,9 @@ describe("#641 G7 — OpenAI ingress on the v14 seams", () => {
     const bounded = await send({ model: "window-ep@fake-flash", messages: longPrompt });
     expect(bounded).toBeGreaterThan(4096);
     expect(bounded).toBeLessThan(16_384);
-    expect(await send({ model: "window-ep@fake-flash", messages: longPrompt, max_tokens: 16_384 })).toBe(16_384);
+    expect(
+      await send({ model: "window-ep@fake-flash", messages: longPrompt, max_tokens: 16_384 })
+    ).toBe(16_384);
     process.env.CLAUDISH_OPENAI_INGRESS_MAX_TOKENS = "4096";
     expect(await send()).toBe(4096);
   }, 30_000);
