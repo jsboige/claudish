@@ -34,6 +34,58 @@
     {
       "file": "src/handlers/v14-merge-fixes.test.ts",
       "guards": "a transient credential or connection failure is classified, never advanced to a metered hop"
+    },
+    {
+      "file": "src/fork/server/relay.test.ts",
+      "guards": "the relay's own contract: the cluster key rides as x-proxy-key and never as x-api-key, a marked hub 5xx is passed through without a replay, a header deadline is never liveness evidence, and a self-loop settles AUTONOMOUS instead of flapping"
+    },
+    {
+      "file": "src/proxy-server-nominal-queue-overflow-route.test.ts",
+      "guards": "a role nominal's bounded slot wait: past the bound the turn is answered with a marked 529 and skipped, and an overflow into the non-last steps serves the request without writing a failure state"
+    },
+    {
+      "file": "src/proxy-server-overload-walk-route.test.ts",
+      "guards": "an overload on the nominal walks the cascade once and writes no failure state: the walk's class is pinned, a walled or backed-off step is skipped rather than re-paid, and the client's own answer survives"
+    },
+    {
+      "file": "src/proxy-server-relay-local-auth.test.ts",
+      "guards": "a relay seat that answers an upstream 401 about its own credential returns the retryable 503, and only that seat's own answer is converted: a hub's answer passes through untouched"
+    },
+    {
+      "file": "src/test-support/strict-runner.test.ts",
+      "guards": "the strict runner's verdict: a run is accountable only when its parsed entries account for bun's own counters, and a fresh entry that reproduces is never excused by a count tolerance"
+    },
+    {
+      "file": "src/proxy-server-last-step-cap-route.test.ts",
+      "guards": "the last step's throughput cap: a burst is held to the configured rate, a slot past the bound is answered at once with a labelled 529, and a cap naming a non-last step is refused at load"
+    },
+    {
+      "file": "src/fork/server/stream-registry-1268.test.ts",
+      "guards": "the fork's stream registry releases the slot of a client that destroys its socket, half-closes or leaves, so a dead client never holds the stream count up"
+    },
+    {
+      "file": "src/proxy-server-dwell-pin-route.test.ts",
+      "guards": "a dwell pin yields back to a recovered earlier step, and a recovery that predates the pin, or a record wiped between the mark and the first success, does not keep the session on the pinned step"
+    },
+    {
+      "file": "src/proxy-server-probe-ladder-route.test.ts",
+      "guards": "the probe's ladder: a candidate that holds is resumed in place and keeps its own ladder, so a failing probe never re-pays the next candidate"
+    },
+    {
+      "file": "src/handlers/fallback-handler-probe-ladder.test.ts",
+      "guards": "the probe's resume and the tier-1 ladder: a marked attempt is answered at once and skipped, and a request that is not the probe keeps the ladder unmarked"
+    },
+    {
+      "file": "src/handlers/shared/local-queue.test.ts",
+      "guards": "the local model queue bounds the BODY, not the headers: the slot is held while the response body is still open, and released when the caller cancels it"
+    },
+    {
+      "file": "src/proxy-server-media-step-skip-route.test.ts",
+      "guards": "a media step-skip touches no dwell pin: an image request that skips a step does not pin the successor for the same session's image-free requests"
+    },
+    {
+      "file": "src/handlers/shared/stream-parsers/policy-refusal.test.ts",
+      "guards": "a policy refusal is retried, then surfaced labeled: it is told apart from a transport error, a quota wall and a rate limit, and a refusal after message_start is never retried"
     }
   ],
   "macOnly": [
