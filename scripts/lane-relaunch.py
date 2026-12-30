@@ -18,6 +18,17 @@ none of them: entrypoint `cli`, kind `bg`. Its cron arms and fires, the
 user's MCP servers answer, and the client documents that a pending scheduled
 task keeps the process alive (an idle one is stopped after about an hour).
 
+IT STAYS IN THE LANE'S FOLDER (measured 30/12, two real launches)
+-----------------------------------------------------------------
+By default the client refuses that a background session writes in the shared
+checkout: the first Write sends it into a worktree of its own. Its transcript
+then MOVES to that worktree's history folder and it opens an empty memory: the
+user no longer finds the lane where it was, nor does seat-takeover.py. The
+launch therefore carries `worktree.bgIsolation: none`, the setting that refusal
+names, for this one session: no settings file is touched, any other background
+session keeps the guard. The guard is there against two sessions in one
+checkout; here the previous one has handed over, checked below.
+
 TAKING THE SESSION BACK
 -----------------------
 While it runs in the background, opening it from the history is REFUSED by
@@ -66,6 +77,8 @@ DASHBOARD_TOOL = "roosync_dashboard"
 # Everything a running session exports. Left in, the new session is written as
 # NESTED and the extension's history hides it.
 INHERITED = re.compile(r"^(CLAUDE|ANTHROPIC_|VSCODE_|ELECTRON_|MCP_|AI_AGENT)", re.I)
+# Given to the one session started here, never written in a settings file.
+IN_PLACE = '{"worktree": {"bgIsolation": "none"}}'
 PROMPT = (
     "Relance de la lane {lane} par le siege du hub claudish, sur mandat du user du 30/12/2026. "
     "(« tu as relance une nouvelle session par derriere [...] que je puisse bien repasser tes nouvelles "
@@ -241,7 +254,7 @@ def relaunch(args):
         print("READY %s: session %s handed over at %s; --apply starts « %s »"
               % (args.lane, old[0][:8], old[1].strftime("%d/%m %H:%MZ"), name))
         return 0
-    command = ["--bg", "-n", name, "--permission-mode", "bypassPermissions",
+    command = ["--bg", "-n", name, "--permission-mode", "bypassPermissions", "--settings", IN_PLACE,
                "--strict-mcp-config", "--mcp-config=%s" % config]
     if args.model:
         command += ["--model", args.model]

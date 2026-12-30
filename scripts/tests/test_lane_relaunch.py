@@ -138,6 +138,8 @@ def test_apply_starts_one_named_session_in_the_trusted_folder(tmp_path):
     assert args[args.index("-n") + 1].startswith("m:w - relancee ")
     assert "--strict-mcp-config" in args and args[args.index("--model") + 1] == "opus[1m]"
     assert tool.norm(cwd) == tool.norm(clone)
+    # Without it the first Write moves the transcript to a worktree's history.
+    assert json.loads(args[args.index("--settings") + 1]) == {"worktree": {"bgIsolation": "none"}}
     assert "stranger" in out and "SECRET-VALUE" not in out
 
 
