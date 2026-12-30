@@ -425,7 +425,7 @@ def watch(db, ledger, hours, known, every=300, clock_now=lambda: dt.datetime.now
             found = alerts(data, spend(db, until - 3600, until, *context(), known), known)
         except (sqlite3.Error, OSError) as error:
             # one failed reading is not an answer: say it and read again
-            print('%s lecture manquée : %s' % (clock(until), type(error).__name__), flush=True)
+            print('%s lecture manquée : %s: %s' % (clock(until), type(error).__name__, error), flush=True)
         if found:
             print('\n'.join([clock(until, True)] + found), flush=True)
             return 0

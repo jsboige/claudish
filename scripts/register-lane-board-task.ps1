@@ -47,6 +47,8 @@ if ($PSCmdlet.ShouldProcess($TaskName, "Register a task every $EveryMinutes min"
     # See install-relay-autostart.ps1:69.
     $trigger = New-ScheduledTaskTrigger -Once -At $start -RepetitionInterval (New-TimeSpan -Minutes $EveryMinutes)
     $principal = New-ScheduledTaskPrincipal -UserId "$env:USERDOMAIN\$env:USERNAME" -LogonType Interactive -RunLevel Limited
-    $settings = New-ScheduledTaskSettingsSet -StartWhenAvailable -ExecutionTimeLimit (New-TimeSpan -Minutes 10) -MultipleInstances IgnoreNew
+    # 5 = normal. The default, 7, is below normal: on a loaded machine the task can keep a store's
+    # write lock long enough for the other readers of that store to time out.
+    $settings = New-ScheduledTaskSettingsSet -Priority 5 -StartWhenAvailable -ExecutionTimeLimit (New-TimeSpan -Minutes 10) -MultipleInstances IgnoreNew
     Register-ScheduledTask -TaskName $TaskName -Action $action -Trigger $trigger -Principal $principal -Settings $settings -Force
 }

@@ -13,7 +13,7 @@ Describe 'register-lane-board-task (#1887)' {
         $Recorder = @{ Seen = $null }
         function Register-ScheduledTask {
             param($TaskName, $Action, $Trigger, $Principal, $Settings, [switch]$Force)
-            $Recorder.Seen = [pscustomobject]@{ Name = $TaskName; Action = $Action; Trigger = $Trigger; Principal = $Principal }
+            $Recorder.Seen = [pscustomobject]@{ Name = $TaskName; Action = $Action; Trigger = $Trigger; Principal = $Principal; Settings = $Settings }
         }
         # Proved from a child script BEFORE anything runs the recipe for real: a
         # recorder that did not win would register a live task. Keep this probe ahead
@@ -70,6 +70,8 @@ Describe 'register-lane-board-task (#1887)' {
         $Recorder.Seen.Trigger.Repetition.Interval | Should -Be 'PT10M'
         $Recorder.Seen.Trigger.Repetition.Duration | Should -BeNullOrEmpty
         "$($Recorder.Seen.Principal.RunLevel)" | Should -Be 'Limited'
+        # Normal, not the scheduler's below-normal default of 7.
+        $Recorder.Seen.Settings.Priority | Should -Be 5
         $Recorder.Seen.Action.Execute | Should -Be 'wscript.exe'
         $Recorder.Seen.Action.Arguments | Should -BeLike "*$vbs*"
         Get-Content -LiteralPath $vbs -Raw | Should -BeLike '*lane-saturation.py*'

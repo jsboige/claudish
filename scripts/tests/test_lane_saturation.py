@@ -510,7 +510,7 @@ class Watch(Base):
         with mock.patch.object(s, 'catch_up', flaky):
             code, text, naps = self.watch(1)
         self.assertEqual((code, naps), (0, 1))
-        self.assertIn('lecture manquée : OperationalError', text)
+        self.assertIn('lecture manquée : OperationalError: database is locked', text)
 
 
 class Lanes(Base):
