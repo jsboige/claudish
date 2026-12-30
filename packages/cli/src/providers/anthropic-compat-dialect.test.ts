@@ -41,6 +41,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { Hono } from "hono";
+import { credentials } from "../auth/credentials/authority.js";
 import type { ModelHandler } from "../handlers/types.js";
 import { installStubFetch } from "../test-support/stub-fetch.js";
 import { resolveConnection } from "./connection-resolver.js";
@@ -159,6 +160,14 @@ async function send(
   // the key is what lets a `kimi-coding` row reach the stub.
   const savedKey = process.env.KIMI_CODING_API_KEY;
   process.env.KIMI_CODING_API_KEY = "coding-plan-fixture";
+  // The api-key half memoizes its resolution per process (api-key-credential.ts;
+  // `invalidate()` drops the memo). A test file that ran earlier in the SAME
+  // `bun test` process with no key set left "absent" memoized, and the variable
+  // set on the line above is not re-read: every `kimi-coding` row then stopped
+  // at the 400 (measured 2026-12-30, CI run 52792190836, slice rest-9of27,
+  // behind proxy-server-upstream-error-marker.test.ts). Dropped here, and again
+  // on the way out so the fixture key stays memoized for nobody.
+  credentials.invalidate("kimi-coding");
   try {
     const app = new Hono();
     app.post("/v1/messages", (ctx) => handler.handle(ctx, request as never));
@@ -179,6 +188,7 @@ async function send(
     restore();
     if (savedKey === undefined) delete process.env.KIMI_CODING_API_KEY;
     else process.env.KIMI_CODING_API_KEY = savedKey;
+    credentials.invalidate("kimi-coding");
   }
 }
 
