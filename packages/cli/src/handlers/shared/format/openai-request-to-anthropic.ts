@@ -229,9 +229,10 @@ export function readClientResponseFormat(openai: {
   // content (#1999). An object also names the JS type of its `type` field, so
   // a malformed shape is readable (`object, type: string`) without echoing a
   // single character of the client's value.
-  const rawType = typeof raw === "object" && raw !== null && !Array.isArray(raw)
-    ? `, type: ${typeof (raw as { type?: unknown }).type}`
-    : "";
+  const rawType =
+    typeof raw === "object" && raw !== null && !Array.isArray(raw)
+      ? `, type: ${typeof (raw as { type?: unknown }).type}`
+      : "";
   log(
     `[ResponseFormat] response_format dropped at the OpenAI ingress — not an object of type text, json_object or json_schema (got ${typeof raw}${rawType}) — serving without it (#1993)`,
     true
