@@ -8,11 +8,11 @@ How to run a self-hosted model as the model of a Claude Code session or of a `cl
 |---|---|---|---|
 | `swift-1.5-27b` | Muse Glimmer 1.5 30B, myia-ai-01 | 262 144 | **yes**: a normal harness fits |
 | `frognano@sensenova-9b` | SenseNova 9B, myia-po-2025 | 65 536 | **yes, with a thin harness** (command below) |
-| `mellum@mellum-12b` | Mellum 12B, myia-po-2026 | 8 192 until 2027-01-02 | **no**: a trial of another model holds the engine until then |
+| `mellum@mellum-12b` | Mellum 12B, myia-po-2026 | 131 072 | **not before 2027-01-02**: a trial of another model holds the engine until then |
 
 - `mini` and `frognano-4b` are older names of the SenseNova engine. They still answer.
 - `mellum-12b` without its prefix is refused (403), although the hub lists it. Keep the `mellum@` prefix.
-- These models cost nothing per token, but each engine runs few requests at once: 12 for Muse, 8 for SenseNova, 2 for Mellum. Muse also serves the haiku role of eight machines.
+- These models cost nothing per token, but the hub sends each engine few requests at once: 12 for Muse, 8 for SenseNova, 2 for Mellum (`maxConcurrency` of the endpoint at the hub, 2026-12-30). Another node has its own limits. Muse also serves the haiku role of eight machines.
 
 ## The command
 
