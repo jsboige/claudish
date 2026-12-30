@@ -729,9 +729,9 @@ Claude Code adds rows of its own to `/model`. A role pinned to a bare role name 
 
 | Command | Effect |
 |---|---|
-| `python scripts/settings-picker.py` | prints the rows; exit 0 on canon, 1 off canon, 2 not measured |
+| `python scripts/settings-picker.py` | prints the rows; exit 0 on canon, 1 off canon, 2 not measured (no usable answer, or `settings.json` unreadable or not writable) |
 | `… --apply` | writes the canon in `~/.claude/settings.json` after a backup: the `modelPicker` rows, the current Sol id in place of an older one, `haiku` for the sub-agents |
-| `… --publish` | also writes `configs/<machine>/claude-picker.json` in the RooSync share, which `settings-matrix.py` prints for the whole fleet |
+| `… --publish` | also writes `configs/<machine>/claude-picker.json` in the RooSync share, which `settings-matrix.py` prints for the whole fleet; a failure prints `published: no (…)` and leaves the exit code alone |
 
 **Each seat runs it once a day, without a model.** The task is registered with the helper the lane board uses (dry run first, no elevation):
 
@@ -742,4 +742,6 @@ pwsh -File scripts/register-lane-board-task.ps1 -WhatIf -Script D:\dev\claudish\
 
 Add `-Python <path>` on a seat whose interpreter is elsewhere, and `--shared <dir>` when `ROOSYNC_SHARED_PATH` is not a user variable. A new model version is one edit of `CANON_PICKER`: every seat writes it on the first daily run after its checkout moves. The coordinator reads the result each cycle; "never measured" or "report stale" names the seat to relaunch.
 
-The check starts a fresh Claude Code. Whether a window already open refreshes its list was not measured: reopen it if the old row is still there.
+`--apply` writes a new file beside `settings.json` and swaps it in, so a full disk leaves the old one whole. **`haiku` for the sub-agents is the value of the user's 27/12 trial**: each daily run writes it back until `CANON_SUBAGENT` is edited, so ending the trial starts there.
+
+The check starts a fresh Claude Code **from the current folder**, and reads that folder's own `.claude/settings*.json` too: a role set at project level shows only from that project, and `--apply` never writes it. Whether a window already open refreshes its list was not measured: reopen it if the old row is still there.

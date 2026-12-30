@@ -6,8 +6,10 @@ real one does (2.1.358, 30/12), extra "Sonnet 4.6" row included.
 
 Run standalone:  python scripts/tests/test_settings_picker.py
 """
+import contextlib
 import datetime as dt
 import importlib.util
+import io
 import json
 import os
 import subprocess
@@ -108,15 +110,104 @@ def test_only_listed_env_names_are_read():
         assert picker.read_env(path) == {"CLAUDE_CODE_SUBAGENT_MODEL": "haiku"}
 
 
-def _fake_claude(tmp, rows):
+def _settings(tmp, content='{"env": {"CLAUDE_CODE_SUBAGENT_MODEL": "sonnet"}}'):
+    path = os.path.join(tmp, "settings.json")
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(content)
+    return path
+
+
+def test_apply_on_an_off_canon_seat_names_every_key_it_moves():
+    with tempfile.TemporaryDirectory() as tmp:
+        path = _settings(tmp)
+        picker.apply_canon(path)
+        with open(path, encoding="utf-8") as f:
+            assert json.load(f) == {"env": {"CLAUDE_CODE_SUBAGENT_MODEL": "haiku"},
+                                    "modelPicker": picker.CANON_PICKER}
+
+
+def test_a_failed_write_leaves_the_settings_whole():
+    # A full disk, at the write then at the swap: the seat keeps its settings.
+    def full(*_args):
+        raise OSError(28, "No space left on device")
+    for name in ("fsync", "replace"):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = _settings(tmp)
+            with open(path, "rb") as f:
+                before = f.read()
+            saved = getattr(os, name)
+            setattr(os, name, full)
+            try:
+                picker.apply_canon(path)
+                raise AssertionError("%s: the failure was hidden" % name)
+            except picker.NotMeasured as exc:
+                assert "No space left" in str(exc), exc
+            finally:
+                setattr(os, name, saved)
+            with open(path, "rb") as f:
+                assert f.read() == before, name
+            assert not [n for n in os.listdir(tmp) if n.endswith(".new")], os.listdir(tmp)
+
+
+def _run(tmp, settings, answer, *extra):
+    """main() on a seat whose Claude Code prints `answer`; (exit code, output)."""
+    out = io.StringIO()
+    saved, picker.find_claude = picker.find_claude, lambda: _fake_claude(tmp, answer=answer)
+    argv, sys.argv = sys.argv, ["settings-picker.py", "--settings", settings, "--machine", "seat", *extra]
+    out.reconfigure = lambda **_kw: None
+    try:
+        with contextlib.redirect_stdout(out):
+            return picker.main(), out.getvalue()
+    finally:
+        picker.find_claude, sys.argv = saved, argv
+
+
+GOOD = {"type": "control_response", "response": {"response": {"models": CANON}}}
+ON_CANON = '{"env": {"CLAUDE_CODE_SUBAGENT_MODEL": "haiku"}}'
+
+
+def test_only_a_measured_difference_exits_1():
+    with tempfile.TemporaryDirectory() as tmp:
+        good = _settings(tmp, ON_CANON)
+        assert _run(tmp, good, GOOD)[0] == 0
+        stale = {"type": "control_response", "response": {"response": {"models": CANON + [STALE]}}}
+        assert _run(tmp, good, stale)[0] == 1
+        # An answer of another shape, whatever the shape.
+        for answer in ({"type": "control_response"}, {"type": "control_response", "response": ["x"]},
+                       {"type": "control_response", "response": {"response": {"models": ["x", 3]}}}, ["x"]):
+            code, out = _run(tmp, good, answer)
+            assert code == 2 and "NOT MEASURED" in out, (answer, code, out)
+
+
+def test_an_unreadable_settings_file_is_not_a_missing_value():
+    for content in ("{not json", '["x"]', '{"env": ["x"]}'):
+        for extra in ((), ("--apply",)):
+            with tempfile.TemporaryDirectory() as tmp:
+                path = _settings(tmp, content)
+                code, out = _run(tmp, path, GOOD, *extra)
+                assert code == 2 and "NOT MEASURED" in out and "absent" not in out, (content, extra, code, out)
+                with open(path, encoding="utf-8") as f:
+                    assert f.read() == content
+
+
+def test_a_failed_publication_does_not_change_the_verdict():
+    with tempfile.TemporaryDirectory() as tmp:
+        code, out = _run(tmp, _settings(tmp, ON_CANON), GOOD, "--publish", "--shared", tmp)
+        assert code == 0 and "published: no (" in out and "verdict: on canon" in out, (code, out)
+
+
+def _fake_claude(tmp, rows=None, answer=None):
+    if answer is None:
+        answer = {"type": "control_response",
+                  "response": {"subtype": "success", "response": {"models": rows}}}
     body = os.path.join(tmp, "fake.py")
     with open(body, "w", encoding="utf-8") as f:
         f.write("import json,sys\n"
                 "sys.stdin.readline()\n"
                 "print('not json')\n"
+                "print('[1]')\n"
                 "print(json.dumps({'type': 'system'}))\n"
-                "print(json.dumps({'type': 'control_response', 'response': "
-                "{'subtype': 'success', 'response': {'models': %r}}}))\n" % (rows,))
+                "print(json.dumps(%r))\n" % (answer,))
     if os.name == "nt":
         launcher = os.path.join(tmp, "claude.cmd")
         text = '@"%s" "%s"\r\n' % (sys.executable, body)

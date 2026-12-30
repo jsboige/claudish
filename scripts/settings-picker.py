@@ -23,7 +23,15 @@ a `modelSettings` entry of the same name, or the seat falls back to 32k of outpu
 A new model version is one edit here: each seat's daily run writes it after its next
 pull (docs/reference/ops-scripts.md, "The model selector").
 
-Exit: 0 on canon, 1 off canon, 2 not measured (no Claude Code found, no answer).
+The sub-agents' value is the one of the user's 27/12 trial: while CANON_SUBAGENT says
+haiku, each daily run writes it back. The end of the trial is an edit of that line.
+
+What is measured is this machine FROM THE CURRENT FOLDER: Claude Code also loads that
+folder's own `.claude/settings*.json`, which --apply never writes.
+
+Exit: 0 on canon, 1 off canon, 2 not measured (no Claude Code found, no usable answer,
+settings.json unreadable or not writable). A failed --publish is printed on its own line
+and leaves the exit code alone.
 No secret is read out: only the names in ENV_KEYS are ever looked at.
 """
 import argparse
@@ -70,6 +78,10 @@ CANON_SOL = CANON_PICKER["options"][-1]["model"]
 CANON_SUBAGENT = "haiku"
 
 
+class NotMeasured(Exception):
+    """settings.json could not be read or written: no verdict (exit 2)."""
+
+
 def version_key(path):
     match = re.search(r"claude-code-(\d+(?:\.\d+)*)", path.replace("\\", "/"))
     return tuple(int(n) for n in match.group(1).split(".")) if match else ()
@@ -111,14 +123,14 @@ def ask_rows(exe, timeout=90):
                 message = json.loads(line)
             except ValueError:
                 continue
-            if message.get("type") == "control_response":
+            if isinstance(message, dict) and message.get("type") == "control_response":
                 answer = message["response"].get("response") or message["response"]
                 return [
                     {k: row[k] for k in ("value", "displayName", "resolvedModel") if k in row}
                     for row in answer.get("models", [])
                 ] or None
-    except OSError:
-        pass
+    except (OSError, KeyError, TypeError, AttributeError):
+        pass  # An answer of another shape is no answer: never "off canon".
     finally:
         timer.cancel()
         proc.kill()
@@ -163,20 +175,41 @@ def canon_settings(settings):
     return dict(settings, env=env, modelPicker=CANON_PICKER)
 
 
+def read_settings(path):
+    try:
+        with open(path, encoding="utf-8-sig") as f:
+            settings = json.load(f)
+    except (OSError, ValueError) as exc:
+        raise NotMeasured("%s unreadable (%s)" % (os.path.basename(path), type(exc).__name__))
+    if not isinstance(settings, dict) or not isinstance(settings.get("env", {}), dict):
+        raise NotMeasured("%s is not a settings object" % os.path.basename(path))
+    return settings
+
+
 def apply_canon(path, now=None):
     """Write the canon; return the backup's path, or None when already there."""
-    with open(path, encoding="utf-8-sig") as f:
-        current = json.load(f)
+    current = read_settings(path)
     settings = canon_settings(current)
     if settings == current:
         return None
     stamp = (now or dt.datetime.now()).strftime("%Y%m%d-%H%M%S")
     backup = "%s.bak-%s" % (path, stamp)
-    shutil.copy2(path, backup)
-    # Serialized before the file is opened: a failure here must not truncate it.
-    text = json.dumps(settings, ensure_ascii=False, indent=2) + "\n"
-    with open(path, "w", encoding="utf-8", newline="\n") as f:
-        f.write(text)
+    target = os.path.realpath(path)
+    fresh = target + ".new"
+    # Written beside the file, then swapped in: a full disk must never leave a seat
+    # with an empty settings.json, that is without the proxy's address.
+    try:
+        shutil.copy2(path, backup)
+        with open(fresh, "w", encoding="utf-8", newline="\n") as f:
+            f.write(json.dumps(settings, ensure_ascii=False, indent=2) + "\n")
+            f.flush()
+            os.fsync(f.fileno())
+        shutil.copymode(target, fresh)
+        os.replace(fresh, target)
+    except OSError as exc:
+        if os.path.exists(fresh):
+            os.remove(fresh)
+        raise NotMeasured("%s left as it was: %s" % (os.path.basename(path), exc.strerror or exc))
     return backup
 
 
@@ -185,11 +218,7 @@ def machine_name():
 
 
 def read_env(path):
-    try:
-        with open(path, encoding="utf-8-sig") as f:
-            env = json.load(f).get("env", {})
-    except (OSError, ValueError, AttributeError):
-        return {}
+    env = read_settings(path).get("env", {})
     return {key: env[key] for key in ENV_KEYS if key in env}
 
 
@@ -223,16 +252,24 @@ def main():
     if args.publish and not args.shared:
         ap.error("--publish needs --shared or ROOSYNC_SHARED_PATH")
 
+    try:
+        return measure(args)
+    except NotMeasured as exc:
+        print("NOT MEASURED: %s" % exc)
+        return 2
+
+
+def measure(args):
     if args.apply:
         backup = apply_canon(args.settings)
         print("settings.json: %s" % ("written, backup %s" % os.path.basename(backup)
                                      if backup else "already on canon"))
+    env = read_env(args.settings)
     exe = find_claude()
     rows = ask_rows(exe) if exe else None
     if not rows:
         print("NOT MEASURED: %s" % ("no answer from Claude Code" if exe else "Claude Code not found"))
         return 2
-    env = read_env(args.settings)
     problems = row_problems(rows) + env_problems(env)
     for row in rows:
         print("  %-14s %-24s -> %s" % (row.get("value"), row.get("displayName"),
@@ -240,7 +277,10 @@ def main():
     for key in ENV_KEYS:
         print("  env.%s = %s" % (key, env.get(key, "(absent)")))
     if args.publish:
-        print("published: %s" % publish(args.shared, args.machine, exe, rows, problems, env))
+        try:
+            print("published: %s" % publish(args.shared, args.machine, exe, rows, problems, env))
+        except OSError as exc:
+            print("published: no (%s)" % exc)
     for problem in problems:
         print("OFF CANON: %s" % problem)
     print("verdict: %s" % ("off canon" if problems else "on canon"))
