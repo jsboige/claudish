@@ -37,13 +37,13 @@ def judge(sessions, handovers=None, live=()):
     return tool.judge(sessions, {OLD: HANDED} if handovers is None else handovers, list(live), NOW, 5)
 
 
-def test_a_handed_over_lane_is_ready(_root):
+def test_a_handed_over_lane_is_ready():
     reasons, old = judge([session()])
     assert reasons == [], reasons
     assert old[0] == OLD
 
 
-def test_each_reason_refuses(_root):
+def test_each_reason_refuses():
     cases = {
         "still holds cron": judge([session(crons=[("c1", None)])]),
         "posted a [HANDOVER]": judge([session()], handovers={OLD: None}),
@@ -56,13 +56,13 @@ def test_each_reason_refuses(_root):
         assert len(reasons) == 1 and words in reasons[0], (words, reasons)
 
 
-def test_a_newer_session_of_the_lane_refuses(_root):
+def test_a_newer_session_of_the_lane_refuses():
     newer = session("bbbbbbbb-0000-0000-0000-000000000000", human="2026-12-30T14:20:00Z")
     reasons, _old = judge([session(), newer])
     assert any("bbbbbbbb" in r for r in reasons), reasons
 
 
-def test_a_silent_cron_and_a_stopped_session_do_not_refuse(_root):
+def test_a_silent_cron_and_a_stopped_session_do_not_refuse():
     reasons, _old = judge([session(crons=[("c1", "2026-12-29T00:00:00Z")])],
                           live=[{"id": "b1", "name": "n", "state": "stopped"}])
     assert reasons == [], reasons
@@ -76,9 +76,9 @@ def post(content, action="append", tags=None, at=HANDED):
         {"type": "tool_use", "name": "mcp__roo-state-manager__roosync_dashboard", "input": given}]}})
 
 
-def test_only_a_post_that_opens_with_the_tag_is_a_handover(root):
+def test_only_a_post_that_opens_with_the_tag_is_a_handover(tmp_path):
     def read(*lines):
-        path = root / "t.jsonl"
+        path = tmp_path / "t.jsonl"
         path.write_text("\n".join(lines), encoding="utf-8")
         return tool.handover_at(path)
     assert read(post("[HANDOVER] lane rendue")) == HANDED
@@ -88,7 +88,7 @@ def test_only_a_post_that_opens_with_the_tag_is_a_handover(root):
     assert read(post("[HANDOVER]", action="read")) is None
 
 
-def test_the_environment_of_the_caller_is_dropped(_root):
+def test_the_environment_of_the_caller_is_dropped():
     kept = tool.clean_env({"CLAUDECODE": "1", "CLAUDE_CODE_CHILD_SESSION": "1", "ANTHROPIC_BASE_URL": "x",
                            "VSCODE_PID": "1", "MCP_TIMEOUT": "1", "PATH": "p", "USERPROFILE": "u"})
     assert kept == {"PATH": "p", "USERPROFILE": "u"}, kept
@@ -126,13 +126,13 @@ def answers(start=(0, "backgrounded \u00b7 1234abcd \u00b7 n\n", "")):
     return lambda args: (0, "[]", "") if args[0] == "agents" else start
 
 
-def test_a_dry_run_starts_nothing(root):
-    code, out, started, _clone = with_lane(root, [session()], answers())
+def test_a_dry_run_starts_nothing(tmp_path):
+    code, out, started, _clone = with_lane(tmp_path, [session()], answers())
     assert code == 0 and "READY" in out and started == [], out
 
 
-def test_apply_starts_one_named_session_in_the_trusted_folder(root):
-    code, out, started, clone = with_lane(root, [session()], answers(), argv=["--apply", "--model", "opus[1m]"])
+def test_apply_starts_one_named_session_in_the_trusted_folder(tmp_path):
+    code, out, started, clone = with_lane(tmp_path, [session()], answers(), argv=["--apply", "--model", "opus[1m]"])
     assert code == 0 and "id=1234abcd" in out, out
     (args, cwd), = started
     assert args[args.index("-n") + 1].startswith("m:w - relancee ")
@@ -141,20 +141,20 @@ def test_apply_starts_one_named_session_in_the_trusted_folder(root):
     assert "stranger" in out and "SECRET-VALUE" not in out
 
 
-def test_apply_on_a_refused_lane_starts_nothing(root):
-    code, out, started, _clone = with_lane(root, [session(crons=[("c1", None)])], answers(), argv=["--apply"])
+def test_apply_on_a_refused_lane_starts_nothing(tmp_path):
+    code, out, started, _clone = with_lane(tmp_path, [session(crons=[("c1", None)])], answers(), argv=["--apply"])
     assert code == 1 and "REFUSED" in out and started == [], out
 
 
-def test_the_two_consents_stay_with_the_user(root):
-    code, out, started, _clone = with_lane(root, [session()], answers(), trusted=False, argv=["--apply"])
+def test_the_two_consents_stay_with_the_user(tmp_path):
+    code, out, started, _clone = with_lane(tmp_path, [session()], answers(), trusted=False, argv=["--apply"])
     assert code == 1 and "not trusted" in out and started == [], out
     code, out, _started, _clone = with_lane(
-        root, [session()], answers((1, "", "requires accepting the disclaimer first")), argv=["--apply"])
+        tmp_path, [session()], answers((1, "", "requires accepting the disclaimer first")), argv=["--apply"])
     assert code == 1 and "--dangerously-skip-permissions" in out, out
 
 
-def test_giving_back_does_not_cut_a_turn(_root):
+def test_giving_back_does_not_cut_a_turn():
     stops = []
 
     def fake(args, cwd=None, timeout=90):
@@ -181,7 +181,7 @@ def main():
     for pin in PINS:
         root = pathlib.Path(tempfile.mkdtemp(prefix="lane-relaunch-"))
         try:
-            pin(root)
+            pin(root) if pin.__code__.co_argcount else pin()
             print("ok   " + pin.__name__)
         except Exception as exc:  # report every pin
             failed += 1
