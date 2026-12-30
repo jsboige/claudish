@@ -131,9 +131,13 @@ def with_lane(root, sessions, client, trusted=True, argv=()):
     def fake(args, cwd=None, timeout=90):
         calls.append((args, cwd))
         return client(args)
+
+    def report(workspace, hours):
+        print("read back %g h" % hours)
+        return {"workspace": "lane", "sessions": sessions}
     saved = tool.HOME, tool.run_client, tool.seat_report
     tool.HOME, tool.run_client = root, fake
-    tool.seat_report = lambda workspace, hours: {"workspace": "lane", "sessions": sessions}
+    tool.seat_report = report
     out = io.StringIO()
     try:
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
@@ -150,6 +154,12 @@ def answers(start=(0, "backgrounded \u00b7 1234abcd \u00b7 n\n", "")):
 def test_a_dry_run_starts_nothing(tmp_path):
     code, out, started, _clone = with_lane(tmp_path, [session()], answers())
     assert code == 0 and "READY" in out and started == [], out
+
+
+def test_the_default_window_reaches_past_a_weekend(tmp_path):
+    # A lane that handed over on Friday evening is still found on Monday.
+    code, out, _started, _clone = with_lane(tmp_path, [], answers())
+    assert code == 1 and "read back 96 h" in out and "in the last 96 h: nothing handed over" in out, out
 
 
 def test_apply_starts_one_named_session_in_the_trusted_folder(tmp_path):
