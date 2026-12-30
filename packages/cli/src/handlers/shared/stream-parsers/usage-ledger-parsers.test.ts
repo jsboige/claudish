@@ -50,6 +50,7 @@ import { setRelayModeSnapshot } from "../relay-mode-snapshot.js";
 import { __resetCaptureDirMemo } from "../response-capture.js";
 import { createAnthropicPassthroughStream } from "./anthropic-sse.js";
 import { createGeminiSseStream } from "./gemini-sse.js";
+import { messageStartUsage } from "./message-start-usage.js";
 import { createOllamaJsonlStream } from "./ollama-jsonl.js";
 import { createResponsesStreamHandler } from "./openai-responses-sse.js";
 import { createStreamingResponseHandler } from "./openai-sse.js";
@@ -660,6 +661,12 @@ describe("#2103 — a cancelled answer's line says its size is unknown", () => {
     return lines[0];
   }
 
+  /**
+   * The seed the gemini and ollama pins hand their parser: a number no provider
+   * frame states in those tests, so a line carrying it can only be the seed.
+   */
+  const SEED_INPUT = 4321;
+
   const OPENAI_NO_USAGE = `data: ${JSON.stringify({
     id: "chatcmpl-x",
     object: "chat.completion.chunk",
@@ -738,6 +745,64 @@ describe("#2103 — a cancelled answer's line says its size is unknown", () => {
     const line = await cancelledLine(reqN);
     expect(line).toMatchObject({
       parser: "responses",
+      in: null,
+      cache_read: null,
+      cache_create: null,
+    });
+  });
+
+  // The two lanes whose seed declaration no test read (review of #2124, 30/12):
+  // removing `{ seed: true }` from gemini-sse or from ollama-jsonl left every
+  // test green. One pin per parser, so each declaration has ITS reader.
+  test("gemini-sse: the lane's own seed → unknown, never the seed's number", async () => {
+    // Text chunks with NO usageMetadata and no finishReason: the provider's
+    // measurement never arrives before the client leaves.
+    const GEMINI_NO_USAGE =
+      `data: ${JSON.stringify({
+        candidates: [{ content: { role: "model", parts: [{ text: "bon" }] } }],
+      })}\n\n` +
+      `data: ${JSON.stringify({
+        candidates: [{ content: { role: "model", parts: [{ text: "jour" }] } }],
+      })}\n\n`;
+    // Control that can fail: the seed this lane sends DOES carry a number. A
+    // line that repeated it would price the session's past as fresh input.
+    expect(messageStartUsage(SEED_INPUT).input_tokens).toBe(SEED_INPUT);
+
+    const { reqN, ctx } = ingest();
+    const res = createGeminiSseStream(ctx, openSseResponse(GEMINI_NO_USAGE), {
+      modelName: "gemini-2.0-flash",
+      priorInputTokens: SEED_INPUT,
+    });
+    await abort(res);
+    closeRequest(reqN, res);
+    const line = await cancelledLine(reqN);
+    expect(line).toMatchObject({
+      parser: "gemini",
+      status: "client_cancel",
+      in: null,
+      cache_read: null,
+      cache_create: null,
+    });
+  });
+
+  test("ollama-jsonl: the lane's own seed → unknown, never the seed's number", async () => {
+    // A content line whose `done` never comes: the counters ride `done: true`.
+    const OLLAMA_NO_USAGE =
+      `${JSON.stringify({ model: "llama3.2", message: { role: "assistant", content: "bon" }, done: false })}\n` +
+      `${JSON.stringify({ model: "llama3.2", message: { role: "assistant", content: "jour" }, done: false })}\n`;
+    expect(messageStartUsage(SEED_INPUT).input_tokens).toBe(SEED_INPUT);
+
+    const { reqN, ctx } = ingest();
+    const res = createOllamaJsonlStream(ctx, openSseResponse(OLLAMA_NO_USAGE), {
+      modelName: "llama3.2",
+      priorInputTokens: SEED_INPUT,
+    });
+    await abort(res);
+    closeRequest(reqN, res);
+    const line = await cancelledLine(reqN);
+    expect(line).toMatchObject({
+      parser: "ollama",
+      status: "client_cancel",
       in: null,
       cache_read: null,
       cache_create: null,
