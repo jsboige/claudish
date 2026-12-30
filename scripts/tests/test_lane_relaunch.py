@@ -34,7 +34,7 @@ def session(sid=OLD, crons=(), human="2026-12-30T13:00:00Z", wrote="2026-12-30T1
 
 
 def judge(sessions, handovers=None, live=()):
-    return tool.judge(sessions, {OLD: HANDED} if handovers is None else handovers, list(live), NOW, 5)
+    return tool.judge(sessions, {OLD: (HANDED, None)} if handovers is None else handovers, list(live), NOW, 5, 96)
 
 
 def test_a_handed_over_lane_is_ready():
@@ -46,11 +46,12 @@ def test_a_handed_over_lane_is_ready():
 def test_each_reason_refuses():
     cases = {
         "still holds cron": judge([session(crons=[("c1", None)])]),
-        "posted a [HANDOVER]": judge([session()], handovers={OLD: None}),
+        "no [HANDOVER] posted from this folder in the last 96 h": judge([session()], handovers={OLD: (None, None)}),
+        "posted again at 30/12 14:03Z": judge([session()], handovers={OLD: (HANDED, "2026-12-30T14:03:00Z")}),
         "after the handover": judge([session(human="2026-12-30T14:30:00Z")]),
         "wrote": judge([session(wrote="2026-12-30T14:58:00Z")]),
         "already runs": judge([session()], live=[{"id": "b1", "name": "n", "state": "working"}]),
-        "nothing handed over": judge([]),
+        "in the last 96 h: nothing handed over": judge([]),
     }
     for words, (reasons, _old) in cases.items():
         assert len(reasons) == 1 and words in reasons[0], (words, reasons)
@@ -81,11 +82,31 @@ def test_only_a_post_that_opens_with_the_tag_is_a_handover(tmp_path):
         path = tmp_path / "t.jsonl"
         path.write_text("\n".join(lines), encoding="utf-8")
         return tool.handover_at(path)
-    assert read(post("[HANDOVER] lane rendue")) == HANDED
-    assert read(post("**[HANDOVER]** lane rendue")) == HANDED
-    assert read(post("fin", tags=["HANDOVER"])) == HANDED
-    assert read(post("[INFO] no [HANDOVER] seen yet")) is None
-    assert read(post("[HANDOVER]", action="read")) is None
+    assert read(post("[HANDOVER] lane rendue")) == (HANDED, None)
+    assert read(post("**[HANDOVER]** lane rendue")) == (HANDED, None)
+    assert read(post("fin", tags=["HANDOVER"])) == (HANDED, None)
+    assert read(post("[INFO] no [HANDOVER] seen yet")) == (None, None)
+    assert read(post("[HANDOVER]", action="read")) == (None, None)
+
+
+def test_a_post_after_the_handover_is_seen(tmp_path):
+    def read(*lines):
+        path = tmp_path / "t.jsonl"
+        path.write_text("\n".join(lines), encoding="utf-8")
+        return tool.handover_at(path)
+    before, later = "2026-12-30T13:00:00Z", "2026-12-30T14:03:00Z"
+    assert read(post("[DONE] fin", at=before), post("[HANDOVER] x")) == (HANDED, None)
+    assert read(post("[HANDOVER] x"), post("[INFO] encore un mot", at=later)) == (HANDED, later)
+    assert read(post("[HANDOVER] x"), post("lecture", action="read", at=later)) == (HANDED, None)
+    # It handed over again: the last handover counts, not the posts before it.
+    assert read(post("[HANDOVER] x", at=before), post("[INFO] y"), post("[HANDOVER] z", at=later)) == (later, None)
+
+
+def test_the_prompt_arms_by_itself():
+    # /reprise refuses to arm on a peer's /reprise: the order must be in the prompt.
+    prompt = tool.PROMPT.format(lane="m:w", old="aaaaaaaa", when="30/12 14:00Z", name="n")
+    assert "CronCreate" in prompt and "[REPRISE]" in prompt and "[BLOCKED]" in prompt
+    assert "comme si le user" not in prompt and "n'a pas tape /reprise" in prompt
 
 
 def test_the_environment_of_the_caller_is_dropped():

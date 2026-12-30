@@ -109,7 +109,9 @@ python scripts/lane-relaunch.py --list                  # the background session
 python scripts/lane-relaunch.py --give-back <id>        # stop one, so the VS Code history can open it
 ```
 
-**It relaunches a lane that handed over, nothing else**: a post that opens with `[HANDOVER]`, no user message after it, no firing cron left in the folder, no write for five minutes, no background session already there. A lane that died without a handover stays the user's call (global rule: no automatic resume of a doubtful lane).
+**It relaunches a lane that handed over, nothing else**: a post that opens with `[HANDOVER]`, no user message and no other dashboard post after it, no firing cron left in the folder, no write for five minutes, no background session already there. A lane that died without a handover stays the user's call (global rule: no automatic resume of a doubtful lane).
+
+**Started is not back.** A lane without a cron never fires again, and `/reprise` §0 does not let a session arm on a `/reprise` that comes from a peer. So the first prompt gives the order to arm, itself, under the user's mandate, and never pretends that the user typed the command. The lane is back when its `[REPRISE]` post is read with the id of its cron, not when the tool prints `STARTED`.
 
 **The user takes it back from the history.** The session carries the lane's name and the date. While it runs, the client refuses to open it (« That session is running in the background »), so a lane is never split in two; `--give-back` stops it, then the history opens the same session with its conversation and its cron. It refuses to cut a turn in progress unless `--now` is given.
 
@@ -117,7 +119,7 @@ Measured on 30/12 on `myia-po-2025`, client 2.1.358, with a test session: the cr
 
 **It stays in the lane's folder, on purpose.** By default the client refuses that a background session writes in the shared checkout, and its first `Write` sends it into a worktree of its own. Measured on 30/12 with a real launch: the transcript moved to that worktree's history folder and the session opened an empty memory, so the lane was no longer where the user or `seat-takeover.py` looks for it. The tool passes `worktree.bgIsolation: none`, the setting the refusal itself names, to the one session it starts; the same launch then wrote in place and its transcript stayed. No settings file is changed, so every other background session keeps the guard. That guard protects against two sessions in one checkout: here the first has handed over, which the tool checks.
 
-Two consents belong to the user, and the tool only prints the gesture: trusting the folder, and accepting once per machine that an unwatched session acts without asking (`claude --dangerously-skip-permissions`, in a terminal; the client may first ask which of the project's own MCP servers to enable, a choice the relaunch does not depend on). MCP servers a project declares in its own `.mcp.json` are not loaded unless the user's `~/.claude.json` declares them too; the tool names those it leaves out, and a lane that needs one is better restarted by the user.
+Two consents belong to the user, and the tool only prints the gesture: trusting the folder, and accepting once per machine that an unwatched session acts without asking (`claude --dangerously-skip-permissions`, in a terminal; the client may first ask which of the project's own MCP servers to enable, a choice the relaunch does not depend on). MCP servers a project declares in its own `.mcp.json` are not loaded unless the user's `~/.claude.json` declares them too; the tool names those it leaves out, and a lane that needs one is better restarted by the user. The tool also drops the caller's `ANTHROPIC_*` variables: the seat's route to the proxy must live in `~/.claude/settings.json`, as it does on this fleet, not only in the environment.
 
 ## Reaching a lane fast: the channel ladder
 

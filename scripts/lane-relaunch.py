@@ -39,8 +39,8 @@ the same id, with its whole conversation and its armed cron.
 WHAT IT REFUSES
 ---------------
 Without `--apply` nothing starts. With it, the lane must have handed over: a
-dashboard post that opens with `[HANDOVER]`, no message typed by the user
-after it, no session of the folder still holding a firing cron, no write for
+dashboard post that opens with `[HANDOVER]`, no message typed by the user and
+no other dashboard post after it, no session of the folder still holding a firing cron, no write for
 `--quiet` minutes, no background session already in that folder. A lane that
 died without a handover is refused too: that one is the user's call.
 
@@ -50,6 +50,15 @@ without asking (`claude --dangerously-skip-permissions`, typed once in a
 terminal of the machine). The tool prints the gesture and stops. The MCP
 servers a project declares in its own `.mcp.json` need such an approval as
 well: they are left out, and named.
+
+STARTED IS NOT ARMED
+--------------------
+A lane without a cron never fires again. The first prompt therefore gives the
+order to arm it, itself: `/reprise` §0 does not let a session arm on a
+`/reprise` that comes from a peer, so the prompt names the mandate and never
+pretends that the user typed the command. The proof is the new session's
+`[REPRISE]` post, which carries the cron's id: until it is read, the lane is
+started, not back.
 
 Exit codes: 0 = done, or the dry run found nothing against it; 1 = refused,
 the reasons are printed; 2 = an input could not be read or the client failed.
@@ -80,14 +89,20 @@ INHERITED = re.compile(r"^(CLAUDE|ANTHROPIC_|VSCODE_|ELECTRON_|MCP_|AI_AGENT)", 
 # Given to the one session started here, never written in a settings file.
 IN_PLACE = '{"worktree": {"bgIsolation": "none"}}'
 PROMPT = (
-    "Relance de la lane {lane} par le siege du hub claudish, sur mandat du user du 30/12/2026. "
+    "Relance de la lane {lane} par le siege du hub claudish, sur mandat du user du 30/12/2026 "
     "(« tu as relance une nouvelle session par derriere [...] que je puisse bien repasser tes nouvelles "
     "sessions en foreground a partir de l'historique »). "
-    "La session precedente {old} a rendu la main a {when} et n'a plus de cron. Tu es le siege de "
-    "cette lane : execute la commande /reprise comme si le user l'avait tapee (texte : "
-    "~/.claude/commands/reprise.md) - arme le cron de la lane, poste [REPRISE] session=<id8> en "
-    "disant que tu es une session d'arriere-plan nommee « {name} », puis finis ce que la passation "
-    "laisse. Le user peut rouvrir cette session depuis son historique a tout moment."
+    "La session precedente {old} a rendu la main a {when} et n'a plus de cron. Tu es la session "
+    "titulaire de cette lane, pas un WAKE ni un worker : le user n'a pas tape /reprise, c'est ce "
+    "mandat qui te dit d'armer. Dans l'ordre : "
+    "1) lis la passation (memory/handover-*.md de ce dossier et le dernier [HANDOVER] de la lane) ; "
+    "2) CronList ; si le cron de la lane manque, CronCreate avec l'expression et le prompt exacts de "
+    "la passation, puis CronList de preuve ; expression ou prompt introuvable : poste [BLOCKED] et "
+    "dis lequel, n'en invente pas ; "
+    "3) poste [REPRISE] session=<id8> avec l'id du cron et son prochain tir, en disant que tu es une "
+    "session d'arriere-plan nommee « {name} » ; "
+    "4) suis les sections 2 a 5 de ~/.claude/commands/reprise.md et finis ce que la passation laisse. "
+    "Le user peut rouvrir cette session depuis son historique a tout moment."
 )
 
 
@@ -167,14 +182,15 @@ def seat_report(workspace, hours):
 
 
 def handover_at(transcript):
-    """When this session last posted a dashboard message that OPENS with [HANDOVER].
+    """(when this session last posted a message that OPENS with [HANDOVER], when it posted
+    another one after that).
 
-    A message that merely cites the tag (« no [HANDOVER] seen yet ») is not one.
+    A message that merely cites the tag (« no [HANDOVER] seen yet ») is not a handover.
     """
-    last = None
+    last = after = None
     with open(transcript, encoding="utf-8", errors="replace") as handle:
         for raw in handle:
-            if "HANDOVER" not in raw or DASHBOARD_TOOL not in raw:
+            if DASHBOARD_TOOL not in raw:
                 continue
             try:
                 record = json.loads(raw)
@@ -189,16 +205,19 @@ def handover_at(transcript):
                 if given.get("action") != "append":
                     continue
                 opens = re.match(r"[\s*#]*\[HANDOVER\]", str(given.get("content") or ""))
+                at = record.get("timestamp")
                 if opens or "HANDOVER" in (given.get("tags") or []):
-                    last = record.get("timestamp") or last
-    return last
+                    last, after = at or last, None
+                elif last:
+                    after = at or after
+    return last, after
 
 
 def parse_ts(value):
     return datetime.fromisoformat(value.replace("Z", "+00:00")) if value else None
 
 
-def judge(sessions, handovers, live, now, quiet_minutes):
+def judge(sessions, handovers, live, now, quiet_minutes, hours):
     """(reasons against a relaunch, the session that handed over)."""
     reasons = []
     for row in live:
@@ -206,15 +225,20 @@ def judge(sessions, handovers, live, now, quiet_minutes):
             reasons.append("a background session already runs in this folder: %s « %s »"
                            % (row.get("id"), row.get("name")))
     if not sessions:
-        return reasons + ["no session of this folder in the window: nothing handed over"], None
+        return reasons + ["no session of this folder in the last %g h: nothing handed over" % hours], None
     for session in sessions:
         firing = [cron["id"] for cron in session["crons"] if not cron.get("silent_since")]
         if firing:
             reasons.append("session %s still holds cron %s" % (session["short"], ", ".join(firing)))
-    done = [(parse_ts(at), sid) for sid, at in handovers.items() if at]
+    done = [(parse_ts(at), sid, after) for sid, (at, after) in handovers.items() if at]
     if not done:
-        return reasons + ["no session of this folder posted a [HANDOVER]"], None
-    when, old = max(done)
+        return reasons + ["no [HANDOVER] posted from this folder in the last %g h (--hours reads further back)"
+                          % hours], None
+    when, old, after = max(done, key=lambda item: item[0])
+    if after:
+        # The handover is the last thing a lane writes: a later post means it went on.
+        reasons.append("session %s posted again at %s, after its handover"
+                       % (old[:8], parse_ts(after).strftime("%d/%m %H:%MZ")))
     for session in sessions:
         human = parse_ts(session.get("last_human"))
         if human and human > when:
@@ -237,7 +261,7 @@ def relaunch(args):
     handovers = {s["session"]: handover_at(transcripts[s["session"]])
                  for s in report["sessions"] if s["session"] in transcripts}
     live = [row for row in background_sessions() if norm(row.get("cwd") or "") == norm(args.workspace)]
-    reasons, old = judge(report["sessions"], handovers, live, now, args.quiet)
+    reasons, old = judge(report["sessions"], handovers, live, now, args.quiet, args.hours)
     if folder is None:
         reasons.append("the folder is not trusted by the client: run `claude` in it once and accept")
     left_out = [name for name in project_servers(args.workspace) if name not in servers]
@@ -267,6 +291,7 @@ def relaunch(args):
             return 1
         raise Refused("the client did not start the session (exit %s): %s" % (code, (err or out).strip()[:300]))
     print("STARTED %s « %s » id=%s" % (args.lane, name, started.group(1)))
+    print("not back yet: read its [REPRISE] post, which must carry the id of its cron")
     print("to open it in VS Code: --give-back %s, then the history" % started.group(1))
     return 0
 
@@ -301,7 +326,7 @@ def main(argv=None):
     parser.add_argument("--lane", help="machine:workspace, used in the session's name")
     parser.add_argument("--workspace", help="the lane's clone")
     parser.add_argument("--model", help="the lane's model; default: the client's settings")
-    parser.add_argument("--hours", type=float, default=48.0, help="how far back a session is read")
+    parser.add_argument("--hours", type=float, default=96.0, help="how far back a session is read")
     parser.add_argument("--quiet", type=float, default=5.0, help="minutes without a write before a relaunch")
     parser.add_argument("--apply", action="store_true", help="start the session (default: dry run)")
     parser.add_argument("--list", action="store_true", help="the background sessions of this machine")
