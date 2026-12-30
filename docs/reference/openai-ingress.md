@@ -332,6 +332,12 @@ Route-level pins: `proxy-server-openai-notice.test.ts` (header present, content 
 when nothing is armed) and `proxy-server-notice-header-channel.test.ts` (#1875, `/v1/messages`
 opt-in).
 
+A request carrying `x-claudish-no-failover: 1` is never substituted on this route either (#1839): its
+nominal answers, or the request is refused — a walled nominal is refused locally as a 429 whose OpenAI
+`error.message` is the labeled `[No-failover refusal]` text, with no `x-claudish-failover-notice`. Detail:
+`docs/reference/budget-failover.md` §Port to `replatform/v15` — a request can renounce every
+substitution; pin: `proxy-server-no-failover-route.test.ts` (N8, N14).
+
 ## Relay behavior
 
 `relay.ts` is **path-aware**: a sidecar forwards to the SAME route the client hit, so an OpenAI

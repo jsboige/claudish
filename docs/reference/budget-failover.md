@@ -1921,3 +1921,27 @@ gets a default) O1 red; o2 (non-last probe dropped) O3 and O6 red; o3
 o5 (`stepIndex === -1` dropped at both sites) O7 red; o6 (min dropped) O8
 red; o7 (token dropped, armed flag alone) O9, O10, O11, O12 red; o8 (token
 weakened to `reason === "busy"`) O12 red.
+
+## Port to `replatform/v15` — a request can renounce every substitution (#1839; #641)
+
+Main's #1842 (`ecca54a5e`, 2026-12-21) ported to this base, plus the walk-hold guard main's #2085 (`8b77d2e16`) added afterwards. The contract is main's, unchanged: a request carrying `x-claudish-no-failover: 1` is served by its nominal or refused — never by a cascade step, never by the fleet nominal standing in for a #1490 override — and writes no state for it (no arm, no step mark, no dwell pin, no notice record). A walled nominal is refused on the spot: HTTP 429, a labeled body (`[No-failover refusal]`), `x-claudish-no-failover-refusal: wall`, no upstream call. The header is read by exact value, has **no env var** (the #1239 contract), is copied by a relay to the hub unchanged and never reaches a provider. NOT renounced: the transport ladder and the nominal's own overload patience (a plain 529 — except the #1477 concurrency-refusal patience, short-circuited, the nominal's 1302 coming back at once), `FallbackHandler`, the `CLAUDISH_NO_ANTHROPIC` backstop and the native vision fallback. Measured motive (hub, 2026-12-21): of ten strict-judge calls on `gc@glm-5.4`, nine were answered by a substitute the client discarded (~354k output tokens).
+
+Countable lines, one per opted-out request that was refused by its own nominal: `[Failover] WALK <role> skipped — no-failover request (x-claudish-no-failover: 1; HTTP <status> on nominal <model>) (#1839)` — the one-shot walk stood down; `[Failover] NO-FAILOVER <role> [<bucket>] — nominal <model> walled; refused locally (HTTP 429), no upstream call (#1839)` — a local refusal; `[Failover] NO-FAILOVER <role> [<bucket>] — nominal <model> answered HTTP <status>; returned as-is, no arm, no mark (#1839)` — a quota-class refusal of the nominal, returned untouched.
+
+What this base changes — each pinned in `proxy-server-no-failover-route.test.ts`:
+
+| # | Difference | What holds it |
+|---|---|---|
+| 1 | **No entry resolution.** Main threads the suppression into three entry resolutions (count_tokens, both serving routes) and into the handler swap; this base has none — the routes call the cascade loop directly, the loop resolves ONCE per attempt, and count_tokens resolves once with no cascade. Main's mutants m5, m8, m9 and m10 have no object here. | m2 ⇒ N5, N14 |
+| 2 | **A terminal upstream 429 reaches the loop as a 400 envelope** (`isTerminalError` → `wrapAnthropicError(400, …, upstream_status)`, `composed-handler.ts`); main keeps the 429. The loop still reads it as quota-class through its wording (`isQuotaExhaustion`'s 400 branch), so the quota-path guard has the same work: returned untouched, nothing armed. | m4 ⇒ N4 |
+| 3 | **count_tokens never consults the cascade here**, so no count writes a dwell pin, header or not (N9's assertions are main's; its comment is this base's). | N9 |
+| 4 | **The walk hold (#2075) is on this base**: a held step is a substitution too — an opted-out request never reads the hold. | m12 ⇒ H11 (`proxy-server-walk-hold-route.test.ts`) |
+| 5 | **An override this host cannot route** (a pin this port adds). Main's review called the `&& !noFailover` on `servingFleetNominal` defensive, since a walled override is refused just above — but `mnPhase === "fleet"` also arises for an UNROUTABLE override (#1490), where no refusal has fired. An opted-out request then gets the routing failure of its own nominal (HTTP 400 on this base) and nothing else is called; without the clause the fleet nominal stands in. | m13 ⇒ N15 |
+
+On this base the native lane forwards an ALLOWLIST and excludes every `x-claudish-*` name on top of it (`requestHeadersToForward`, `handlers/shared/anthropic-forward.ts`), so the header never reaches api.anthropic.com by construction; a composed lane sweeps the prefix through `stripProxyOwnHeaders` (`handlers/shared/native-credential-guard.ts`, #282). Pinned in `native-passthrough-strip.test.ts` and by `noUpstreamSawTheHeader()` in the route file.
+
+**Mutation bench (2026-12-30 16:06–16:09Z, seat `myia-po-2026`, bun 1.3.14, base `f712b2d5c`)** — exact-once replacements, restore verified by SHA-256 after each; CONTROL and POST-CONTROL 36 pass / 0 fail over the two pin files. 15 run, 14 killed: m1 ⇒ N1, N7, N8, H11; m2 ⇒ N5, N14; m3 ⇒ N3, N6, N8, N12; m4 ⇒ N4; m6 ⇒ N7; m7a ⇒ N5; m7b ⇒ N14; m11 ⇒ N10; m12 ⇒ H11; m13 ⇒ N15; m15 ⇒ N5, N14; h1 (refusal status 402 — main's m13) ⇒ N3, N6, N8, N12, N13; h2 (refusal wording quota-class — main's m14) ⇒ N3, N8, N12, N13; h3 (the wire name) ⇒ N3, N13, H11. **m16 (`ownBucket = bucket`) survives**, as on main: it differs only where a `role@machine` arm and a #1490 override coexist — the corner main's review left unpinned, left so here.
+
+Known here: when the override cannot be routed, the `[Nominal] SKIP machine override … — the fleet nominal serves, announced (#1490)` line is still written for an opted-out request, although no fleet nominal serves it afterwards (the answer is the routing failure). The same line stands at the same site on main; the wording is not changed by this port.
+
+Helper: `handlers/shared/no-failover.ts`. The full narrative is main's paragraph in this file (`ecca54a5e`).

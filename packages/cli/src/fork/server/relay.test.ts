@@ -612,6 +612,25 @@ describe("forwardToUpstream — failover hysteresis (FAIL path)", () => {
     expect(seen!.get("x-claudish-machine")).toBe("myia-po-2026"); // positive control: the copy works
   });
 
+  it("the failover opt-out crosses the relay untouched — a sidecar's judge request reaches the hub opted out (#1839)", async () => {
+    let seen: Headers | null = null;
+    fetchImpl = async (_input: any, init?: any) => {
+      seen = new Headers(init?.headers);
+      return new Response(OVERLOAD_529_BODY, { status: 529, headers: UPSTREAM_502_HEADERS });
+    };
+    const r = await forwardToUpstream(
+      mockForwardContext({ "x-claudish-no-failover": "1", "x-claudish-machine": "myia-po-2026" }),
+      { model: "m", stream: false },
+      deadState()
+    );
+    expect(r).not.toBeNull();
+    expect(seen).not.toBeNull();
+    // The hub keys on this exact value: the relay adds nothing, drops nothing,
+    // renames nothing (the #1839 stop condition — no relay change was needed).
+    expect(seen!.get("x-claudish-no-failover")).toBe("1");
+    expect(seen!.get("x-claudish-machine")).toBe("myia-po-2026"); // positive control: the copy works
+  });
+
   // ── #317 pin 6: the session budget ceiling's 429 crosses the relay intact ───
   // The hub's per-session output-token ceiling answers locally with a labeled
   // 429 + retry-after = the real remaining window. A 429 is not a 5xx: it must
