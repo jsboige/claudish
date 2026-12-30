@@ -1906,9 +1906,13 @@ Describe 'the collector bounds itself and says where it is (#1247)' {
             #                    takes ~4 s to exit (#1796: a tick whose window
             #                    read COMPLETED and whose budget is then spent
             #                    before the tail-path slice read)
-            #   #2005: the two SLOW exits are ANCHORED, not slept - they call
-            #   fe_hold.ps1, which releases at a fixed point of the COLLECTOR's
-            #   own clock (the tick's start line + 4.2 s). A `ping -n 5` costs
+            #   tail_hold.flag   #2005: the same slow probe, ANCHORED and not
+            #   slept - it calls fe_hold.ps1, which releases at a fixed point of
+            #   the COLLECTOR's own clock (the tick's start line + 4.2 s). For
+            #   the #1796 pin ONLY: a tick that makes TWO slow calls (#1816)
+            #   keeps the plain sleep, because the second call would start
+            #   after the one release point and hold nothing (CI 30/12: tick
+            #   7.3 s where the pin needs more than 7.5). A `ping -n 5` costs
             #   4 s of wall clock PLUS the whole spawn chain of the shim
             #   (cmd.exe + ping.exe): on a loaded seat that chain stretches
             #   past a second, and the #1796 pin's knife edge (the probe must
@@ -1987,14 +1991,16 @@ if "%3"=="--timestamps" goto :whole
 if exist "%FE_SHIM_DIR%\argv.txt" >>"%FE_SHIM_DIR%\argv.txt" echo %*
 if exist "%FE_SHIM_DIR%\since_out.txt" type "%FE_SHIM_DIR%\since_out.txt"
 if exist "%FE_SHIM_DIR%\since_hang.flag" ping -n 9 127.0.0.1 >nul 2>&1
-if exist "%FE_SHIM_DIR%\since_slow.flag" powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%FE_SHIM_DIR%\fe_hold.ps1" docker-logs-since
+if exist "%FE_SHIM_DIR%\since_slow.flag" ping -n 5 127.0.0.1 >nul 2>&1
 exit /b 0
 :tail
 if "%5"=="--until" goto :cross
 if "%5"=="--since" goto :slice
 if not "%4"=="1" goto :depth
 :: #1796: a --tail 1 probe that answers, then takes ~4 s to exit
-if exist "%FE_SHIM_DIR%\tail_slow.flag" powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%FE_SHIM_DIR%\fe_hold.ps1" docker-logs-tail
+if exist "%FE_SHIM_DIR%\tail_slow.flag" ping -n 5 127.0.0.1 >nul 2>&1
+:: #2005: the same probe, ANCHORED on the collector's clock (#1796 pin only)
+if exist "%FE_SHIM_DIR%\tail_hold.flag" powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%FE_SHIM_DIR%\fe_hold.ps1"
 if exist "%FE_SHIM_DIR%\tail_err.txt" type "%FE_SHIM_DIR%\tail_err.txt" 1>&2
 if exist "%FE_SHIM_DIR%\tail_out.txt" type "%FE_SHIM_DIR%\tail_out.txt"
 if not exist "%FE_SHIM_DIR%\tail_exit.txt" exit /b 0
@@ -2155,7 +2161,7 @@ exit /b 0
             # CRLF or cmd.exe's `goto :label` fails (measured in the drain suite).
             $shim = $shim -replace "`r?`n", "`r`n"
             [System.IO.File]::WriteAllText((Join-Path $script:FeShimDir 'docker.cmd'), $shim, (New-Object System.Text.ASCIIEncoding))
-            # #2005 - the ANCHORED hold. The shim's slow exits call this
+            # #2005 - the ANCHORED hold. The #1796 pin's slow probe calls this
             # helper instead of sleeping: it releases at a fixed point of the
             # COLLECTOR's own clock - the tick's start line + 4.2 s - so what
             # the collector measures is the HOLD and not this seat's
@@ -3119,7 +3125,7 @@ Write-Output ('io={0} ps={1}' -f [FeIoDescendant]::Io(), $PSVersionTable.PSVersi
         # The slice stayed at 30 min - the decision only shrank after a
         # KILLED read - and the next tick re-read the same window forever.
         # The shim replays the shape: the window read answers at once, the
-        # `--tail 1` probe takes ~4 s (tail_slow.flag) and eats the 6 s
+        # `--tail 1` probe takes ~4 s (tail_hold.flag) and eats the 6 s
         # budget, so the tail-path slice read is the call skipped for budget.
         # #2005: that ~4 s is ANCHORED on the collector's own clock
         # (fe_hold.ps1), so the tick's elapsed lands in the band this shape
@@ -3130,7 +3136,7 @@ Write-Output ('io={0} ps={1}' -f [FeIoDescendant]::Io(), $PSVersionTable.PSVersi
         It '#1796: a tick whose budget ran out BEFORE the tail-path slice read HALVES the next slice (read OK, slice 30 -> 15) - the hub livelock' {
             $null = Initialize-FeSlowReadFixture -SliceMinutes 30
             Remove-Item -LiteralPath (Join-Path $script:FeShimDir 'since_slow.flag') -Force
-            [System.IO.File]::WriteAllText((Join-Path $script:FeShimDir 'tail_slow.flag'), 'x')
+            [System.IO.File]::WriteAllText((Join-Path $script:FeShimDir 'tail_hold.flag'), 'x')
 
             $run = Start-FeCollector -Tag '1796-budget-halve' -BudgetSec 6 -DockerTimeoutSec 20
             $run.Process.WaitForExit(60000) | Should -Be $true
