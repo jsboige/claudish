@@ -742,4 +742,4 @@ pwsh -File scripts/register-lane-board-task.ps1 -WhatIf -Script D:\dev\claudish\
 
 Add `-Python <path>` on a seat whose interpreter is elsewhere, and `--shared <dir>` when `ROOSYNC_SHARED_PATH` is not a user variable. A new model version is one edit of `CANON_PICKER`: every seat writes it on the first daily run after its checkout moves. The coordinator reads the result each cycle; "never measured" or "report stale" names the seat to relaunch.
 
-A window already open keeps its list until it is reopened.
+The check starts a fresh Claude Code. Whether a window already open refreshes its list was not measured: reopen it if the old row is still there.
