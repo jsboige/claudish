@@ -1,8 +1,14 @@
 import { describe, expect, test } from "bun:test";
+import { declaredWire } from "../../../providers/declared-wire.js";
+import {
+  shapeRequestFromWire,
+  wireChoicesFromClaudeRequest,
+} from "../../../providers/wire-request.js";
 import {
   CLIENT_OPENAI_TOOLS,
   clientToolStrict,
   convertOpenAIRequestToAnthropic,
+  openAIIngressDefaultMaxTokens,
   readClientTools,
 } from "./openai-request-to-anthropic.js";
 
@@ -14,7 +20,7 @@ describe("convertOpenAIRequestToAnthropic", () => {
     });
     expect(out.model).toBe("glm-5.2");
     expect(out.stream).toBeUndefined();
-    expect(out.max_tokens).toBe(4096); // Anthropic requires it; OpenAI doesn't send it
+    expect(out.max_tokens).toBe(16_384); // Anthropic requires it; OpenAI doesn't send it
   });
 
   test("preserves stream:true", () => {
@@ -292,7 +298,51 @@ describe("convertOpenAIRequestToAnthropic", () => {
     expect(() => convertOpenAIRequestToAnthropic(undefined)).not.toThrow();
     const out = convertOpenAIRequestToAnthropic({});
     expect(out.messages).toEqual([]);
-    expect(out.max_tokens).toBe(4096);
+    expect(out.max_tokens).toBe(16_384);
+  });
+});
+
+describe("#2069 — ingress output default", () => {
+  const base = { model: "m", messages: [{ role: "user", content: "hi" }] };
+
+  test("valid knob values and invalid values", () => {
+    for (const raw of [undefined, "", "0", "-1", "1.5", "NaN", "9007199254740992"]) {
+      expect(openAIIngressDefaultMaxTokens({ CLAUDISH_OPENAI_INGRESS_MAX_TOKENS: raw })).toBe(
+        16_384
+      );
+    }
+    expect(openAIIngressDefaultMaxTokens({ CLAUDISH_OPENAI_INGRESS_MAX_TOKENS: " 4096 " })).toBe(
+      4096
+    );
+  });
+
+  test("v15 wire keeps the inserted placeholder even with a smaller catalog ceiling", () => {
+    const request = convertOpenAIRequestToAnthropic(base);
+    const body: Record<string, unknown> = {};
+    shapeRequestFromWire(body, declaredWire("chat-completions", undefined), {
+      ...wireChoicesFromClaudeRequest(request),
+      catalogMaxOutputTokens: 8192,
+    });
+    expect(body.max_tokens).toBe(16_384);
+  });
+
+  test("client limits and both spellings survive; default is read per request", () => {
+    const saved = process.env.CLAUDISH_OPENAI_INGRESS_MAX_TOKENS;
+    try {
+      process.env.CLAUDISH_OPENAI_INGRESS_MAX_TOKENS = "4096";
+      expect(convertOpenAIRequestToAnthropic(base).max_tokens).toBe(4096);
+      for (const cap of [1, 1500, 16384, 64000]) {
+        expect(convertOpenAIRequestToAnthropic({ ...base, max_tokens: cap }).max_tokens).toBe(cap);
+        expect(
+          convertOpenAIRequestToAnthropic({ ...base, max_completion_tokens: cap }).max_tokens
+        ).toBe(cap);
+      }
+      process.env.CLAUDISH_OPENAI_INGRESS_MAX_TOKENS = "";
+      expect(convertOpenAIRequestToAnthropic(base).max_tokens).toBe(16_384);
+    } finally {
+      if (saved === undefined) delete process.env.CLAUDISH_OPENAI_INGRESS_MAX_TOKENS;
+      else process.env.CLAUDISH_OPENAI_INGRESS_MAX_TOKENS = saved;
+    }
   });
 });
 
@@ -338,13 +388,13 @@ describe("#435 — request-side thinking controls reach the Anthropic `thinking`
     }
   });
 
-  test("a defaulted max_tokens rises to fit the effort budget — our 4096 placeholder must not invert 'high' into 'minimal'", () => {
+  test("a defaulted max_tokens rises to fit the effort budget without inverting 'high'", () => {
     const out = convertOpenAIRequestToAnthropic({ ...base, reasoning_effort: "high" });
     expect(out.thinking).toEqual({ type: "enabled", budget_tokens: 32000 });
     expect(out.max_tokens).toBe(32001); // budget < max_tokens holds on every wire
     // A small effort still inside the placeholder leaves it untouched.
     const small = convertOpenAIRequestToAnthropic({ ...base, reasoning_effort: "minimal" });
-    expect(small.max_tokens).toBe(4096);
+    expect(small.max_tokens).toBe(16_384);
   });
 
   test("enable_thinking:true + reasoning_effort — the effort sizes the budget", () => {

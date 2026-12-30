@@ -228,11 +228,13 @@ import {
   CLIENT_OPENAI_TOOLS,
   CLIENT_RESPONSE_FORMAT_CONTEXT_KEY,
   CLIENT_TOOLS_CONTEXT_KEY,
+  INGRESS_DEFAULT_LIMIT_CONTEXT_KEY,
   responseFormatNotSentLine,
 } from "./shared/format/openai-request-to-anthropic.js";
 import { removeProviderRefusedText } from "./shared/format/provider-refused-text.js";
 import { aliasToolsForProvider } from "./shared/format/tool-name-alias.js";
 import { toolReferencesAsText } from "./shared/format/tool-reference-text.js";
+import { boundIngressDefault } from "./shared/ingress-default-limit.js";
 import { isLivenessProbe } from "./shared/liveness-probe.js";
 // #575 (#431 row 7a): the engine's per-prompt image cap — a request-SHAPE
 // incapacity classified from the 400 body and answered as a `media` step-skip.
@@ -2467,6 +2469,18 @@ export class ComposedHandler implements ModelHandler {
     // sets no key.
     const clientTools = (c as { get?: (key: string) => unknown })?.get?.(CLIENT_TOOLS_CONTEXT_KEY);
     if (clientTools !== undefined) claudeRequest[CLIENT_OPENAI_TOOLS] = clientTools;
+
+    // Only the ingress placeholder may be bounded here; a client limit is untouched.
+    // Compare with the original value so a successful raw hook can replace it.
+    const ingressDefault = (c as { get?: (key: string) => unknown })?.get?.(
+      INGRESS_DEFAULT_LIMIT_CONTEXT_KEY
+    );
+    if (typeof ingressDefault === "number" && claudeRequest.max_tokens === ingressDefault) {
+      const window =
+        getStatedContextLimit(this.provider.displayName, this.targetModel) ??
+        getDeclaredContextLimit(this.provider.name);
+      boundIngressDefault(claudeRequest, this.options.connection?.maxOutputTokens, window);
+    }
 
     // 4. Build request payload
     let requestPayload = adapter.buildPayload(claudeRequest, messages, tools);

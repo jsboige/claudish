@@ -24,7 +24,25 @@ changing `base_url` alone.
 | `tool_choice` | mapped |
 | `enable_thinking` / `chat_template_kwargs.enable_thinking` / `reasoning_effort` | `thinking` object — see #435 below |
 | `response_format` | *(no Anthropic field)* — carried to a custom OpenAI-wire endpoint, see #1993 below |
-| *(absent)* `max_tokens` | defaulted — Anthropic requires it, OpenAI does not |
+| *(absent)* `max_tokens` | defaulted to 16 384 (#2069); `CLAUDISH_OPENAI_INGRESS_MAX_TOKENS` overrides it |
+
+### Absent output cap on v15 (#2069)
+
+When neither OpenAI limit field is numeric, the converter inserts 16 384; a positive whole
+number in `CLAUDISH_OPENAI_INGRESS_MAX_TOKENS` replaces that default per request. Invalid or
+empty values fall back to 16 384. Either client-supplied numeric field still takes precedence.
+This is a ceiling, not a reservation. The compose environment must include the knob at container
+creation; changing a compose value requires a recreate.
+
+On the composed path, the ingress marks its placeholder in request context. After request hooks,
+the handler bounds that placeholder by a known catalog output ceiling and by the remaining room
+in a stated or declared context window, when available. As on main, a remaining-window bound
+below `min(requested, 4096)` is not applied: the refusal/recovery path remains responsible.
+If a hook has changed the placeholder, the bound is not applied. The request's own numeric limit
+is never treated as a placeholder. This is narrower than main's #431/#441 clamps, which also
+bound client-supplied limits; the native path is not bounded by this handler. Unknown limits and
+the below-floor band can still be refused by an upstream; set the knob to 4096 to restore the
+previous default.
 
 ## Request-side thinking controls (#435)
 
@@ -48,8 +66,8 @@ map onto the house `thinking` object — the seam every dialect already consults
   o1/o3 round trip (`reasoning_effort` in, budget back out) is stable.
 - **Budget legality**: an enabled block always carries `budget_tokens ≥ 1024` (native Anthropic
   floor) and `< max_tokens` (Qwen requirement). Against a **client-sent** `max_tokens` the budget
-  clamps into it; against **our 4096 placeholder** it instead *raises* the placeholder to
-  `budget + 1` — clamping "high" (32000) to 4095 would invert the ask to "minimal" downstream.
+  clamps into it; against **our placeholder** (16 384 by default) it instead *raises* it to
+  `budget + 1` when necessary — clamping "high" (32000) would invert the ask downstream.
   No room for a legal block (tiny `max_tokens`) → the mapping is skipped; dialect policy decides.
 
 **Downstream fates** (dialect `prepareRequest`): GLM openai wire forwards `{type:"disabled"}`
