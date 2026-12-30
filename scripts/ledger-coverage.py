@@ -27,6 +27,21 @@ The ledger speaks only from its FIRST line: before it, a missing line is not a
 symptom, it is a ledger that did not exist yet. Those captures are counted
 apart (`outside_ledger`), never in the verdict.
 
+AN EMPTY READING IS NOT AN ALL-CLEAR
+
+Nothing to complain about and nothing to read are not the same thing. An empty
+reading says `not measured` and exits 2; it never says the criterion is met:
+
+  ledger_empty         the ledger holds NO line while request captures are
+                       named in the corpus. The tool cannot tell an unwritten
+                       ledger from a covered one. WITHOUT `--since` the window
+                       is empty (it starts at the ledger's first line), so this
+                       is the verdict. WITH `--since` the window is the one
+                       asked for: there, every capture in it IS missing its
+                       line, and the verdict is `criterion NOT met` (exit 3).
+  no_capture_to_judge  the window holds no capture to judge (`in window` -
+                       `in flight` = 0): nothing was read, so nothing is met.
+
 THE REASONS (a missing capture is NAMED, never just counted)
 
   lost_closed_response  the response of that life exists and CLOSED
@@ -58,9 +73,10 @@ USAGE
   python -I scripts/ledger-coverage.py --capture-dir D:/claudish-captures
   python -I scripts/ledger-coverage.py --capture-dir /captures --json out.json
 
-Exit codes: 0 = criterion met (no capture without a line), 3 = at least one
-capture without a line, 2 = a blind spot (the verdict is not "all clear"),
-1 = a bad argument or an unreadable input.
+Exit codes: 0 = criterion met (at least one capture was judged, and no capture
+is without a line), 3 = at least one capture without a line, 2 = NOT MEASURED
+(a blind spot, an empty ledger, or no capture to judge in the window), 1 = a
+bad argument or an unreadable input. An empty reading is 2, never 0.
 """
 
 import argparse
@@ -408,6 +424,20 @@ def measure(capture_dir, ledger_dir, since=None, until=None, grace_s=DEFAULT_GRA
     blind["ledger_malformed"] = ledger_counts.get("malformed", 0)
     blind["ledger_file_unreadable"] = ledger_counts.get("file_unreadable", 0)
     blind["capture_dir_unreadable"] = capture_counts.get("dir_unreadable", 0)
+
+    # An EMPTY reading is NOT an all-clear. Two cases, each named, because
+    # "nothing to complain about" and "nothing to read" are not the same
+    # thing:
+    #   ledger_empty         the ledger holds NO line while the corpus holds
+    #                        request captures: the tool cannot tell an
+    #                        unwritten ledger from a covered one.
+    #   no_capture_to_judge  the window holds nothing to judge (every capture
+    #                        is still in flight): there is no capture to read.
+    ledger_empty = (ledger_first is None
+                    and capture_counts.get("requests_named", 0) > 0)
+    judgeable = counts["captures_in_window"] - counts["in_flight"]
+    no_capture_to_judge = (judgeable == 0)
+    blind["ledger_empty"] = 1 if ledger_empty else 0
     blind_total = sum(blind.values())
 
     accounted = (counts["with_line"] + missing_total + counts["in_flight"]
@@ -415,7 +445,13 @@ def measure(capture_dir, ledger_dir, since=None, until=None, grace_s=DEFAULT_GRA
     accounting_ok = accounted == counts["captures_in_window"]
 
     if missing_total > 0:
+        # A named missing line outranks every empty reading: with --since
+        # given over an empty ledger, every capture IS missing its line.
         verdict = "criterion NOT met"
+    elif ledger_empty:
+        verdict = "not measured (the ledger is empty)"
+    elif no_capture_to_judge:
+        verdict = "not measured (no capture to judge)"
     elif blind_total > 0:
         verdict = "not measured (a blind spot)"
     else:
@@ -433,6 +469,7 @@ def measure(capture_dir, ledger_dir, since=None, until=None, grace_s=DEFAULT_GRA
         },
         "captures": {
             "in_window": counts["captures_in_window"],
+            "judgeable": judgeable,
             "outside_ledger": counts["captures_outside_ledger"],
             "named": capture_counts.get("requests_named", 0),
             "with_line": counts["with_line"],
@@ -452,6 +489,8 @@ def measure(capture_dir, ledger_dir, since=None, until=None, grace_s=DEFAULT_GRA
         "missing": missing_total,
         "missing_by_reason": {r: counts[r] for r in REASONS},
         "in_flight": counts["in_flight"],
+        "ledger_empty": ledger_empty,
+        "no_capture_to_judge": no_capture_to_judge,
         "missing_samples": missing_samples,
         "blind_spots": dict(blind),
         "blind_total": blind_total,
@@ -495,6 +534,11 @@ def print_report(rep):
     for s in rep["missing_samples"]:
         err.write("    %s %s %s -- %s: %s\n"
                   % (s["capture"], s["ts"], s["reason"], s["req_n"], s["detail"]))
+    if rep["ledger_empty"]:
+        err.write("  BLIND SPOT ledger_empty: the ledger holds NO line while %d "
+                  "request capture(s) are named\n" % c["named"])
+    if rep["no_capture_to_judge"]:
+        err.write("  NOT MEASURED: no capture to judge in the window\n")
     err.write("  VERDICT: %s\n" % rep["verdict"])
 
 
@@ -542,7 +586,8 @@ def main(argv=None):
         return 2
     if rep["missing"] > 0:
         return 3
-    if rep["blind_total"] > 0:
+    # an empty reading is exit 2, never 0: "nothing to judge" is not "met"
+    if rep["ledger_empty"] or rep["no_capture_to_judge"] or rep["blind_total"] > 0:
         return 2
     return 0
 

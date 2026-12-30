@@ -365,16 +365,22 @@ capture.
 | the window | from the OLDEST line of the ledger. Before it a missing line is not a symptom, it is a ledger that did not exist yet: those captures are counted apart (`outside_ledger`), never in the verdict |
 | the reasons | `lost_closed_response` — the response of that life exists and CLOSED (`extra.closed`): the attempt finished, so a line was owed. **This is the #2052 symptom.** `no_response` — no response of that life: the attempt never reached a stream parser, so no line was owed (section 9). `response_not_closed` — the response exists but did not close: the stream was abandoned. `unknown` — the response's `extra` cannot be read: the reason is NOT guessed |
 | in flight | a capture younger than `--grace` (900 s) may still get its line: counted apart, never in the verdict |
-| the exit code | 0 = criterion met, 3 = at least one capture without a line, 2 = a blind spot (the verdict is not "all clear"), 1 = a bad input |
+| the exit code | 0 = criterion met — at least one capture was judged and none is without a line; 3 = at least one capture without a line; 2 = **NOT MEASURED** (a blind spot, an empty ledger, or no capture to judge in the window); 1 = a bad input. **An empty reading is 2, never 0** |
+| an empty reading | Two cases, each named. `ledger_empty` — the ledger holds NO line while request captures are named in the corpus: the tool cannot tell an unwritten ledger from a covered one. WITHOUT `--since` the window starts at the ledger's first line, so it is empty and the verdict is `not measured (the ledger is empty)`. WITH `--since` the window asked for is judged: there every capture in it IS missing its line, so the verdict is `criterion NOT met` (exit 3). `no_capture_to_judge` — the window holds no capture to judge (`in window` − `in flight` = 0): nothing was read, so nothing is met |
 
 Measured on the seat `myia-po-2027` (29/12, before the fix was deployed on
 it): **24 captures without a line out of 63** — 17 of them with a CLOSED
 response (the attempt finished, the line was lost) and 7 with no response of
 their life. The same seat, after the recreate onto `6755325dc` (17:15:12Z),
-wrote no capture at all — the relay stayed NOMINAL (62 consecutive
-`role=relay-nominal` samples in `mode-transitions.log`) — so the post-fix
-window is empty and the criterion can only be read at the first AUTONOMOUS
-passage.
+stayed NOMINAL for a day (222 consecutive `role=relay-nominal` samples in
+`mode-transitions.log`) and took its **first AUTONOMOUS passage on
+30/12 01:31:02Z**. The post-fix window is therefore no longer empty: read on
+2026-12-30T11:49Z over `2026-12-29T17:15:12Z → 2026-12-30T11:49:09Z` it
+returns **0 captures without a line** — 25 request captures in the window, 27
+ledger lines, 25 of them carrying a `final` line, 0 line without a capture,
+the accounting sums back. The 27 lines carry `relay` = 15 `local` + 12
+`autonomous`: both branches of the fix are exercised, and one seat admitted a
+`local` request and an `autonomous` one in the SAME second (10:20:51Z).
 
 What the instrument cannot see: a NOMINAL relay forward writes no local
 request capture (the hub holds it); a request refused BEFORE ingestion writes

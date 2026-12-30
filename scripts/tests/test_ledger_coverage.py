@@ -22,6 +22,13 @@ verdict into a claim:
       spot), never a missing line
   P11 the CLI: the exit code is 3 when a capture misses its line, 0 when none
       does, and the JSON document carries the same figure
+  P12 an EMPTY ledger over a corpus of captures is NOT an all-clear: exit 2,
+      the verdict says the ledger is empty, the blind spot is named
+      (`ledger_empty`); with --since the window asked for is judged, and every
+      capture in it is missing (exit 3)
+  P13 a window with NO capture to judge (an empty corpus over a non-empty
+      ledger, or only captures still in flight) is NOT an all-clear: exit 2,
+      the verdict says no capture to judge
 
 Run standalone (no pytest needed):
   python scripts/tests/test_ledger_coverage.py
@@ -338,6 +345,84 @@ def pin_cli():
               "rc=%r" % rc)
 
 
+def read_doc(path):
+    """The JSON reading the CLI wrote."""
+    with open(path, encoding="utf-8") as f:
+        return json.load(f)
+
+
+def run_cli(cap, led, *extra):
+    """(exit code, JSON reading) of one CLI call."""
+    out = os.path.join(os.path.dirname(cap), "reading.json")
+    rc = lc.main(["--capture-dir", cap, "--ledger-dir", led, "--json", out]
+                 + list(extra))
+    return rc, read_doc(out)
+
+
+def pin_ledger_empty():
+    """P12: an empty ledger over captures is not an all-clear."""
+    inst = "88888888-2222-4222-8222-222222222222"
+    with tempfile.TemporaryDirectory() as tmp:
+        cap, led = build(tmp)
+        write_req(cap, 1, 1200, "2026-12-28T09:30:00.000Z", inst)
+        write_resp(cap, 1, 1200, "2026-12-28T09:30:05.000Z", inst)
+        rc, doc = run_cli(cap, led)
+        check("P12 an empty ledger over captures exits 2, never 0", rc == 2,
+              "rc=%r" % rc)
+        check("P12 the verdict says not measured, the ledger is empty",
+              doc["verdict"] == "not measured (the ledger is empty)",
+              doc["verdict"])
+        check("P12 the blind spot is named ledger_empty",
+              doc["blind_spots"].get("ledger_empty") == 1
+              and doc["ledger"]["lines_read"] == 0,
+              json.dumps(doc["blind_spots"]))
+        # WITH --since: the window asked for is judged, and there every
+        # capture IS missing its line.
+        rc, doc = run_cli(cap, led, "--since", "2026-12-28T00:00:00Z")
+        check("P12 with --since over an empty ledger every capture is missing: exit 3",
+              rc == 3 and doc["missing"] == 1, "rc=%r missing=%d"
+              % (rc, doc["missing"]))
+        check("P12 its verdict names the missing line",
+              doc["verdict"] == "criterion NOT met", doc["verdict"])
+
+
+def pin_no_capture_to_judge():
+    """P13: a window with no capture to judge is not an all-clear."""
+    inst = "99999999-3333-4333-8333-333333333333"
+    with tempfile.TemporaryDirectory() as tmp:
+        # (a) a non-empty ledger, a corpus with NO request capture
+        cap, led = build(tmp)
+        write_ledger(led, "2026-12-28",
+                     [ledger_line(inst, 1300, "2026-12-28T09:40:00.000Z")])
+        rc, doc = run_cli(cap, led)
+        check("P13a a window with no capture exits 2, never 0", rc == 2,
+              "rc=%r" % rc)
+        check("P13a the verdict says not measured, no capture to judge",
+              doc["verdict"] == "not measured (no capture to judge)",
+              doc["verdict"])
+        # the new keys are read with .get(): absent on an older tool, that is
+        # a FAIL, never a traceback that would hide the pins after it
+        check("P13a the JSON carries the flag and the zero",
+              doc.get("no_capture_to_judge") is True
+              and doc["captures"].get("judgeable") == 0,
+              json.dumps(doc["captures"]))
+    with tempfile.TemporaryDirectory() as tmp:
+        # (b) the only capture of the window is still in flight
+        now = datetime.now(timezone.utc)
+        fresh = (now - timedelta(seconds=30)).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+        cap, led = build(tmp)
+        write_req(cap, 1, 1400, fresh, inst)
+        write_ledger(led, now.strftime("%Y-%m-%d"),
+                     [ledger_line(inst, 1399, fresh)])
+        rc, doc = run_cli(cap, led)
+        check("P13b a window whose only capture is in flight exits 2, never 0",
+              rc == 2 and doc["in_flight"] == 1, "rc=%r in_flight=%d"
+              % (rc, doc["in_flight"]))
+        check("P13b the verdict says not measured, no capture to judge",
+              doc["verdict"] == "not measured (no capture to judge)",
+              doc["verdict"])
+
+
 def main():
     pin_missing_closed_response()
     pin_no_response()
@@ -350,6 +435,8 @@ def main():
     pin_line_without_capture()
     pin_unjoinable()
     pin_cli()
+    pin_ledger_empty()
+    pin_no_capture_to_judge()
     if FAILS:
         print("FAILED: %d pin(s): %s" % (len(FAILS), ", ".join(FAILS)))
         return 1
