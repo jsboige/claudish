@@ -206,6 +206,11 @@ import {
   hasClientCompactInstructions,
   isCondensationRequest,
 } from "./handlers/shared/compaction-note.js";
+// #1695 (v15 port of #1787) — the COUNTS of the config the process actually
+// loaded: `/health` `configShape` (numbers only, never a name or a value) and
+// ONE console line on a start whose loaded config holds no credentialed
+// provider at all. See handlers/shared/config-shape.ts.
+import { configShapeOf, configShapeStartupLine } from "./handlers/shared/config-shape.js";
 // #565 (port-map row 1) — the admission census and the recoverable-turn
 // constructors its refusal answers with. See handlers/shared/context-overflow.ts.
 import {
@@ -1213,6 +1218,22 @@ export async function createProxyServer(
       `[Proxy] customEndpoints load skipped: ${err instanceof Error ? err.message : String(err)}`
     );
   }
+
+  // #1695 — the shape of the config THIS process loaded, counted once here
+  // from the one snapshot above (never a second loadConfig() racing a config
+  // edit). On this base `configSnapshot` is undefined when its read threw: the
+  // module reads that as the empty shape (0/0/0), which is what a boot on the
+  // builtin-only providers actually holds. `/health` publishes the counts; the
+  // line is written ONLY on a start whose loaded config holds no credentialed
+  // provider at all — a normal start writes nothing. It goes through
+  // `logStderr`, this base's startup-diagnostic channel (the `[Failover]
+  // configured=` boot line's), NEVER through `log(line, true)`: that prints to
+  // stdout, and this base's probe-proxy contract parses a spawned proxy's
+  // stdout as one JSON line (test-helpers/routing-contract-child.ts) — a
+  // startup line there fails every routed-hop pin.
+  const configShape = configShapeOf(configSnapshot);
+  const configShapeLine = configShapeStartupLine(configSnapshot);
+  if (configShapeLine) logStderr(configShapeLine);
 
   // Load the hook engine before any handler is built and before the first
   // request, so no request sees a half-loaded registry. Memoised per process.
@@ -5030,6 +5051,12 @@ export async function createProxyServer(
         eventLoopBlockedMs5m: lagWindowed(lagProbeWindows.blockedMs, "blockedSum"),
         eventLoopMaxMs: Math.round(lagMaxCumulative * 10) / 10,
         captureBindWrite: captureBindWriteVerdict(),
+        // #1695 (v15 port of #1787) — the counts of the config the process
+        // loaded at start: {apiKeys, customEndpoints, routingRules}. NUMBERS
+        // ONLY — never a key name, never a value (same fleet-read rule as
+        // captureBindWrite). A startup snapshot, not a re-read: a config edit
+        // reaches it at the next start. Additive; nothing gates on it.
+        configShape,
         // #1209 (2/2), #641 R3a: what the boot probe measured on THIS runtime
         clientGoneDetect: getClientGoneDetection(),
         // #1876 — Anthropic's own gauges as the last native responses reported
