@@ -187,7 +187,13 @@ function vllmContextOverflow400(): Response {
 
 async function postMessage(
   machine?: string,
-  opts: { session?: string; stream?: boolean; path?: string; model?: string } = {}
+  opts: {
+    session?: string;
+    stream?: boolean;
+    path?: string;
+    model?: string;
+    headers?: Record<string, string>;
+  } = {}
 ): Promise<Response> {
   return realFetch(`http://127.0.0.1:${PROXY_PORT}${opts.path ?? "/v1/messages"}`, {
     method: "POST",
@@ -196,6 +202,7 @@ async function postMessage(
       "Content-Type": "application/json",
       "anthropic-version": "2023-06-01",
       ...(machine ? { "X-Claudish-Machine": machine } : {}),
+      ...(opts.headers ?? {}),
     },
     body: JSON.stringify({
       model: opts.model ?? "claude-sonnet-5",
@@ -665,6 +672,34 @@ describe("#1490 — boundaries", () => {
     // The stream banner fires with no wall: it is a substitution all the same.
     const s = await postMessage("m-own", { session: "sess-n10", stream: true });
     expect(await s.text()).toContain("in place of this machine's own nominal ghost-ep@fake-ghost");
+  }, 30_000);
+
+  // #1839 — the opt-out on the same boundary. `&& !noFailover` on
+  // `servingFleetNominal` is the one clause between this request and the fleet
+  // nominal: without it the second attempt (the phase has become `fleet`) is
+  // answered by a model the client renounced. Measured 2026-12-30: RED on the
+  // status assertion when the clause is dropped (HTTP 200, the fleet nominal's
+  // answer).
+  test("N15 (#1839): an override this host cannot route + `x-claudish-no-failover: 1` — the routing refusal stands, never the fleet nominal", async () => {
+    await spin({ CLAUDISH_MACHINE_NOMINAL: "sonnet@m-own=ghost-ep@fake-ghost" });
+    const r = await postMessage("m-own", { headers: { "x-claudish-no-failover": "1" } });
+    expect(r.status).toBe(400);
+    const body = await r.text();
+    expect(body).toContain("could not be routed");
+    expect(body).toContain("ghost-ep@fake-ghost"); // its own nominal, by name
+    expect(body).not.toContain("[No-failover refusal]"); // not a wall: nothing was walled
+    expect(noticeHeader(r)).toBe("");
+    expect(r.headers.get("x-claudish-served-model")).toBeNull();
+    // The fleet nominal is #1490's first substitute: none of it, nor a step.
+    expect(calls.nm).toBe(0);
+    expect(calls.s0).toBe(0);
+    expect(linesWith("ARMED")).toEqual([]);
+
+    // Control: the same request without the header is N10 — the fleet nominal
+    // answers in the override's place.
+    const control = await postMessage("m-own", { session: "sess-n15-control" });
+    expect(control.status).toBe(200);
+    expect(calls.nm).toBe(1);
   }, 30_000);
 
   test("N11: an alias-only explicit pin is never rewritten to the override (#1150b)", async () => {
