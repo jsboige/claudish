@@ -177,10 +177,10 @@ Ce qui entre dans la file : `docs/reference/coordination-program.md`. Contexte e
 ### Phase 4b — Consoles fournisseurs (1 relevé/jour suffit)
 
 `python scripts/plan-quotas.py` : rythme et mur de chaque forfait, Anthropic compris (#1938). Soldes :
-`python scripts/console-tabs.py series` (consoles en **lecture seule**). La passe quotidienne
-(`provider-consoles-reader.py`, valide selon reference.md, puis `console-tabs.py publish`) reste sur ai-01,
-worker depuis le 05/12 : un grain récurrent de sa file. Chiffres d'usage, **dashboard interne seulement** ;
-jamais une URL devinée ni un clic dans les fenêtres du user. URLs, réauthentification : reference.md § Phase 4b.
+`python scripts/console-tabs.py series` (**lecture seule**). La passe quotidienne est à ai-01 ; muette > 48 h,
+la relancer. **MiniMax, à chaque cycle complet** : lire les avis et les resets en réserve (user 30/12), sans
+cliquer. Chiffres d'usage : **dashboard interne seulement** ; jamais une URL devinée ni un clic dans les
+fenêtres du user. URLs, réauthentification : reference.md § Phase 4b.
 
 ### Phase 5 — Questions au user
 

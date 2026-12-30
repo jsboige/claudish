@@ -658,6 +658,8 @@ Le user a connecté et ouvert lui-même, dans le **Playwright Edge** d'ai-01, un
   - aucune navigation ni aucun clic dans une fenêtre que le user a disposée ;
   - réauthentification par « Continuer avec Google » quand la console le propose, sinon demander au user.
 - **Piège** : `ctx.pages` de Playwright ne liste pas les onglets ouverts à la main (7 vus sur 11, le 01/10). En cas de doute, la source de vérité est le fichier de session d'Edge (`read-edge-session-tabs.py`).
+- **MiniMax : la page d'usage porte aussi des resets en réserve et des avis** (user 30/12 : « consulter cette partie là du dashboard qu'on avait négligée »). `plan-quotas.py` ne voit ni les uns ni les autres. À chaque cycle complet : lire sur la page d'usage le bouton « Reset quota » et les avis (changement de modèle, de quota, de clé). Un reset rend d'un coup la fenêtre 5 h, la semaine et le quota vidéo, ne s'annule pas et expire à une date affichée derrière le bouton. **Ouvrir cette liste attend le oui du user (Q-RESETS-MINIMAX) ; utiliser un reset est toujours son geste.** Le bon moment : semaine à 100 %, ou juste avant l'expiration. Le dire au user dès que l'un des deux approche.
+- **La passe d'ai-01 peut s'arrêter sans bruit** : le 30/12, la dernière lecture publiée datait de 7 jours et aucun cycle ne l'avait relevé. `console-tabs.py series` imprime l'âge par fournisseur ; au-delà de 48 h, le demander à myia-ai-01:claudish dans le même cycle.
 - **Les périodes diffèrent d'une console à l'autre** (fenêtre 5 h, semaine, mois civil, « dernier mois ») : ne jamais additionner deux chiffres sans avoir lu leur période sur la page.
 
 ### Phase 5 — Arbitrages au user
