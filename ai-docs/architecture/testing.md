@@ -93,6 +93,12 @@ every file it discovers from it and from `ci-test-times.json`:
   (`composed-handler-accounts-2a-sites`, 19 s; `-reauth`, 21 s; `-rotation`, 18 s), and the
   metered-hop guard (`v14-merge-fixes`). A file inside a slow category is refused there: its
   category's essential list decides it.
+- **On this fork the list also holds the fork's own guard tests**: the relay, the relay seat's
+  local refusal, the overload walk, the nominal queue overflow, the last-step cap, the dwell
+  pin, the two probe ladders, the media skip, the policy refusal, the stream registry, the local
+  queue and the strict runner. `weekly-tests.yml` is not on this fork's default branch, so its
+  schedule never fires and a weekly file has no scheduled run left to catch a dropped guard.
+  `ci-tests.test.ts` refuses a dropped pin.
 - **Any other file** is essential unless `ci-test-times.json` measures it at `heavySeconds`
   (**2 s**) or more. A file the table has not measured is essential. On the timing
   table of 2026-11-19 the rule moves 47 files, 330.8 of the 472.5 measured seconds outside the
