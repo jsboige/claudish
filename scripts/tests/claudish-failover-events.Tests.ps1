@@ -1906,6 +1906,20 @@ Describe 'the collector bounds itself and says where it is (#1247)' {
             #                    takes ~4 s to exit (#1796: a tick whose window
             #                    read COMPLETED and whose budget is then spent
             #                    before the tail-path slice read)
+            #   tail_hold.flag   #2005: the same slow probe, ANCHORED and not
+            #   slept - it calls fe_hold.ps1, which releases at a fixed point of
+            #   the COLLECTOR's own clock (the tick's start line + 4.2 s). For
+            #   the #1796 pin ONLY: a tick that makes TWO slow calls (#1816)
+            #   keeps the plain sleep, because the second call would start
+            #   after the one release point and hold nothing (CI 30/12: tick
+            #   7.3 s where the pin needs more than 7.5). A `ping -n 5` costs
+            #   4 s of wall clock PLUS the whole spawn chain of the shim
+            #   (cmd.exe + ping.exe): on a loaded seat that chain stretches
+            #   past a second, and the #1796 pin's knife edge (the probe must
+            #   answer inside its bound, which shrinks as the tick's elapsed
+            #   grows) breaks - the probe is killed instead, and the pin reads
+            #   the OTHER shape (measured ai-01 30/12: the chain alone was the
+            #   whole margin).
             #   slice_out.txt / slice_err.txt / slice_exit.txt / slice_hang.flag
             #                    the tail-path slice read `--tail K --since S
             #                    --until U` (#1454); slice_argv.txt records it
@@ -1985,6 +1999,8 @@ if "%5"=="--since" goto :slice
 if not "%4"=="1" goto :depth
 :: #1796: a --tail 1 probe that answers, then takes ~4 s to exit
 if exist "%FE_SHIM_DIR%\tail_slow.flag" ping -n 5 127.0.0.1 >nul 2>&1
+:: #2005: the same probe, ANCHORED on the collector's clock (#1796 pin only)
+if exist "%FE_SHIM_DIR%\tail_hold.flag" powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%FE_SHIM_DIR%\fe_hold.ps1"
 if exist "%FE_SHIM_DIR%\tail_err.txt" type "%FE_SHIM_DIR%\tail_err.txt" 1>&2
 if exist "%FE_SHIM_DIR%\tail_out.txt" type "%FE_SHIM_DIR%\tail_out.txt"
 if not exist "%FE_SHIM_DIR%\tail_exit.txt" exit /b 0
@@ -2145,6 +2161,105 @@ exit /b 0
             # CRLF or cmd.exe's `goto :label` fails (measured in the drain suite).
             $shim = $shim -replace "`r?`n", "`r`n"
             [System.IO.File]::WriteAllText((Join-Path $script:FeShimDir 'docker.cmd'), $shim, (New-Object System.Text.ASCIIEncoding))
+            # #2005 - the ANCHORED hold. The #1796 pin's slow probe calls this
+            # helper instead of sleeping: it releases at a fixed point of the
+            # COLLECTOR's own clock - the tick's start line + 4.2 s - so what
+            # the collector measures is the HOLD and not this seat's
+            # process-startup latency. Measured ai-01 30/12: the sleeping
+            # probe is 4.09 s idle with an outlier at 5.55 s - the whole
+            # 0.9 s margin to the probe's 5 s bound - and the outlier alone
+            # turns the #1796 pin into the OTHER shape.
+            #
+            # The anchor is ABSOLUTE, not relative to the probe's own start:
+            # the probe's bound shrinks as the tick's elapsed grows
+            # (TimeoutSec = floor(6 - elapsed)), so a hold measured from the
+            # probe's start answers too late on a slow seat (the collector
+            # reached the probe at 2.2 s -> the bound is 3 s -> the probe is
+            # killed at 5.2 s) and the pin sees the OTHER shape.
+            $script:FeHoldScript = @'
+$ErrorActionPreference = 'SilentlyContinue'
+$shimDir = $env:FE_SHIM_DIR
+# the collector's clock: the tick's start + this many seconds
+$holdSec = 4.2
+# The fallback, when the collector's own start line cannot be read (a jammed
+# seat can hold the redirected stdout in its buffer for seconds): the
+# COLLECTOR's process start + this many seconds. The collector prints its
+# tick 0.4-0.8 s after its process starts (PowerShell's own startup plus the
+# script's prologue, measured on ai-01 30/12), so 4.9 here is the same point
+# as 4.2 from the tick, within 0.4 s.
+$fallbackSec = 4.9
+$started = (Get-Date).ToUniversalTime()
+$anchor = $null
+$outPath = ''
+try { $outPath = [string](Get-Content -LiteralPath (Join-Path $shimDir 'collector_out.txt') -Raw).Trim() } catch { $outPath = '' }
+# the collector's own process start, WITHOUT the CIM walk. Start-Process
+# creates the stdout file AT THE SPAWN, so its birth IS that instant:
+# measured ai-01 30/12, 1.6-5.9 ms before the child's StartTime, idle and
+# under 16 burners alike. The CIM walk that found it the hard way failed
+# twice under 16 burners on the 5.1 seat (measured 30/12): it cost 2.2-2.8
+# s, which is past the probe's own bound - the probe was killed and the pin
+# read the OTHER shape ('tail probe failed') - and in one run it did not
+# find the collector at all ('how=shim-start', the probe's own start). The
+# walk stays below as the last resort.
+$collectorStart = $null
+try { $collectorStart = (Get-Item -LiteralPath $outPath).CreationTimeUtc } catch { $collectorStart = $null }
+if ($null -ne $collectorStart -and ((Get-Date).ToUniversalTime() - $collectorStart).TotalSeconds -gt 60) { $collectorStart = $null }
+if ($null -eq $collectorStart) {
+    # the parent of the shim's cmd.exe
+    try {
+        $me = Get-CimInstance Win32_Process -Filter ('ProcessId={0}' -f $PID)
+        $shimProc = Get-CimInstance Win32_Process -Filter ('ProcessId={0}' -f $me.ParentProcessId)
+        $collectorProc = Get-CimInstance Win32_Process -Filter ('ProcessId={0}' -f $shimProc.ParentProcessId)
+        if ($collectorProc.Name -match '^(powershell|pwsh)') {
+            $collectorStart = (Get-Process -Id $collectorProc.ProcessId).StartTime.ToUniversalTime()
+        }
+    } catch { $collectorStart = $null }
+}
+$candidate = $null
+if ($null -ne $collectorStart) { $candidate = $collectorStart.AddSeconds($fallbackSec) }
+$release = $candidate
+$how = 'collector-start'
+if ($null -ne $candidate) {
+    $deadline = $candidate.AddSeconds(-0.15)
+    while ((Get-Date).ToUniversalTime() -lt $deadline) {
+        $txt = ''
+        if ($outPath -ne '') { $txt = [string](Get-Content -LiteralPath $outPath -Raw -ErrorAction SilentlyContinue) }
+        if ($txt -ne '') {
+            $start = [regex]::Match($txt, '\[failover-events\] start .*at=(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d+)Z')
+            if ($start.Success) {
+                $tick = [datetime]::SpecifyKind([datetime]::ParseExact($start.Groups[1].Value, 'yyyy-MM-ddTHH:mm:ss.fff', [System.Globalization.CultureInfo]::InvariantCulture), [System.DateTimeKind]::Utc)
+                $fromTick = $tick.AddSeconds($holdSec)
+                if ($fromTick -gt (Get-Date).ToUniversalTime()) { $release = $fromTick; $how = 'tick'; $anchor = $tick; break }
+            }
+        }
+        Start-Sleep -Milliseconds 20
+    }
+}
+if ($null -eq $release) {
+    # no collector process found: the probe's own start (the cmd.exe the
+    # collector launched) + the same hold.
+    $how = 'shim-start'
+    $fallback = $null
+    try {
+        $me = Get-CimInstance Win32_Process -Filter ('ProcessId={0}' -f $PID)
+        $fallback = (Get-Process -Id $me.ParentProcessId).StartTime.ToUniversalTime()
+    } catch { $fallback = $null }
+    if ($null -eq $fallback) { $fallback = (Get-Date).ToUniversalTime() }
+    $release = $fallback.AddSeconds($fallbackSec)
+}
+# #2005: what this hold actually did, for the next reader of a failure. The
+# log lands beside the collector's own output, so it survives the test drive.
+try {
+    $logPath = Join-Path (Split-Path -Parent $outPath) 'fe_hold.log'
+    $line = 'hold start={0:o} anchor={1:o} how={2} release={3:o} collector={4:o}' -f $started, $(if ($null -ne $anchor) { $anchor } else { [datetime]::MinValue }), $how, $release, $(if ($null -ne $collectorStart) { $collectorStart } else { [datetime]::MinValue })
+    [System.IO.File]::AppendAllText($logPath, $line + "`r`n", (New-Object System.Text.UTF8Encoding($false)))
+} catch { }
+while ((Get-Date).ToUniversalTime() -lt $release) { Start-Sleep -Milliseconds 20 }
+try {
+    $line = 'hold woke  {0:o} late={1:0.000}' -f (Get-Date).ToUniversalTime(), ((Get-Date).ToUniversalTime() - $release).TotalSeconds
+    [System.IO.File]::AppendAllText($logPath, $line + "`r`n", (New-Object System.Text.UTF8Encoding($false)))
+} catch { }
+'@
             $script:FeOldPath = $env:Path
             $script:FeOldShimDir = $env:FE_SHIM_DIR
             $env:FE_SHIM_DIR = $script:FeShimDir
@@ -2161,6 +2276,9 @@ exit /b 0
                 foreach ($f in @(Get-ChildItem -LiteralPath $script:FeShimDir -File -ErrorAction SilentlyContinue | Where-Object { $_.Name -ne 'docker.cmd' })) {
                     Remove-Item -LiteralPath $f.FullName -Force -ErrorAction SilentlyContinue
                 }
+                # #2005 - the anchored hold is a fixture file too: written
+                # again with the fixture, so a run never meets a stale one.
+                [System.IO.File]::WriteAllText((Join-Path $script:FeShimDir 'fe_hold.ps1'), ($script:FeHoldScript -replace "`r?`n", "`r`n"), (New-Object System.Text.ASCIIEncoding))
             }
 
             function Initialize-FeFixture([string]$Mode) {
@@ -2201,6 +2319,11 @@ exit /b 0
             function Start-FeCollector([string]$Tag, [int]$BudgetSec = 0, [string]$HealthUrl = 'http://127.0.0.1:1/health', [int]$DockerTimeoutSec = 0, [int]$IoPriority = -99, [int]$StateMaxBytes = 0, [string]$TailDepths = '', [int]$ReachFitMaxProbes = -99, [int]$SettleSeconds = -99) {
                 $out = Join-Path $script:FeScratch ('fe-{0}.out.log' -f $Tag)
                 $err = Join-Path $script:FeScratch ('fe-{0}.err.log' -f $Tag)
+                # #2005: the shim's ANCHORED hold reads this path: it releases
+                # on the collector's own clock (its start line's wall clock +
+                # 4.2 s), so the #1796 pin does not depend on how fast this
+                # seat starts a process.
+                [System.IO.File]::WriteAllText((Join-Path $script:FeShimDir 'collector_out.txt'), $out, (New-Object System.Text.UTF8Encoding($false)))
                 [void]$script:FeLaunched.Add($out)
                 [void]$script:FeLaunched.Add($err)
                 # The drain's own shape: powershell.exe -File, hidden window,
@@ -3015,13 +3138,18 @@ Write-Output ('io={0} ps={1}' -f [FeIoDescendant]::Io(), $PSVersionTable.PSVersi
         # The slice stayed at 30 min - the decision only shrank after a
         # KILLED read - and the next tick re-read the same window forever.
         # The shim replays the shape: the window read answers at once, the
-        # `--tail 1` probe takes ~4 s (tail_slow.flag) and eats the 6 s
+        # `--tail 1` probe takes ~4 s (tail_hold.flag) and eats the 6 s
         # budget, so the tail-path slice read is the call skipped for budget.
+        # #2005: that ~4 s is ANCHORED on the collector's own clock
+        # (fe_hold.ps1), so the tick's elapsed lands in the band this shape
+        # needs whatever the seat's speed is: the pin below asserts the band,
+        # so a probe killed at its bound (the OTHER shape, the one po-2028
+        # saw) cannot pass as this one.
 
         It '#1796: a tick whose budget ran out BEFORE the tail-path slice read HALVES the next slice (read OK, slice 30 -> 15) - the hub livelock' {
             $null = Initialize-FeSlowReadFixture -SliceMinutes 30
             Remove-Item -LiteralPath (Join-Path $script:FeShimDir 'since_slow.flag') -Force
-            [System.IO.File]::WriteAllText((Join-Path $script:FeShimDir 'tail_slow.flag'), 'x')
+            [System.IO.File]::WriteAllText((Join-Path $script:FeShimDir 'tail_hold.flag'), 'x')
 
             $run = Start-FeCollector -Tag '1796-budget-halve' -BudgetSec 6 -DockerTimeoutSec 20
             $run.Process.WaitForExit(60000) | Should -Be $true
@@ -3032,6 +3160,22 @@ Write-Output ('io={0} ps={1}' -f [FeIoDescendant]::Io(), $PSVersionTable.PSVersi
             $out | Should -Match 'step docker-logs-tail-slice t=\d+\.\ds depth=100 skipped: budget exhausted'
             $out | Should -Match 'NOT MEASURED'
             $out | Should -Match 'budget-exhausted=True; slice=30m->15m'
+            # #2005: the tick's elapsed at the skipped slice read is inside the
+            # band where THIS shape is the only possible reading: the budget
+            # was spent (> 4 s of a 6 s budget, so the slice read was refused)
+            # and the probe still answered inside its bound (the bound is
+            # floor(6 - elapsed), so a probe that started at 0.5 s is killed
+            # at 5.5 s; the 'killed at its' line above is what says it was
+            # NOT killed). The anchored hold lands it at ~4.3 s, whatever the
+            # seat's speed: it releases on the collector's own clock. The
+            # upper bound is 6 s - the last instant of the budget - and not
+            # 5 s: a jammed seat can wake the hold more than a second late
+            # (measured ai-01 30/12 under 16 CPU burners: the hold woke
+            # 1.15-1.44 s past its release, the answer at 5.1-5.7 s, the
+            # shape still the right one).
+            $sliceT = [double]([regex]::Match($out, 'step docker-logs-tail-slice t=(\d+\.\d+)s').Groups[1].Value)
+            $sliceT | Should -BeGreaterThan 4.0
+            $sliceT | Should -BeLessThan 6.0
             $st = Read-FeState
             # the watermark rule is untouched: a held tick still holds
             $st.WatermarkReason | Should -Be 'held-not-measured'
@@ -3043,6 +3187,72 @@ Write-Output ('io={0} ps={1}' -f [FeIoDescendant]::Io(), $PSVersionTable.PSVersi
             $st.Last.NextSliceMinutes | Should -Be 15
             $st.Last.NextSliceReason | Should -Be 'halved-after-budget-exhausted'
             $st.SliceMinutes | Should -Be 15
+        }
+
+        It '#2005: the #1796 probe is released on the COLLECTOR''s clock - the hold ran, and it anchored on the collector, never on the probe''s own start' {
+            # The #1796 pin above cannot say whether the ANCHOR was used: its
+            # band (4.0 s, 6.0 s) is reached by a fast seat even with the
+            # plain sleep, and the anchor is what makes it hold on a loaded
+            # one. The hold writes its own trace, so the trace says it: the
+            # anchor is the collector's tick line ('how=tick') or the
+            # collector's process start behind it ('how=collector-start') -
+            # and NEVER the probe's own start ('how=shim-start'), which is
+            # the seat's latency all over again. A fixture that went back to
+            # the plain sleep leaves no trace for that tick at all: that
+            # mutant dies here, on every seat.
+            $inv = [System.Globalization.CultureInfo]::InvariantCulture
+            $styles = [System.Globalization.DateTimeStyles]::AdjustToUniversal -bor [System.Globalization.DateTimeStyles]::AssumeUniversal
+            $tickText = [regex]::Match((Read-FeShared (Join-Path $script:FeScratch 'fe-1796-budget-halve.out.log')), '\[failover-events\] start .*at=(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d+)Z').Groups[1].Value
+            $tickText | Should -Not -Be ''
+            $tick = [datetime]::Parse($tickText, $inv, $styles)
+            $holds = @()
+            foreach ($l in ((Read-FeShared (Join-Path $script:FeScratch 'fe_hold.log')) -split "`r?`n")) {
+                if ($l -match '^hold start=(\S+) anchor=(\S+) how=(\S+) release=(\S+) collector=(\S+)') {
+                    $holds += [PSCustomObject]@{
+                        Start = [datetime]::Parse($Matches[1], $inv, $styles)
+                        Anchor = $Matches[2]
+                        How = $Matches[3]
+                        Release = [datetime]::Parse($Matches[4], $inv, $styles)
+                        Collector = $Matches[5]
+                    }
+                }
+            }
+            # the holds that ran inside THAT tick. The window is wide on
+            # purpose: what the hold waits for before it starts is the seat's
+            # own process-startup latency (the shim's cmd.exe + the helper's
+            # powershell.exe), measured 1-3 s here, more on a slow runner - and
+            # this pin is read RIGHT AFTER the #1796 pin, so nothing else can
+            # have written a hold inside that window.
+            $mine = @($holds | Where-Object { $_.Start -ge $tick.AddSeconds(-2) -and $_.Start -le $tick.AddSeconds(30) })
+            $mine.Count | Should -Be 1
+            $h = $mine[0]
+            # the anchor is on the COLLECTOR's clock, never on the probe's own
+            ($h.How -eq 'tick' -or $h.How -eq 'collector-start') | Should -Be $true
+            if ($h.How -eq 'tick') {
+                # the collector's own start line, to the millisecond
+                ([datetime]::Parse($h.Anchor, $inv, $styles)) | Should -Be $tick
+                ($h.Release - $tick).TotalSeconds | Should -BeGreaterThan 4.19
+                ($h.Release - $tick).TotalSeconds | Should -BeLessThan 4.21
+            } else {
+                # the collector's process start, one hold later
+                $coll = [datetime]::Parse($h.Collector, $inv, $styles)
+                ($h.Release - $coll).TotalSeconds | Should -BeGreaterThan 4.89
+                ($h.Release - $coll).TotalSeconds | Should -BeLessThan 4.91
+                # and that this run's collector is the one that printed the tick:
+                # its spawn PRECEDES its tick line, and it is not a stale file.
+                # The lower bound is loose ON PURPOSE. What sits between the
+                # spawn and the tick line is the collector's own startup
+                # (PowerShell's startup plus the script's prologue): measured
+                # 0.44-0.77 s on ai-01 30/12, and SEAT LATENCY is not what
+                # this pin is about - a tight bound would redden this pin on a
+                # slow seat (the CI's 2-vCPU runner) for a reason that is not a
+                # defect. The band the collector MEASURES is the e2e pin's
+                # business (the time of the slice read itself), and the
+                # constant that puts the hold on the collector's clock is
+                # pinned exactly, just above.
+                $coll | Should -BeGreaterThan $tick.AddSeconds(-30)
+                $coll | Should -BeLessThan $tick.AddSeconds(1)
+            }
         }
 
         It '#1796 control: the same held tick with NOTHING running out keeps its slice (a refused probe, no budget spent)' {
@@ -3126,6 +3336,26 @@ Write-Output ('io={0} ps={1}' -f [FeIoDescendant]::Io(), $PSVersionTable.PSVersi
             $st.Last.LogsReadSec | Should -BeGreaterThan 3.5
             $st.Last.ElapsedSec | Should -BeGreaterThan 7.5
             $st.Last.ElapsedSec | Should -BeLessThan 13
+        }
+
+        It '#2005: the #1816 tick pays its TWO holds in plain sleeps - the anchored hold is not spent twice on one tick' {
+            # A tick that makes two slow calls in a row needs two holds: ONE
+            # release point pays one of them (measured 30/12 on the CI seat:
+            # the tick landed at 7.3 s under a 15 s budget, where the pin
+            # needs more than 7.5, and the slice grew instead of holding).
+            # So the #1816 pair keeps the plain sleep, and the ANCHORED hold
+            # is not called at all for that tick - the trace says so: no hold
+            # inside its window.
+            $inv = [System.Globalization.CultureInfo]::InvariantCulture
+            $styles = [System.Globalization.DateTimeStyles]::AdjustToUniversal -bor [System.Globalization.DateTimeStyles]::AssumeUniversal
+            $tickText = [regex]::Match((Read-FeShared (Join-Path $script:FeScratch 'fe-1816-tick-hold.out.log')), '\[failover-events\] start .*at=(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d+)Z').Groups[1].Value
+            $tickText | Should -Not -Be ''
+            $tick = [datetime]::Parse($tickText, $inv, $styles)
+            $starts = @()
+            foreach ($l in ((Read-FeShared (Join-Path $script:FeScratch 'fe_hold.log')) -split "`r?`n")) {
+                if ($l -match '^hold start=(\S+)') { $starts += [datetime]::Parse($Matches[1], $inv, $styles) }
+            }
+            @($starts | Where-Object { $_ -ge $tick.AddSeconds(-2) -and $_ -le $tick.AddSeconds(15) }).Count | Should -Be 0
         }
 
         It '#1816 control: the SAME slow tick under a budget it uses about a quarter of still climbs one rung - the hold is a judgement on the budget, not on the slowness of the calls' {
