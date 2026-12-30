@@ -257,6 +257,8 @@ import {
   nativeCredentialRefusalShape,
   nativeHeaderNamesLogEnabled,
 } from "./handlers/shared/native-credential-guard.js";
+// #1839 — the per-request opt-out of model substitution (`x-claudish-no-failover`).
+import { isNoFailoverRequest, noFailoverRefusalResponse } from "./handlers/shared/no-failover.js";
 import {
   initProxyKeyRotationTracking,
   previousKeyHitsSnapshot,
@@ -2889,6 +2891,15 @@ export async function createProxyServer(
     // mark, no dwell pin): a request that may not spend fleet budget must not
     // shape the fleet's failover.
     const keylessNative = keylessNativeRequest(c, requestedModel);
+    // #1839 — the request opted out of model substitution
+    // (`x-claudish-no-failover: 1`): its nominal serves it or it is refused.
+    // ONE read of the header, used by every resolution of this request exactly
+    // like the keyless mark above. v15 port: this base has no entry
+    // resolution — the routes call this loop directly and count_tokens
+    // resolves once with no cascade — so the loop's resolved-clause below IS
+    // the whole suppression (main threads it to three entry resolutions and
+    // to the handler swap as well).
+    const noFailover = isNoFailoverRequest(c);
     // #1490 — the machine-nominal path of THIS request (undefined for every
     // machine without an override, a request without the header, a pin): the
     // override is that machine's nominal, then the fleet nominal, then the
@@ -3251,6 +3262,9 @@ export async function createProxyServer(
       role &&
       sessionKey &&
       bucket &&
+      // #1839: a held step is a substitution too — an opted-out request never
+      // reads the hold (main's #2085 guard, carried by the port).
+      !noFailover &&
       !keylessNative &&
       !isLivenessProbe(c) &&
       // A session under an ARMED cascade never reads the hold: the cascade
@@ -3351,13 +3365,32 @@ export async function createProxyServer(
         // only with that bucket free, which the phase just established).
         return phase === "nominal" && machineNominalUnroutable ? "fleet" : phase;
       })();
-      const servingFleetNominal = mnPhase === "fleet";
+      // #1839: an opted-out request never takes the fleet nominal in place of
+      // its machine's own (#1490's first substitute is a substitution too).
+      const servingFleetNominal = mnPhase === "fleet" && !noFailover;
+      if (noFailover && role && !override) {
+        // #1839 — the request's own nominal is walled and it renounced the
+        // cascade: refused HERE, labeled, with no upstream call and no state
+        // written (the wall is fleet state another request armed; this one
+        // neither walks past it nor re-probes through it). Its own nominal is
+        // the machine override's bucket when one applies (#1490), else the
+        // request's. Walls only (`armExempt`): under a config arm the nominal
+        // is not measured down, so it is called and answers for itself.
+        const ownBucket = machineNominal ? machineNominal.bucket : bucket;
+        if (ownBucket !== undefined && isFailoverActive(role, ownBucket, true)) {
+          log(
+            `[Failover] NO-FAILOVER ${role} [${ownBucket}] — nominal ${requestedModel} walled; refused locally (HTTP 429), no upstream call (#1839)`,
+            true // forceConsole — operational event, countable marker
+          );
+          return noFailoverRefusalResponse(requestedModel);
+        }
+      }
       const resolved =
         override && rule
           ? { step: rule.steps[override.stepIndex], stepIndex: override.stepIndex }
           : servingFleetNominal
             ? { step: fleetNominalStep(machineNominal!.fleetTarget), stepIndex: -1 }
-            : role && !keylessNative
+            : role && !keylessNative && !noFailover
               ? resolveFailoverTargetForSession(
                   role,
                   sessionKey,
@@ -4058,6 +4091,9 @@ export async function createProxyServer(
             !keylessNative &&
             !(attemptBucket ?? "").startsWith(`${NATIVE_BUCKET}/`),
           async () => {
+            // #1839: an opted-out request never waits for the #1477 patience
+            // either — its nominal's refusal is the answer, returned at once.
+            if (noFailover) return true;
             if (!role || !rule) return false;
             const target = await resolveTransientStep(role, {
               bucketOf: async (t) => concreteStepBucketOfSync(t),
@@ -4318,6 +4354,18 @@ export async function createProxyServer(
           (isOverloadWalkClass(response.status, errBody) || isConcurrencyRefusalWalk(response))
         ) {
           overloadWalked = true;
+          // #1839 — the request carries `x-claudish-no-failover: 1`: its
+          // nominal's own answer is the client's answer. No walk, no step, no
+          // state — the same placement as the walk's other skip guards (client
+          // gone, liveness probe). Checked INSIDE the predicate so a walk that
+          // is otherwise eligible still logs why it stood down.
+          if (noFailover) {
+            log(
+              `[Failover] WALK ${role} skipped — no-failover request (x-claudish-no-failover: 1; HTTP ${response.status} on nominal ${requestedModel}) (#1839)`,
+              true // forceConsole — operational event, countable marker
+            );
+            return response;
+          }
           // #1209 (2/2): the walk is paid recovery work for a client — a
           // `stream:false` client that has already left gets none. The
           // predicate is the request's own signal (`syncClientAbortSignal`);
@@ -4778,6 +4826,20 @@ export async function createProxyServer(
         if (keylessNative) {
           logStderr(
             `[ProxyAuth] keyless native ${requestedModel} [${bucket ?? "-"}] → HTTP ${response.status} surfaced, no arm (client's own credential)`
+          );
+          return response;
+        }
+        // #1839 — the request opted out of substitution: its nominal's refusal
+        // is the answer, returned untouched (status, body, headers — a
+        // retry-after stays readable), and nothing is armed, counted or
+        // marked. Same contract as the keyless branch above: a request that
+        // will never ride the cascade does not shape it. v15 port: on this
+        // base a TERMINAL upstream 429 reaches the loop as the composed
+        // handler's 400 envelope (`isTerminalError`, composed-handler.ts),
+        // quota-class through its wording — returned here as it stands.
+        if (noFailover) {
+          logStderr(
+            `[Failover] NO-FAILOVER ${role} [${attemptBucket ?? "-"}] — nominal ${requestedModel} answered HTTP ${response.status}; returned as-is, no arm, no mark (#1839)`
           );
           return response;
         }
@@ -5714,7 +5776,10 @@ export async function createProxyServer(
         // a failed one.
         const noticed = await applyFailoverNotices(
           response,
-          requestRole,
+          // #1839: an opted-out request was never substituted — nothing to
+          // announce, and the notice builders' per-session notified-state is not
+          // written for it (the role argument is what gates them, #275).
+          isNoFailoverRequest(c) ? null : requestRole,
           sessionKey,
           body.stream === true,
           noticePolicyForIngress(c.req.path, c.req.header(NOTICE_CHANNEL_HEADER)),
@@ -6051,7 +6116,8 @@ export async function createProxyServer(
       let response = withServedModelHeader(cascaded);
       response = await applyFailoverNotices(
         response,
-        openaiRole,
+        // #1839: the same suppression as /v1/messages.
+        isNoFailoverRequest(c) ? null : openaiRole,
         openaiSessionKey,
         wantsStream,
         noticePolicyForIngress(c.req.path, c.req.header(NOTICE_CHANNEL_HEADER)),

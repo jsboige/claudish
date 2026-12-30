@@ -34,8 +34,9 @@
  *          first step, not the held one
  *   H10 8 — announced like a walk: the `[Failover] WALK-HOLD <role>` line and
  *          the notice that names the serving step
- *   H11 9 — excluded: no session, the liveness probe (the #1839 no-failover
- *          opt-out does not exist on v15)
+ *   H11 9 — excluded: no session, the liveness probe, x-claudish-no-failover
+ *          (the #1839 opt-out, landed on v15 by the #1842 port — main's #2085
+ *          guard)
  *   H12 5 — the held step SKIPS this request ⇒ hold dropped, nominal first
  *          (run for both skip shapes this base answers: the #1828 content
  *          refusal, a 200 turn + skip header, and the #575 media cap, a 400
@@ -670,9 +671,9 @@ describe("#2075 — the walk hold: a served session keeps its step while the nom
     expect(text).toContain("while the nominal stays contended");
   }, 30_000);
 
-  // v15 port: the `x-claudish-no-failover` opt-out (#1839) does not exist on
-  // this base — the exclusion list is the one the base carries.
-  test("H11: excluded — no session and the liveness probe never read the hold", async () => {
+  // v15 port of #1828: the exclusion list was the base's own until the #1839
+  // opt-out landed here (the #1842 port) — the third exclusion is back.
+  test("H11: excluded — no session, the liveness probe and x-claudish-no-failover never read the hold", async () => {
     await spin();
     resetWalk();
     process.env.CLAUDISH_FAILOVER_WALK_HOLD_MS = "60000";
@@ -693,6 +694,16 @@ describe("#2075 — the walk hold: a served session keeps its step while the nom
     });
     await probe.text();
     expect(calls.nm).toBe(3);
+
+    // The opted-out request: its nominal is its answer (#1839 — a held step
+    // is a substitution too; the guard came to main with #2085 and to this
+    // base with the #1842 port).
+    const opted = await postMessage("claude-sonnet-5", {
+      session: "sess-hold",
+      headers: { "x-claudish-no-failover": "1" },
+    });
+    expect(opted.status).toBe(529);
+    expect(calls.nm).toBe(4);
   }, 30_000);
 
   // v15 port of #1828 — the content-refusal labeled turn now exists on this
