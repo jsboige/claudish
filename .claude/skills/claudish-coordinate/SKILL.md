@@ -97,8 +97,8 @@ docker ps --format '{{.Names}}\t{{.Status}}'
   deploys et recreates annoncés. Seul un épisode sans cause mérite une enquête.
 - **L'état de la cascade se lit par valeur**, jamais en dumpant l'env : `docker exec claudish-proxy sh -c
   'printf "%s\n" "$CLAUDISH_FAILOVER_SONNET"'` (une variable nommée, non secrète, à la fois).
-- `settings.json` de chaque machine (user 20/10) : `scripts/settings-matrix.py` + la ligne de forme postée
-  par chaque lane ; un drapeau d'instantané n'est pas une mesure (reference.md).
+- `settings.json` de chaque machine (user 20/10) : `scripts/settings-matrix.py` ; un drapeau sur sa ligne
+  `selector` (la liste réelle, user 30/12) = DM au siège dans ce tir (reference.md).
 
 ### Phase L — Veille des lanes (chaque tir)
 

@@ -32,6 +32,11 @@ Artifact/Workflow deny on any machine" off this matrix, while ai-01, po-2024
 and po-2028 each carried all four entries in their live settings.json. The
 script now says so on every run (`permission_lines`/`permission_flags`).
 
+The selector itself is a third plane: Claude Code adds rows no settings file holds
+("Sonnet 4.6", user 30/12). Each seat asks its own Claude Code with
+`settings-picker.py --publish`; this script prints that report and flags a seat
+whose list is off canon, whose report is old, or that never published one.
+
 Usage: settings-matrix.py [--shared DIR] [--stale-hours 48] [--canon-stale-hours 24]
                           [--cascade-container NAME | --cascade-env-file PATH]
                           [--cascade-canon FILE] [--show-cascade-values]
@@ -196,6 +201,33 @@ def unlisted_machines(shared, machines):
         name for name in sorted(os.listdir(root))
         if name not in machines and snapshot_candidates(shared, name)
     ]
+
+
+def picker_report(shared, machine):
+    """The seat's own `settings-picker.py --publish` result, or None."""
+    path = os.path.join(shared, "configs", machine, "claude-picker.json")
+    try:
+        with open(path, encoding="utf-8-sig") as f:
+            report = json.load(f)
+    except (OSError, ValueError):
+        return None
+    return report if isinstance(report, dict) and isinstance(report.get("rows"), list) else None
+
+
+def picker_lines_and_flags(report, machine, now, stale_hours):
+    """(lines, flags) for the selector a seat really shows."""
+    if report is None:
+        return (
+            ["  selector: never measured on this seat"],
+            [f"{machine}: selector never measured -- run settings-picker.py --apply --publish there"],
+        )
+    names = ", ".join(str(row.get("displayName")) for row in report["rows"])
+    lines = [f"  selector ({report.get('measuredAt')}, Claude Code {report.get('claudeCode')}): {names}"]
+    flags = [f"{machine}: client settings off canon, {problem}" for problem in report.get("problems") or []]
+    hours = age_hours(report.get("measuredAt"), now)
+    if hours is None or hours > stale_hours:
+        flags.append(f"{machine}: selector report stale ({report.get('measuredAt')})")
+    return lines, flags
 
 
 def presence(marker):
@@ -614,6 +646,12 @@ def main():
     for machine in args.machines:
         snap = snaps[machine]
         print(f"=== {machine}")
+        # Before the snapshot's own early exit: the two reports are published
+        # separately, and a seat without a snapshot still has a selector.
+        lines, picker_flags = picker_lines_and_flags(
+            picker_report(args.shared, machine), machine, now, args.stale_hours)
+        print("\n".join(lines))
+        flags.extend(picker_flags)
         if not snap:
             print("  NOT COVERED: no claude-settings snapshot published")
             flags.append(f"{machine}: NOT COVERED")

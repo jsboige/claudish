@@ -199,6 +199,10 @@ voir le skill **`worker-issues`** — cycle complémentaire à celui-ci, même m
      mur hebdo = erreur 429 nue pour la lane haiku, pas de décharge douce.
      Contexte décision : baseline 12-18/10 = pace qui *atterrit juste* (~94 % du
      quota à reset) ; fenêtre 19/10 = pace ×1,7 (projection 159 %, mur ~23/10).
+   - **Sélecteur de modèles du siège** : la tâche quotidienne `ClaudishSettingsPicker` corrige et
+     publie (`docs/reference/ops-scripts.md` § The model selector). Si `settings-matrix.py <siège>`
+     dit « never measured » ou « report stale », la tâche manque ou échoue : lancer
+     `python scripts/settings-picker.py --apply --publish`, puis réparer la tâche.
    - **Instantané `claude-settings` du siège** (#1136 — le producteur est un **geste
      d'agent**, pas un service) : mesurer, `python -I scripts/settings-matrix.py <siège>` ;
      si la rangée a **plus de 24 h** → republier, `roosync_config(action:"publish",
