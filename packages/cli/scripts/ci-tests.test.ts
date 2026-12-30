@@ -482,6 +482,35 @@ describe("validateTiers", () => {
     );
   });
 
+  test("the fork's guard tests are pinned essential, so measuring them cannot switch them off", () => {
+    // These files carry the guards the fork adds (the relay, the overload walk, the
+    // dwell pin, the probe ladder, the media skip, the policy refusal, the strict
+    // runner). As unmeasured files they ran on every pull request; the measured
+    // table must not drop them from the gate. src/mcp-dialog-answer.test.ts is
+    // upstream's file (present in upstream/main), so it is not listed here.
+    const entries = loadTiers().pinned ?? [];
+    const guards = [
+      "src/fork/server/relay.test.ts",
+      "src/proxy-server-nominal-queue-overflow-route.test.ts",
+      "src/proxy-server-overload-walk-route.test.ts",
+      "src/proxy-server-relay-local-auth.test.ts",
+      "src/test-support/strict-runner.test.ts",
+      "src/proxy-server-last-step-cap-route.test.ts",
+      "src/fork/server/stream-registry-1268.test.ts",
+      "src/proxy-server-dwell-pin-route.test.ts",
+      "src/proxy-server-probe-ladder-route.test.ts",
+      "src/handlers/fallback-handler-probe-ladder.test.ts",
+      "src/handlers/shared/local-queue.test.ts",
+      "src/proxy-server-media-step-skip-route.test.ts",
+      "src/handlers/shared/stream-parsers/policy-refusal.test.ts",
+    ];
+    expect(entries.map((e) => e.file)).toEqual(expect.arrayContaining(guards));
+    for (const file of guards) {
+      const entry = entries.find((e) => e.file === file);
+      expect(entry?.guards.trim().length ?? 0).toBeGreaterThan(20);
+    }
+  });
+
   test("the pane essentials run the two-socket check's rejections, a writable view socket included", () => {
     const pane = loadTiers().slow.find((c) => c.category === "pane");
     const files = pane?.essential.map((e) => e.file) ?? [];
