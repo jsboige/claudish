@@ -2923,6 +2923,17 @@ export async function createProxyServer(
     // state — this set is the request's ONLY memory of the skip, and it is
     // request-scoped by construction (the next request may fit).
     const skippedSteps = new Set<number>();
+    // #1828: the subset of `skippedSteps` refused by provider CONTENT
+    // MODERATION. Same walk (the successor serves this request), another
+    // dwell: the refusal is about the request's text, not the step and not
+    // the session, so the loop's resolution is told to leave the session's
+    // pin exactly as it is — neither moved to the successor (#431's rule,
+    // right for a step that cannot take this session) nor created for a
+    // session that had none. Writes no fleet state either: no markStepFailed,
+    // no bucket wall, no arm. v15 port: this base resolves ONCE per attempt,
+    // at the loop, so the loop's resolution is the set's only reader (main
+    // threads it to the handler swap too).
+    const requestOnlySkips = new Set<number>();
     // #1998: the subset of `skippedSteps` the engine refused on the prompt's
     // IMAGE COUNT (#575, `reason=media`). Same walk as #431's (the successor
     // serves this request), another dwell: an image count is a property of the
@@ -2933,9 +2944,8 @@ export async function createProxyServer(
     // and the ordinary re-pin held the session on the paid successor for 968
     // requests (9 h 48). A walk that ALSO skipped a step for another reason
     // (context, busy) writes no pin either: the media-refused step may still
-    // serve this session's image-free requests. v15 port: no `requestOnlySkips`
-    // (#1828 content skip) on this base — `mediaSkips` is the only request-only
-    // set here.
+    // serve this session's image-free requests. Like #1828's set, and with
+    // the same single reader.
     const mediaSkips = new Set<number>();
     // #681: set when a context-skip has JUMPED this request into the sonnet
     // cascade. Single jump per request by construction (the target role is
@@ -3178,9 +3188,10 @@ export async function createProxyServer(
         // Not ok: READ the body — it is both the classifier's input
         // (#598) and the drain; the drained bytes end the lease.
         // Nothing is written. #2075: the skip header is read HERE, before the
-        // drain — on this base a skip answer is a NON-OK response (the #1828
-        // `content` 200 turn does not exist here), and the held path names it
-        // in its give-up line.
+        // drain — on this base every skip answer is a NON-OK response (the
+        // context recovery turn included) except #1828's `content` labeled
+        // turn, a 200 the `ok` branch above already handed back; the held
+        // path names the reason in its give-up line.
         restoreWalkNote(); // the attempt did not serve — its note goes with it
         const walkSkip = readStepSkip(targetResp);
         const targetErrBody = await targetResp.text().catch(() => "");
@@ -3359,10 +3370,12 @@ export async function createProxyServer(
                   // its real provider bucket. Undefined for every machine-blind
                   // caller: unchanged behavior.
                   requestedModel,
-                  // #1998: a walk with a media skip writes no pin — the loop's
-                  // resolution must carry the set (v15 port: this base resolves
-                  // ONCE per attempt, at the loop; main threads it to the
-                  // handler swap too).
+                  // #1828: a walk with a content skip leaves the session's pin
+                  // exactly as it was; #1998: a walk with a media skip writes no
+                  // pin. The loop's resolution carries both sets (v15 port:
+                  // this base resolves ONCE per attempt, at the loop; main
+                  // threads them to the handler swap too).
+                  requestOnlySkips,
                   mediaSkips
                 )
               : { step: null as FailoverStep | null, stepIndex: -1 };
@@ -4106,6 +4119,64 @@ export async function createProxyServer(
       // bookkeeping; the notices and the capability condensation read the same
       // mark and pass it through.
       if (isClientGoneResponse(response)) return response;
+      // #431 AC1/AC3 — a step that cannot take THIS request skips forward.
+      // On this base every skip answer is a NON-OK response and is read in the
+      // non-ok branch below — except ONE: #1828's content refusal, a labeled
+      // 200 turn (`end_turn`, `message_stop`) carrying
+      // `x-claudish-step-skip: content; code=<provider code>`. A 200 would run
+      // the SUCCESS bookkeeping right below — booking a nominal recovery and
+      // clearing a step's backoff on a refusal — so it is read here, first.
+      // A NON-LAST cascade step with an attempt left advances on the #431 wire:
+      // `[Failover] SKIP <role>[<i>] reason=content code=…`, no failure mark,
+      // no wall, no arm, and the session's dwell pin left exactly as it was
+      // (the request-only set; see resolveFailoverTargetForSession). The LAST
+      // step, the nominal and every non-cascade path answer the labeled turn
+      // itself: not a serve, never retried (moderation is deterministic for
+      // the same text). The skip rides its OWN switch — the handler sets no
+      // header while `CLAUDISH_FAILOVER_CONTENT_SKIP=0` — so `stepSkipDisabled`
+      // (#431) does not gate it: off, this block would hand back the labeled
+      // turn while a healthy successor could serve.
+      {
+        const contentSkip = readStepSkip(response);
+        if (contentSkip?.reason === "content") {
+          const hasSuccessor =
+            role != null &&
+            rule != null &&
+            stepIndex >= 0 &&
+            stepIndex < rule.steps.length - 1 &&
+            // CR S4 (the #431 guard): a skip on the LAST iteration has no
+            // attempt left to advance to — without this guard the `continue`
+            // would exit the loop and fall through to an answer that is not
+            // the client's (`maxAttempts` can be exhausted one iteration
+            // before the last step is reached, e.g. a delegated resolution
+            // that advanced mid-request).
+            attempt + 1 < maxAttempts;
+          if (hasSuccessor) {
+            // A skip answers 200, so the attempt's own restore (failure only)
+            // above did not fire — put `system` and `messages` back the way
+            // the attempt found them, before the next attempt reads its notes
+            // off this body (#747 serving note, #2030 compaction note). A note
+            // never outlives the attempt that earned it.
+            if (servingNote) body.system = systemBeforeNote;
+            if (compactionNoteRestore) body.messages = compactionNoteRestore.restoreTo;
+            log(
+              `[Failover] SKIP ${role}[${stepIndex}] reason=content` +
+                (contentSkip.detail ? ` ${contentSkip.detail}` : "") +
+                ` (${delegation?.concrete ?? resolved.step?.target ?? serveModel}) — advancing to next step, no failure mark`,
+              true // forceConsole — operational event (#431 AC4)
+            );
+            requestOnlySkips.add(stepIndex);
+            skippedSteps.add(stepIndex);
+            try {
+              await response.body?.cancel();
+            } catch {
+              // already gone — nothing to drain
+            }
+            continue;
+          }
+          return response;
+        }
+      }
       if (response.ok) {
         if (role) {
           // #431 CR B1: name the step that actually served, for the notices.
@@ -4580,6 +4651,10 @@ export async function createProxyServer(
                   true // forceConsole — operational event (#681, countable marker)
                 );
                 skippedSteps.clear(); // origin-role indexes must not filter sonnet's steps
+                // #1828: the origin role's request-only indexes mean nothing in the
+                // sonnet cascade either — a sonnet pin at a colliding index is not
+                // a content-refusal yield (it would log one and skip its renewal).
+                requestOnlySkips.clear();
                 // #1998: same for a media skip of the origin role's walk.
                 mediaSkips.clear();
                 role = "sonnet";
