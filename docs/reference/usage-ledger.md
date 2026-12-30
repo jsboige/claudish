@@ -372,15 +372,20 @@ Measured on the seat `myia-po-2027` (29/12, before the fix was deployed on
 it): **24 captures without a line out of 63** — 17 of them with a CLOSED
 response (the attempt finished, the line was lost) and 7 with no response of
 their life. The same seat, after the recreate onto `6755325dc` (17:15:12Z),
-stayed NOMINAL for a day (222 consecutive `role=relay-nominal` samples in
-`mode-transitions.log`) and took its **first AUTONOMOUS passage on
-30/12 01:31:02Z**. The post-fix window is therefore no longer empty: read on
-2026-12-30T11:49Z over `2026-12-29T17:15:12Z → 2026-12-30T11:49:09Z` it
-returns **0 captures without a line** — 25 request captures in the window, 27
-ledger lines, 25 of them carrying a `final` line, 0 line without a capture,
-the accounting sums back. The 27 lines carry `relay` = 15 `local` + 12
-`autonomous`: both branches of the fix are exercised, and one seat admitted a
-`local` request and an `autonomous` one in the SAME second (10:20:51Z).
+took **two AUTONOMOUS episodes on 30/12** — `scripts/relay-episodes.py` counts
+them from the container log: 01:29:48Z → 01:31:12Z (84,9 s) and 10:21:03Z →
+10:22:22Z (78,9 s), both triggered by a heartbeat `invalid-response` (HTTP 502)
+on the hub. The post-fix window is therefore no longer empty: read on
+2026-12-30T11:56Z over `2026-12-29T17:15:12Z → 2026-12-30T11:56:06Z` it
+returns **0 captures without a line** — 27 request captures in the window, 29
+ledger lines, 27 of them carrying a `final` line, 0 line without a capture,
+the accounting sums back. The 29 lines carry `relay` = 17 `local` + 12
+`autonomous`: both planes the fix stamps are exercised. **The 5-minute mode
+sampler sees ONE episode where the instrument counts TWO** — it sampled
+`relay-nominal` at 10:21:02Z, two seconds before the second episode started,
+and `relay-nominal` again at 10:26:02Z, so that episode leaves no sample: count
+episodes with `relay-episodes.py`, never by hand. The figures move with the
+traffic: read them from the tool, not from here.
 
 What the instrument cannot see: a NOMINAL relay forward writes no local
 request capture (the hub holds it); a request refused BEFORE ingestion writes
