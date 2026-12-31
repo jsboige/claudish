@@ -25,7 +25,7 @@ import {
   validateAndRepairToolCall,
 } from "../tool-call-recovery.js";
 import { ttftMarkerLine } from "../traffic-markers.js";
-import { isWebSearchToolCall, warnWebSearchUnsupported } from "../web-search-detector.js";
+import { isWebSearchToolCall } from "../web-search-detector.js";
 import { executeWebSearch, extractSearchQuery } from "../web-search-executor.js";
 import { namesCall } from "../written-call-places.js";
 import { CallWatch } from "../written-call-watch.js";

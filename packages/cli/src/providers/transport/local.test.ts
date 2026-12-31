@@ -190,6 +190,8 @@ describe("LocalTransport.getRequestInit — the runtime's fetch timeout is off, 
     expect(first.timeout).toBe(false);
     expect(again.timeout).toBe(false);
   });
+});
+
 test("a redirect that names no web address is answered with a clear error", async () => {
   const targets = [
     "http://[",

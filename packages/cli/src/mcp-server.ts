@@ -25,13 +25,11 @@ import {
 } from "./auth/accounts/allowance-report-schema.js";
 import { prehydrateCredentialsForSpawn } from "./auth/credentials/prehydrate.js";
 import { setCredentialPromptRole } from "./auth/credentials/prompt-role.js";
-import { realValueFor } from "./env-placeholder.js";
+import { LOGIN_ONLY_SIGNING } from "./handlers/shared/anthropic-forward.js";
 // SSE spec: the space after `data:` is optional — parseAnthropicSse reads both
 // forms through the shared helper (upstream 3dbd3167; pin re-added with this
 // file's suite, #1054 CR B5).
 import { sseDataPayload } from "./handlers/shared/stream-parsers/sse-line.js";
-import { writeFileAtomic } from "./fs-atomic.js";
-import { LOGIN_ONLY_SIGNING } from "./handlers/shared/anthropic-forward.js";
 import { detectFrontEnd } from "./herdr/front-end.js";
 import { loadHooksOnce } from "./hooks/index.js";
 import { type ProtocolStdout, isolateProtocolStdout } from "./hooks/output-capture.js";

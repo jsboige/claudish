@@ -1,6 +1,7 @@
 import { appendFileSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { type Context, Hono } from "hono";
+import { cors } from "hono/cors";
 import { isEffortLevel } from "./adapters/base-api-format.js";
 import { credentials } from "./auth/credentials/authority.js";
 import {

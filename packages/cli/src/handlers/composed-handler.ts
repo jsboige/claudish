@@ -112,7 +112,11 @@ import { getCodexModelInfo } from "../providers/codex-models-discovery.js";
 import { CODEX_SERVICE_TIER_POINTER, decideCodexSpeed } from "../providers/codex-service-tier.js";
 import type { ResolvedConnection } from "../providers/connection-resolver.js";
 import type { WireHeader } from "../providers/connection-wire.js";
-import { CUSTOM_URL_PROVIDER, hasProviderPrefix, parseModelSpec } from "../providers/model-parser.js";
+import {
+  CUSTOM_URL_PROVIDER,
+  hasProviderPrefix,
+  parseModelSpec,
+} from "../providers/model-parser.js";
 import { describeSiblingKeys, getProviderByName } from "../providers/provider-definitions.js";
 import { getDeclaredContextLimit } from "../providers/runtime-providers.js";
 import { isTerminal429 } from "../providers/transport/openai.js";

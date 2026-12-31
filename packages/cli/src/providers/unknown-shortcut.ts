@@ -15,8 +15,8 @@
  */
 import { loadConfig } from "../profile-config.js";
 import { ensureEndpointsRegistered } from "./endpoint-registration.js";
-import { ownEntry } from "./own-entry.js";
 import { CUSTOM_URL_PROVIDER } from "./model-parser.js";
+import { ownEntry } from "./own-entry.js";
 import { PREDEFINED_ENDPOINTS } from "./predefined-catalog.js";
 import { getProviderByName, getShortcuts, getShortestPrefix } from "./provider-definitions.js";
 import { gatherRouteCandidates } from "./route-candidates.js";
