@@ -1381,8 +1381,14 @@ export class ComposedHandler implements ModelHandler {
     // the same object it was. `replayedSent` is then what THIS body carries,
     // and it is what a later refusal is read against.
     const replaySessionKey = extractSessionKey(claudeRequest);
-    // The id the usage ledger and the hub's tables count a session by.
-    const replaySession8 = deriveSession8(claudeRequest?.metadata?.user_id);
+    // The id the usage ledger and the hub's tables count a session by. A client
+    // may send `user_id` as an OBJECT (`extractSessionKey` reads both shapes):
+    // it is serialized first, because the reader matches on text and this line
+    // runs on every composed request, not only on the Codex lane.
+    const replayUserId = claudeRequest?.metadata?.user_id;
+    const replaySession8 = deriveSession8(
+      typeof replayUserId === "string" ? replayUserId : JSON.stringify(replayUserId ?? "")
+    );
     let replayedSent = countReplayedReasoningItems(requestPayload);
     if (
       replayedSent > 0 &&

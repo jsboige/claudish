@@ -184,7 +184,13 @@ interface Seen {
 async function send(
   upstream: (body: Record<string, any>, call: number) => Response,
   messages: unknown[],
-  opts: { sessionId?: string; stream?: boolean; env?: Record<string, string> } = {}
+  opts: {
+    sessionId?: string;
+    /** `metadata.user_id` as sent, when the test is about its SHAPE. */
+    userId?: unknown;
+    stream?: boolean;
+    env?: Record<string, string>;
+  } = {}
 ): Promise<Seen> {
   const bodies: Array<Record<string, any>> = [];
   let output = "";
@@ -209,6 +215,7 @@ async function send(
           messages,
         };
         if (opts.sessionId) (payload as any).metadata = metadata(opts.sessionId);
+        if ("userId" in opts) (payload as any).metadata = { user_id: opts.userId };
         const app = new Hono();
         app.post("/v1/messages", (ctx) => handler.handle(ctx, payload as never));
         const res = await app.request("/v1/messages", {
@@ -314,6 +321,29 @@ describe("#2144 — a pre-stream refusal of a body that replays reasoning", () =
     expect(countReplayedReasoningItems(other.bodies[0])).toBe(1);
     expect(countReplayedReasoningItems(other.bodies[1])).toBe(0);
     expect(stripLines(other.lines)[0]).toContain("session=3395ebf6");
+  });
+
+  test("a `user_id` sent as an OBJECT is served, named and remembered like the string form", async () => {
+    const userId = { session_id: SESSION_B };
+    const seen = await send(refusesWhileReplay, REPLAYING_HISTORY, { userId });
+    expect(seen.status).toBe(200);
+    expect(seen.output).toContain("served-text");
+    expect(stripLines(seen.lines)[0]).toContain("session=3395ebf6 dropped=1 served=1");
+
+    const next = await send(refusesWhileReplay, REPLAYING_HISTORY, { userId });
+    expect(next.bodies).toHaveLength(1);
+    expect(stripLines(next.lines)[0]).toContain("session=3395ebf6 dropped=1 served=- where=memory");
+  });
+
+  test.each([
+    ["a number", 7],
+    ["an object without a session", { device_id: "d" }],
+    ["null", null],
+  ])("a `user_id` that names no session (%s) never fails the request", async (_label, userId) => {
+    const seen = await send(refusesWhileReplay, REPLAYING_HISTORY, { userId });
+    expect(seen.status).toBe(200);
+    expect(seen.output).toContain("served-text");
+    expect(stripLines(seen.lines)[0]).toContain("session=- dropped=1 served=1");
   });
 
   test("NEGATIVE — a body without replayed items keeps today's behaviour: two identical retries, then the labeled turn", async () => {
