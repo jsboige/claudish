@@ -219,9 +219,7 @@ async function spin(failoverEnv?: Record<string, string>): Promise<void> {
     false,
     undefined,
     undefined,
-    {
-      quiet: true,
-    }
+    { callerAuth: "network", quiet: true }
   );
   resetFailoverForTests(failoverEnv);
 }

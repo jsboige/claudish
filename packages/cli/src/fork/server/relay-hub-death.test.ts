@@ -190,7 +190,7 @@ async function spinSidecarOnDeadHub(): Promise<ReturnType<typeof createRelayStat
     false,
     undefined,
     undefined,
-    { quiet: true, relay: state, skipBackgroundWarmers: true }
+    { callerAuth: "network", quiet: true, relay: state, skipBackgroundWarmers: true }
   );
   return state;
 }
@@ -476,11 +476,7 @@ describe("hub death — control", () => {
       false,
       undefined,
       undefined,
-      {
-        quiet: true,
-        relay: state,
-        skipBackgroundWarmers: true,
-      }
+      { callerAuth: "network", quiet: true, relay: state, skipBackgroundWarmers: true }
     );
 
     const res = await fetch(`http://127.0.0.1:${SIDECAR_PORT}/v1/messages`, {

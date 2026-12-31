@@ -730,6 +730,7 @@ describe("#1209 (2/2) — a stream:false client that hangs up (#641 R3a end to e
     });
 
     proxy = await createProxyServer(0, undefined, undefined, false, undefined, undefined, {
+      callerAuth: "network",
       quiet: true,
     });
     const port = proxy.port;
@@ -821,6 +822,7 @@ describe("#1209 (2/2) — a stream:false client that hangs up (#641 R3a end to e
       ...session,
     };
     proxy = await createProxyServer(0, undefined, undefined, false, undefined, undefined, {
+      callerAuth: "network",
       quiet: true,
     });
     const port = proxy.port;
@@ -1150,6 +1152,7 @@ describe("#1209 (2/2) — the boot capability probe (#641 R3a)", () => {
       const measured = await probeClientGoneDetection(2000);
       setClientGoneDetectionForTests("pending");
       proxy = await createProxyServer(0, undefined, undefined, false, undefined, undefined, {
+        callerAuth: "network",
         quiet: true,
       });
       let field: string | undefined;

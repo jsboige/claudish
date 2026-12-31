@@ -190,6 +190,7 @@ const INBOUND_HEADERS: Record<string, string> = {
 
 async function spin(storedKey?: string): Promise<void> {
   activeProxy = await createProxyServer(0, undefined, undefined, false, storedKey, undefined, {
+    callerAuth: "network",
     quiet: true,
   });
   PROXY_PORT = activeProxy!.port;

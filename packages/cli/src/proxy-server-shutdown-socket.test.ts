@@ -197,6 +197,7 @@ describe("#630 shutdown waits only for consumable work", () => {
   test("a half-written request earns nothing: shutdown() returns at the settle, not the grace", async () => {
     const port = await nextPort();
     const proxy = await createProxyServer(port, undefined, undefined, false, undefined, undefined, {
+      callerAuth: "network",
       quiet: true,
     });
 
@@ -221,6 +222,7 @@ describe("#630 shutdown waits only for consumable work", () => {
   test("the listening socket is really closed — fast must not mean 'forgot to stop'", async () => {
     const port = await nextPort();
     const proxy = await createProxyServer(port, undefined, undefined, false, undefined, undefined, {
+      callerAuth: "network",
       quiet: true,
     });
 
@@ -267,6 +269,7 @@ describe("#630 shutdown waits only for consumable work", () => {
   test("a second shutdown() call is harmless", async () => {
     const port = await nextPort();
     const proxy = await createProxyServer(port, undefined, undefined, false, undefined, undefined, {
+      callerAuth: "network",
       quiet: true,
     });
 

@@ -195,7 +195,15 @@ beforeEach(async () => {
     upstream.push(readBody(init));
     return response;
   }) as typeof fetch;
-  proxy = await createProxyServer(0, undefined, undefined, false, undefined, {}, { quiet: true });
+  proxy = await createProxyServer(
+    0,
+    undefined,
+    undefined,
+    false,
+    undefined,
+    {},
+    { callerAuth: "network", quiet: true }
+  );
   resetFailoverForTests({});
 });
 afterEach(async () => {

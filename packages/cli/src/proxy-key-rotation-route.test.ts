@@ -247,7 +247,7 @@ async function spinWindowOpen(): Promise<void> {
     false,
     STORED_ANTHROPIC_KEY,
     MODEL_MAP,
-    { quiet: true }
+    { callerAuth: "network", quiet: true }
   );
 }
 
@@ -262,7 +262,7 @@ async function spinWindowClosed(): Promise<void> {
     false,
     STORED_ANTHROPIC_KEY,
     MODEL_MAP,
-    { quiet: true }
+    { callerAuth: "network", quiet: true }
   );
 }
 

@@ -660,6 +660,7 @@ async function spin(
   apiKey?: string
 ): Promise<void> {
   activeProxy = await createProxyServer(0, undefined, undefined, false, apiKey, map ?? {}, {
+    callerAuth: "network",
     quiet: true,
   });
 }

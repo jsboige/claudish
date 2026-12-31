@@ -218,7 +218,7 @@ async function spinArmed(): Promise<void> {
     false,
     undefined,
     undefined,
-    { quiet: true, skipBackgroundWarmers: true }
+    { callerAuth: "network", quiet: true, skipBackgroundWarmers: true }
   );
   resetFailoverForTests({
     CLAUDISH_FAILOVER_SONNET: STEP_MODEL,
@@ -315,7 +315,7 @@ describe("#229 — the notice header survives to the CLIENT on the OpenAI ingres
       false,
       undefined,
       undefined,
-      { quiet: true, skipBackgroundWarmers: true }
+      { callerAuth: "network", quiet: true, skipBackgroundWarmers: true }
     );
     resetFailoverForTests(); // nothing armed
 

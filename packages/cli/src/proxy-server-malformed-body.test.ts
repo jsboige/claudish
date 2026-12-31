@@ -105,9 +105,7 @@ beforeEach(async () => {
     false,
     undefined,
     undefined,
-    {
-      quiet: true,
-    }
+    { callerAuth: "network", quiet: true }
   );
 });
 

@@ -250,7 +250,15 @@ const messagesBody = {
 
 describe("#2027 Responses function tools on the wire, both ingresses", () => {
   test("T1 /v1/messages: Bash leaves with strict false and only command required", async () => {
-    proxy = await createProxyServer(0, undefined, undefined, false, undefined, {}, { quiet: true });
+    proxy = await createProxyServer(
+      0,
+      undefined,
+      undefined,
+      false,
+      undefined,
+      {},
+      { callerAuth: "network", quiet: true }
+    );
     resetFailoverForTests({});
     const payload = await wireOf("/v1/messages", messagesBody);
     expect(payload.tools).toHaveLength(1);
@@ -265,7 +273,15 @@ describe("#2027 Responses function tools on the wire, both ingresses", () => {
 
   test("T2 the switch at 0 restores the previous wire: no strict key", async () => {
     process.env[strictEnv] = "0";
-    proxy = await createProxyServer(0, undefined, undefined, false, undefined, {}, { quiet: true });
+    proxy = await createProxyServer(
+      0,
+      undefined,
+      undefined,
+      false,
+      undefined,
+      {},
+      { callerAuth: "network", quiet: true }
+    );
     resetFailoverForTests({});
     const payload = await wireOf("/v1/messages", messagesBody);
     expect(payload.tools).toHaveLength(1);
@@ -274,7 +290,15 @@ describe("#2027 Responses function tools on the wire, both ingresses", () => {
   }, 30_000);
 
   test("T3 /v1/chat/completions: a tool that carries its own strict keeps it", async () => {
-    proxy = await createProxyServer(0, undefined, undefined, false, undefined, {}, { quiet: true });
+    proxy = await createProxyServer(
+      0,
+      undefined,
+      undefined,
+      false,
+      undefined,
+      {},
+      { callerAuth: "network", quiet: true }
+    );
     resetFailoverForTests({});
     const payload = await wireOf("/v1/chat/completions", chatBody({ strict: true }));
     expect(payload.tools).toHaveLength(1);
@@ -282,7 +306,15 @@ describe("#2027 Responses function tools on the wire, both ingresses", () => {
   }, 30_000);
 
   test("T4 /v1/chat/completions: a tool that carries none takes the default, nothing else", async () => {
-    proxy = await createProxyServer(0, undefined, undefined, false, undefined, {}, { quiet: true });
+    proxy = await createProxyServer(
+      0,
+      undefined,
+      undefined,
+      false,
+      undefined,
+      {},
+      { callerAuth: "network", quiet: true }
+    );
     resetFailoverForTests({});
     const payload = await wireOf("/v1/chat/completions", chatBody({}));
     expect(payload.tools).toEqual([
@@ -298,7 +330,15 @@ describe("#2027 Responses function tools on the wire, both ingresses", () => {
 
   test("T5 /v1/chat/completions under the switch at 0: no strict key, the client's or the default", async () => {
     process.env[strictEnv] = "0";
-    proxy = await createProxyServer(0, undefined, undefined, false, undefined, {}, { quiet: true });
+    proxy = await createProxyServer(
+      0,
+      undefined,
+      undefined,
+      false,
+      undefined,
+      {},
+      { callerAuth: "network", quiet: true }
+    );
     resetFailoverForTests({});
     const carried = await wireOf("/v1/chat/completions", chatBody({ strict: true }));
     expect(carried.tools[0]).not.toHaveProperty("strict");
@@ -311,7 +351,15 @@ describe("#2027 Responses function tools on the wire, both ingresses", () => {
   }, 30_000);
 
   test("T7 the same, unstreamed: a JSON answer does not change the wire", async () => {
-    proxy = await createProxyServer(0, undefined, undefined, false, undefined, {}, { quiet: true });
+    proxy = await createProxyServer(
+      0,
+      undefined,
+      undefined,
+      false,
+      undefined,
+      {},
+      { callerAuth: "network", quiet: true }
+    );
     resetFailoverForTests({});
     const response = await post("/v1/chat/completions", {
       ...chatBody({ strict: true }),
@@ -325,7 +373,15 @@ describe("#2027 Responses function tools on the wire, both ingresses", () => {
   }, 30_000);
 
   test("T6 what carries it between the two shapes reaches no wire: native Anthropic", async () => {
-    proxy = await createProxyServer(0, undefined, undefined, false, undefined, {}, { quiet: true });
+    proxy = await createProxyServer(
+      0,
+      undefined,
+      undefined,
+      false,
+      undefined,
+      {},
+      { callerAuth: "network", quiet: true }
+    );
     resetFailoverForTests({});
     await readResponse(
       await post("/v1/chat/completions", chatBody({ strict: true }, "claude-sonnet-5"), NATIVE_AUTH)
@@ -364,7 +420,7 @@ describe("#2027 Responses function tools on the wire, both ingresses", () => {
         false,
         undefined,
         {},
-        { quiet: true }
+        { callerAuth: "network", quiet: true }
       );
       resetFailoverForTests({});
       const payload = await wireOf("/v1/chat/completions", chatBody({ strict: true }));

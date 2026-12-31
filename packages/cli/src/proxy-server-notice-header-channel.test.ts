@@ -242,7 +242,7 @@ async function spinArmed(): Promise<void> {
     false,
     undefined,
     undefined,
-    { quiet: true, skipBackgroundWarmers: true }
+    { callerAuth: "network", quiet: true, skipBackgroundWarmers: true }
   );
   resetFailoverForTests({
     CLAUDISH_FAILOVER_SONNET: STEP_MODEL,
@@ -275,7 +275,7 @@ async function spinWalk(): Promise<() => void> {
     false,
     undefined,
     { sonnet: NOMINAL_MODEL },
-    { quiet: true, skipBackgroundWarmers: true }
+    { callerAuth: "network", quiet: true, skipBackgroundWarmers: true }
   );
   resetFailoverForTests({ CLAUDISH_FAILOVER_SONNET: STEP_MODEL });
   setRoleNominalResolver((role) => (role === "sonnet" ? NOMINAL_MODEL : undefined));

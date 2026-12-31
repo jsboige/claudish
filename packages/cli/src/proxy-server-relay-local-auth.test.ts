@@ -177,6 +177,7 @@ async function spinRelay(
   };
   activeRelay = relay;
   activeProxy = await createProxyServer(0, DEAD_KEY, undefined, false, undefined, modelMap, {
+    callerAuth: "network",
     quiet: true,
     relay,
   });
@@ -186,6 +187,7 @@ async function spinRelay(
 /** A PLAIN seat (no relay): the hub's own shape, and the control for every pin below. */
 async function spinPlain(modelMap?: Record<string, string>): Promise<number> {
   activeProxy = await createProxyServer(0, DEAD_KEY, undefined, false, undefined, modelMap, {
+    callerAuth: "network",
     quiet: true,
   });
   return activeProxy!.port;

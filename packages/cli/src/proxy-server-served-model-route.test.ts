@@ -271,6 +271,7 @@ async function spin(
     undefined,
     modelMap,
     {
+      callerAuth: "network",
       quiet: true,
       // The standalone proxy's contract (fork/server/standalone-proxy.ts). Without
       // the opt-in, upstream v15 signs a native Claude name this modelMap chose

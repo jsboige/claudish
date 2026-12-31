@@ -204,7 +204,7 @@ async function spin(): Promise<void> {
     false,
     undefined,
     { haiku: "nom-ep@fake-nom" },
-    { quiet: true }
+    { callerAuth: "network", quiet: true }
   );
   resetFailoverForTests(MACHINE_ARM_ENV);
 }

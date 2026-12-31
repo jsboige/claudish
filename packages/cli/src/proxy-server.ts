@@ -834,6 +834,21 @@ export interface ProxyServerOptions {
    * a random token per proxy, accepted only in the path, as `url` carries it.
    */
   callerToken?: string;
+  /**
+   * Which gate guards this proxy (#641 / #2153 arbitration). Default `"caller-token"`:
+   *
+   * - `"caller-token"` — upstream 15.8.0's contract to the letter: every request
+   *   carries the proxy's caller token (`proxy-caller-guard.ts`), a browser
+   *   request is refused, CORS is NOT registered, `GET /health` answers the
+   *   exact `{"status":"ok"}` to a loopback caller. The CLI session, the MCP
+   *   server, the probe proxies and `serve` take it.
+   * - `"network"` — the fleet-facing server, `main`'s contract as on v14: no
+   *   caller-token guard; the fork's `createProxyAuthMiddleware` (proxy keys and
+   *   scoped inbound keys), its CORS registration for the local pane and its
+   *   full `/health` body. Only `fork/server/standalone-proxy.ts` (hub and
+   *   sidecars) passes it.
+   */
+  callerAuth?: "caller-token" | "network";
 }
 
 /**
@@ -2187,16 +2202,35 @@ export async function createProxyServer(
     }
   };
 
-  // First, before the signing lease and the request count below: a refused request
-  // must hold no credential and must not count as model traffic.
-  const callerGuard = createProxyCallerGuard(options.callerToken);
-  const app = new Hono({ getPath: callerGuard.getPath });
-  app.use("*", callerGuard.middleware);
-  // The fork keeps its CORS registration (the local pane's browser calls need
-  // it). It comes AFTER the caller guard, which must stay the first middleware:
-  // the pane's URL carries the token as its first path segment, so its
-  // preflight passes the guard and reaches CORS.
-  app.use("*", cors());
+  // #641 / #2153 arbitration — two modes, one explicit option. In the default
+  // `caller-token` mode the proxy keeps upstream's contract to the letter: the
+  // guard is the FIRST middleware (a refused request reaches nothing else and
+  // holds no credential) and CORS is NOT registered — the guard refuses any
+  // request that carries an Origin, so a registration could serve nobody. In
+  // `network` mode the fleet-facing server keeps `main`'s: no caller-token
+  // guard, the fork's CORS registration for the local pane's browser calls.
+  const callerGuard =
+    options.callerAuth === "network" ? null : createProxyCallerGuard(options.callerToken);
+  const app = callerGuard ? new Hono({ getPath: callerGuard.getPath }) : new Hono();
+  if (callerGuard) {
+    app.use("*", callerGuard.middleware);
+  } else {
+    app.use("*", cors());
+  }
+  // `network` without any proxy key on a non-loopback bind serves every caller
+  // that can reach the address, as `main` does today: the behaviour is kept,
+  // one line says it out loud.
+  const bindHost = options.hostname ?? "127.0.0.1";
+  if (
+    !callerGuard &&
+    proxyKeys.length === 0 &&
+    !/^(?:127\.|localhost$|\[?::1\]?$)/i.test(bindHost)
+  ) {
+    log(
+      `[Proxy] WARNING: callerAuth "network", host ${bindHost}, no proxy key configured — every caller that can reach this address is served without authentication.`,
+      true
+    );
+  }
 
   // #641 G3 (fork extension): FULL proxy auth, replacing G2's keyless marker
   // wholesale. Registration order is the security property: this middleware
@@ -2207,11 +2241,14 @@ export async function createProxyServer(
   // stay exempt inside the middleware. Registered only when a proxy key
   // exists — a keyless deployment keeps serving everything, as on the fork.
   // (proxyKeys is resolved above, before the handlers are built.)
+  // The fork's proxy-key gate belongs to the fleet-facing `network` server: in
+  // `caller-token` mode upstream's guard already admits only the local caller
+  // that holds the token, and upstream's contract carries no such middleware.
   const inboundKeys = configSnapshot ? resolveInboundKeys(configSnapshot, proxyKeys) : [];
   const routedBareNames = configSnapshot
     ? collectRoutedBareNames(configSnapshot)
     : (new Set<string>() as ReadonlySet<string>);
-  if (proxyKeys.length) {
+  if (!callerGuard && proxyKeys.length) {
     app.use("/v1/*", createProxyAuthMiddleware(proxyKeys, inboundKeys, routedBareNames));
     // Count logged unconditionally (lengths, never values): closing a rotation
     // window must be as greppable as opening one (review feedback on #95).
@@ -5127,6 +5164,11 @@ export async function createProxyServer(
   // relay.ts's heartbeat; the 2026-09-19 ARR-loop shape, answered "ok" 4h40
   // while flapping 193 times).
   app.get("/health", (c) => {
+    // Caller-token mode answers upstream's exact body (#2153 arbitration); the
+    // rich body below belongs to the fleet-facing `network` server, whose every
+    // reader (relay prober, watchdog, container healthcheck, saturation watch)
+    // reads a standalone proxy.
+    if (callerGuard) return c.json({ status: "ok" });
     const thresholdMs = stallThresholdMs();
     const stalled = streamTracker.isStalled(thresholdMs);
     const { role, upstream } = relayHealthFields(options.relay);
@@ -6394,9 +6436,10 @@ export async function createProxyServer(
   const resolvedPort = server.port ?? port;
 
   // The caller token opens every credential this proxy signs with, so it is
-  // redacted by value for as long as the proxy accepts it.
-  const callerTokenLease = acquireSigningLease();
-  callerTokenLease.add([callerGuard.token]);
+  // redacted by value for as long as the proxy accepts it (caller-token mode
+  // only: the network server holds no caller token).
+  const callerTokenLease = callerGuard ? acquireSigningLease() : null;
+  if (callerTokenLease && callerGuard) callerTokenLease.add([callerGuard.token]);
 
   log(`[Proxy] Server started on port ${resolvedPort}`);
 
@@ -6423,8 +6466,11 @@ export async function createProxyServer(
 
   return {
     port: resolvedPort,
-    // Holds the caller token: a secret, never logged or printed.
-    url: `http://127.0.0.1:${resolvedPort}/${callerGuard.token}`,
+    // Holds the caller token in `caller-token` mode: a secret, never logged or
+    // printed. The network-mode server accepts no caller token.
+    url: callerGuard
+      ? `http://127.0.0.1:${resolvedPort}/${callerGuard.token}`
+      : `http://127.0.0.1:${resolvedPort}`,
     modelRequestCount: () => modelRequestCount,
     // #641 G2 (fork extension): what a drain script asks before picking its
     // moment — how many streams are still writing. Reads the same registry
@@ -6487,7 +6533,7 @@ export async function createProxyServer(
       // This proxy's session totals end with it: its handlers' trackers wrote
       // the file keyed by `port`, and a later proxy on that port starts at zero.
       clearTokenFileTotals(resolveTokenFilePath(port));
-      callerTokenLease.release();
+      callerTokenLease?.release();
     },
     invalidateHandlerCache: (providerSlug?: string) => {
       if (!providerSlug) {

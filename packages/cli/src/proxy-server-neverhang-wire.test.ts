@@ -185,7 +185,7 @@ describe("#641 G4a wire pins — the streaming route's never-hang contract", () 
       false,
       undefined,
       { sonnet: NOMINAL },
-      { quiet: true }
+      { callerAuth: "network", quiet: true }
     );
 
     const r = await postMessage(true);
@@ -212,7 +212,7 @@ describe("#641 G4a wire pins — the streaming route's never-hang contract", () 
       false,
       undefined,
       { sonnet: NOMINAL },
-      { quiet: true }
+      { callerAuth: "network", quiet: true }
     );
 
     const r = await postMessage(false);
@@ -255,7 +255,7 @@ describe("#641 G4a wire pins — the streaming route's never-hang contract", () 
       false,
       undefined,
       { sonnet: NOMINAL },
-      { quiet: true }
+      { callerAuth: "network", quiet: true }
     );
 
     const r = await postMessage(false, NOMINAL);

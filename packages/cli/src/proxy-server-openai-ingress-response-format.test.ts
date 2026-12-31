@@ -228,6 +228,7 @@ async function spin(
 ): Promise<void> {
   writeFileSync(REAL_CONFIG_PATH, JSON.stringify({ customEndpoints }), "utf-8");
   activeProxy = await createProxyServer(0, undefined, undefined, false, undefined, extra.modelMap, {
+    callerAuth: "network",
     quiet: true,
     ...(extra.relayUpstream ? { relay: createRelayState({ upstream: extra.relayUpstream }) } : {}),
   });

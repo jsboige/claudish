@@ -274,7 +274,7 @@ async function start(env: Record<string, string>): Promise<void> {
     false,
     undefined,
     { sonnet: "nm-ep@fake-nom" },
-    { quiet: true }
+    { callerAuth: "network", quiet: true }
   );
   resetFailoverForTests(env);
 }

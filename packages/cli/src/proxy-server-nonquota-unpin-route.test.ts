@@ -311,7 +311,7 @@ async function spin(): Promise<void> {
     false,
     undefined,
     { sonnet: SONNET_NOMINAL }, // the modelMap: claude-sonnet-5 → the fake nominal
-    { quiet: true }
+    { callerAuth: "network", quiet: true }
   );
 }
 

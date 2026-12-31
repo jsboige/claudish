@@ -118,6 +118,7 @@ beforeEach(async () => {
       opus: "claude-opus-5-5",
     },
     {
+      callerAuth: "network",
       quiet: true,
       // The standalone proxy's contract (fork/server/standalone-proxy.ts): without
       // the opt-in, upstream v15 signs a native Claude name this modelMap chose

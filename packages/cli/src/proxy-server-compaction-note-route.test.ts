@@ -478,6 +478,7 @@ async function spin(
   failoverEnv: Record<string, string> = {}
 ): Promise<void> {
   const proxy = await createProxyServer(0, undefined, undefined, false, undefined, map, {
+    callerAuth: "network",
     quiet: true,
     skipBackgroundWarmers: true,
   });

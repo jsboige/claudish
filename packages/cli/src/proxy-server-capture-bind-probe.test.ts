@@ -113,7 +113,7 @@ async function startProxy(): Promise<void> {
     false,
     undefined,
     undefined,
-    { quiet: true }
+    { callerAuth: "network", quiet: true }
   );
 }
 
@@ -138,9 +138,7 @@ describe("#291 /health carries captureBindWrite", () => {
       false,
       undefined,
       undefined,
-      {
-        quiet: true,
-      }
+      { callerAuth: "network", quiet: true }
     );
     const first = await health();
     expect(first.captureBindWrite).toBe("unknown:probing");
@@ -165,9 +163,7 @@ describe("#291 /health carries captureBindWrite", () => {
       false,
       undefined,
       undefined,
-      {
-        quiet: true,
-      }
+      { callerAuth: "network", quiet: true }
     );
     const first = await health();
     expect(first.captureBindWrite).toBe("unknown:probing");
@@ -276,9 +272,7 @@ describe("#1140 /health carries the running build version", () => {
       false,
       undefined,
       undefined,
-      {
-        quiet: true,
-      }
+      { callerAuth: "network", quiet: true }
     );
     const h = await health();
     expect(h.version).toBe(VERSION);

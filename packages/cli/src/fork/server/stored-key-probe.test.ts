@@ -490,6 +490,7 @@ describe("#1963 (C) — /health on the real proxy", () => {
     });
     process.env.OPENROUTER_API_KEY = DEAD; // present, but the switch is off
     proxy = await createProxyServer(0, undefined, undefined, false, undefined, undefined, {
+      callerAuth: "network",
       quiet: true,
     });
     const body = await health(proxy.port);
@@ -514,6 +515,7 @@ describe("#1963 (C) — /health on the real proxy", () => {
     process.env.OPENROUTER_API_KEY = DEAD;
     process.env.CLAUDISH_STORED_KEY_PROBE = "1";
     proxy = await createProxyServer(0, undefined, undefined, false, undefined, undefined, {
+      callerAuth: "network",
       quiet: true,
     });
     // The container's start calls the hook AFTER createProxyServer resolves —
@@ -559,6 +561,7 @@ describe("#1963 (C) — /health on the real proxy", () => {
     process.env.OPENROUTER_API_KEY = DEAD;
     process.env.CLAUDISH_STORED_KEY_PROBE = "1";
     proxy = await createProxyServer(0, undefined, undefined, false, undefined, undefined, {
+      callerAuth: "network",
       quiet: true,
     });
     startStoredKeyProbe();

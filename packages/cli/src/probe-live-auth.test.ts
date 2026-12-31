@@ -176,7 +176,7 @@ beforeAll(async () => {
     false,
     process.env.ANTHROPIC_API_KEY,
     undefined,
-    { quiet: true }
+    { callerAuth: "network", quiet: true }
   );
 });
 

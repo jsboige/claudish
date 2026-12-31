@@ -473,7 +473,7 @@ async function spin(): Promise<void> {
     false,
     undefined,
     { sonnet: SONNET_NOMINAL },
-    { quiet: true }
+    { callerAuth: "network", quiet: true }
   );
   activeProxy = proxy;
   PROXY_PORT = proxy.port;

@@ -129,7 +129,13 @@ const server = await createProxyServer(
   // with the credential the client arrived with — swapped for
   // ANTHROPIC_API_KEY when it authenticated with a proxy key (#282) — as
   // before the v15 merge.
-  { quiet: false, hostname, relay, apiBillingOptIn: true }
+  // `callerAuth: "network"` (#2153 arbitration): the hub and its sidecars serve
+  // other machines, under a LAN or public name, and authenticate them with the
+  // cluster key and the scoped inbound keys. Upstream's caller-token guard
+  // answers "is this caller the session that started me?" — a question a hub
+  // cannot ask — and would refuse the fleet. The network mode keeps main's
+  // contract: no caller-token guard, the fork's CORS and its full /health body.
+  { quiet: false, hostname, relay, apiBillingOptIn: true, callerAuth: "network" }
 );
 
 console.log(`[claudish-proxy] Standalone proxy running on http://${hostname}:${port}`);

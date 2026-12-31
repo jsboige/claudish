@@ -161,14 +161,30 @@ afterEach(async () => {
 
 describe("#1667 /health carries codexUsage", () => {
   test("before any Codex response: an empty list — the field is there, so a build with it is told from one without", async () => {
-    proxy = await createProxyServer(0, undefined, undefined, false, undefined, {}, { quiet: true });
+    proxy = await createProxyServer(
+      0,
+      undefined,
+      undefined,
+      false,
+      undefined,
+      {},
+      { callerAuth: "network", quiet: true }
+    );
     resetFailoverForTests({});
     const h = await health();
     expect(h.codexUsage).toEqual({ accounts: [] });
   }, 30_000);
 
   test("after a served `cx@` request: the reading, numbers and booleans only — no account id anywhere", async () => {
-    proxy = await createProxyServer(0, undefined, undefined, false, undefined, {}, { quiet: true });
+    proxy = await createProxyServer(
+      0,
+      undefined,
+      undefined,
+      false,
+      undefined,
+      {},
+      { callerAuth: "network", quiet: true }
+    );
     resetFailoverForTests({});
     const response = await post(messagesBody(true));
     expect(response.status).toBe(200);
@@ -195,7 +211,15 @@ describe("#1667 /health carries codexUsage", () => {
   }, 30_000);
 
   test("an unstreamed request reads the same headers (`/compact` is the real caller)", async () => {
-    proxy = await createProxyServer(0, undefined, undefined, false, undefined, {}, { quiet: true });
+    proxy = await createProxyServer(
+      0,
+      undefined,
+      undefined,
+      false,
+      undefined,
+      {},
+      { callerAuth: "network", quiet: true }
+    );
     resetFailoverForTests({});
     const response = await post(messagesBody(false));
     expect(response.status).toBe(200);
@@ -214,7 +238,15 @@ describe("#1667 /health carries codexUsage", () => {
       if (name === "openai-codex") return artifact;
       return originalGetRequestAuth.call(credentials, name, ctx);
     };
-    proxy = await createProxyServer(0, undefined, undefined, false, undefined, {}, { quiet: true });
+    proxy = await createProxyServer(
+      0,
+      undefined,
+      undefined,
+      false,
+      undefined,
+      {},
+      { callerAuth: "network", quiet: true }
+    );
     resetFailoverForTests({});
     const response = await post(messagesBody(true));
     expect(response.status).toBe(200);

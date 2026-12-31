@@ -254,7 +254,7 @@ async function spin(): Promise<void> {
     false,
     undefined,
     { ...NOMINALS },
-    { quiet: true }
+    { callerAuth: "network", quiet: true }
   );
 }
 
