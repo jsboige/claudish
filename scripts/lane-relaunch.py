@@ -83,6 +83,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent
 HOME = Path(os.path.expanduser("~"))
 DASHBOARD_TOOL = "roosync_dashboard"
+# The tag first, or right after the lane's own signature: « **Claude Code @ m:w** — [HANDOVER] ».
+OPENS_WITH_HANDOVER = re.compile(r"[\s*#]*(?:Claude Code @ [\w.:-]+[\s*]*[—–-][\s*]*)?\[HANDOVER\]")
 # Everything a running session exports. Left in, the new session is written as
 # NESTED and the extension's history hides it.
 INHERITED = re.compile(r"^(CLAUDE|ANTHROPIC_|VSCODE_|ELECTRON_|MCP_|AI_AGENT)", re.I)
@@ -204,7 +206,7 @@ def handover_at(transcript):
                 given = block.get("input") or {}
                 if given.get("action") != "append":
                     continue
-                opens = re.match(r"[\s*#]*\[HANDOVER\]", str(given.get("content") or ""))
+                opens = OPENS_WITH_HANDOVER.match(str(given.get("content") or ""))
                 at = record.get("timestamp")
                 if opens or "HANDOVER" in (given.get("tags") or []):
                     last, after = at or last, None
