@@ -735,6 +735,26 @@ describe("#2030 — added once when the request is retried, skips or walks the c
     expect(r.text).not.toContain(NOTE_BODY);
   }, 30_000);
 
+  test("R5-content: a content-refused listed step leaves no compaction note on its unlisted successor", async () => {
+    await spin(
+      { sonnet: NOMINAL },
+      { CLAUDISH_FAILOVER_HAIKU: HAIKU, CLAUDISH_FAILOVER_ACTIVE: "haiku" }
+    );
+    gateOn("h0-ep@*");
+    endpointAnswer.h0 = () =>
+      new Response(JSON.stringify({ code: "DataInspectionFailed", message: "Content refused" }), {
+        status: 400,
+        headers: { "content-type": "application/json" },
+      });
+    const r = await send("claude-haiku-5", condensation(), { system: "You are terse." });
+    expect(r.status).toBe(200);
+    expect(calls.h0).toBe(1);
+    expect(calls.h1).toBe(1);
+    expect(wireLastUserTexts(wireOf("h0")[0]).at(-1)).toBe(`${PROMPT}\n\n${NOTE}`);
+    expect(wireLastUserTexts(wireOf("h1")[0]).at(-1)).toBe(PROMPT);
+    expect(occurrences(wireOf("h1")[0], NOTE_BODY)).toBe(0);
+  }, 30_000);
+
   test("R5c: the #431 skip, both steps listed — the successor carries exactly ONE: its own", async () => {
     await spin(
       { sonnet: NOMINAL },
