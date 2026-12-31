@@ -49,6 +49,8 @@ const TEST_HELPERS_REACHERS: Record<string, string> = {
     "the blind tests' support module (imports pane/test-helpers/hermetic-env.ts and test-helpers/stub-upstream.ts); imported by the hooks/blind/*.blind.test.ts files only",
   "mcp-e2e/runner.ts":
     "the MCP end-to-end runner (`bun run test:mcp`, root package.json) spawns pane/test-helpers/fake-interactive-child.ts by path",
+  "mcp-blackbox/visible-typing-standin.ts":
+    "the visible-typing stand-in child (upstream 15.8.0: a narrow copy of the fake interactive child's transcript routines) — a harness fixture spawned by the mcp-blackbox tests, it imports pane/test-helpers/repl-wrap.js only",
 };
 
 /** A quoted path that names a test-helpers module — an import specifier or a

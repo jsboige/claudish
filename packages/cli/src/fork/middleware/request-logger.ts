@@ -11,6 +11,7 @@ import { mkdirSync } from "node:fs";
 import { writeFile } from "node:fs/promises";
 import { inboundKeyFor } from "../../handlers/shared/inbound-keys.js";
 import { getInstanceId } from "../../instance-id.js";
+import { modelSpecForDisplay } from "../../providers/model-parser.js";
 import { HOPS_HEADER } from "../server/relay.js";
 
 // Capture writes are FIRE-AND-FORGET on purpose. The old writeFileSync stalled the
@@ -309,7 +310,10 @@ export function logRequest(
     // __fixtures__/traffic-format) — the scoped-key attribution (#400) deliberately
     // does NOT add a tag here; it lives in the capture envelope (inbound_key),
     // which is what the traffic-*.ps1 scripts attribute by.
-    `[claudish] [Request] model=${model} handler=${handlerName} src=${src} ${stream} msgs=${msgs} max_tokens=${maxTokens}${machineTag} ua=${ua.slice(0, 80)}\n`
+    // A raw web-address model is shown as origin + model only: a path before the
+    // model can carry a credential (upstream raw-url-chosen blackbox pin, which
+    // the capture payload's own `model` field keeps raw on disk).
+    `[claudish] [Request] model=${modelSpecForDisplay(model)} handler=${handlerName} src=${src} ${stream} msgs=${msgs} max_tokens=${maxTokens}${machineTag} ua=${ua.slice(0, 80)}\n`
   );
 
   // System prompt excerpt (first 300 chars)
