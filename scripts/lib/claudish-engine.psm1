@@ -477,6 +477,25 @@ function Disable-DrainAdmissionFreeze {
     }
 }
 
+function New-EngineRelaunchSettings {
+    <#
+        The settings the relaunch task is registered with. Without them the Task
+        Scheduler applies its own defaults, and two of those reach the engine:
+
+        - Priority 7: Docker Desktop and every process it starts are born
+          BelowNormal. That is what starved the hub's network entry (#1613).
+          5 is Normal.
+        - ExecutionTimeLimit 72 h: the task lasts as long as Docker Desktop
+          does, so the scheduler would end it three days after a relaunch.
+          Zero means no limit.
+
+        The two battery defaults (do not start, stop when unplugged) are cleared
+        for the same reason: this task exists to bring an engine back.
+    #>
+    New-ScheduledTaskSettingsSet -Priority 5 -ExecutionTimeLimit ([TimeSpan]::Zero) `
+        -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ErrorAction Stop
+}
+
 function New-EngineRelaunchRegistration {
     <#
         Registers (without starting) the task that relaunches Docker Desktop in
@@ -503,7 +522,7 @@ function New-EngineRelaunchRegistration {
         [Parameter(Mandatory)][string]$UserId
     )
 
-    # -ErrorAction Stop on all three is load-bearing, not decoration.
+    # -ErrorAction Stop on every call is load-bearing, not decoration.
     # Register-ScheduledTask reports "Access denied" as a NON-TERMINATING error:
     # without this, it prints the failure, the enclosing try/catch never fires,
     # and a registration that did nothing is recorded as a success. Measured on
@@ -513,7 +532,8 @@ function New-EngineRelaunchRegistration {
     # from being the 13:18 failure again.
     $action    = New-ScheduledTaskAction -Execute $ExecutablePath -ErrorAction Stop
     $principal = New-ScheduledTaskPrincipal -UserId $UserId -LogonType Interactive -RunLevel Highest -ErrorAction Stop
-    Register-ScheduledTask -TaskName $TaskName -Action $action -Principal $principal -Force -ErrorAction Stop | Out-Null
+    $settings  = New-EngineRelaunchSettings
+    Register-ScheduledTask -TaskName $TaskName -Action $action -Principal $principal -Settings $settings -Force -ErrorAction Stop | Out-Null
 }
 
 function ConvertFrom-QuserOutput {
