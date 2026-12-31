@@ -815,23 +815,36 @@ async function inPresetMode<T>(runnerTemp: string, body: () => Promise<T> | T): 
   // A former run may have left that directory on disk: the pins must see the launcher create
   // what it hands, so it starts with nothing there.
   rmSync(runnerTemp, { recursive: true, force: true });
+  return underLauncherEnv({ preset: "1", runnerTemp }, body);
+}
+
+/**
+ * Runs `body` under a launcher environment of this file's own — the preset switch (`undefined`:
+ * unset) and `RUNNER_TEMP` — and puts back what the process was handed. This file may itself be
+ * RUN in preset mode: a CI job hands `CLAUDISH_TEST_PRESET_HOME=1` to every process of it. A pin
+ * that means « outside preset mode » has to say so, not presume it of its own process.
+ */
+async function underLauncherEnv<T>(
+  launcher: { preset: string | undefined; runnerTemp: string },
+  body: () => Promise<T> | T
+): Promise<T> {
   const before = {
     preset: process.env.CLAUDISH_TEST_PRESET_HOME,
     runnerTemp: process.env.RUNNER_TEMP,
   };
-  process.env.CLAUDISH_TEST_PRESET_HOME = "1";
-  process.env.RUNNER_TEMP = runnerTemp;
+  setEnv("CLAUDISH_TEST_PRESET_HOME", launcher.preset);
+  process.env.RUNNER_TEMP = launcher.runnerTemp;
   try {
     return await body();
   } finally {
-    for (const [name, value] of [
-      ["CLAUDISH_TEST_PRESET_HOME", before.preset],
-      ["RUNNER_TEMP", before.runnerTemp],
-    ] as const) {
-      if (value === undefined) delete process.env[name];
-      else process.env[name] = value;
-    }
+    setEnv("CLAUDISH_TEST_PRESET_HOME", before.preset);
+    setEnv("RUNNER_TEMP", before.runnerTemp);
   }
+}
+
+function setEnv(name: string, value: string | undefined): void {
+  if (value === undefined) delete process.env[name];
+  else process.env[name] = value;
 }
 
 describe("sliceHome — one sandbox per slice (#641)", () => {
@@ -898,8 +911,12 @@ describe("sliceHome — one sandbox per slice (#641)", () => {
       // A home a test writes under must already be there, as a minted one always is.
       expect(existsSync(home)).toBe(true);
     });
-    // Outside preset mode the child keeps the launcher's own environment.
-    expect(sliceEnv("rest-1of30")).toEqual({});
+    // Outside preset mode the child keeps the launcher's own environment, and nothing is created.
+    // Said under a switch that is unset: this file may itself be running in preset mode.
+    await underLauncherEnv({ preset: undefined, runnerTemp }, () => {
+      expect(sliceEnv("rest-2of30")).toEqual({});
+      expect(existsSync(join(runnerTemp, `${SANDBOX_BASENAME}-rest-2of30`))).toBe(false);
+    });
   });
 });
 
