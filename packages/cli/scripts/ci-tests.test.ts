@@ -2,6 +2,7 @@ import { afterAll, describe, expect, test } from "bun:test";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { SANDBOX_BASENAME, presetRefusal } from "../src/test-sandbox.ts";
 import {
   MAX_ESSENTIAL_PER_CATEGORY,
   type Tier,
@@ -12,6 +13,9 @@ import {
   loadTiers,
   localBunArgs,
   runPool,
+  runSlice,
+  sliceEnv,
+  sliceHome,
   slowCategoryOf,
   takeJobs,
   tierOf,
@@ -804,4 +808,144 @@ describe("--jobs", () => {
     ])
       expect(() => takeJobs(bad)).toThrow(/--jobs/);
   });
+});
+
+/** Runs `body` with the preset switch on and `RUNNER_TEMP` on a directory of this file's own. */
+async function inPresetMode<T>(runnerTemp: string, body: () => Promise<T> | T): Promise<T> {
+  // A former run may have left that directory on disk: the pins must see the launcher create
+  // what it hands, so it starts with nothing there.
+  rmSync(runnerTemp, { recursive: true, force: true });
+  return underLauncherEnv({ preset: "1", runnerTemp }, body);
+}
+
+/**
+ * Runs `body` under a launcher environment of this file's own — the preset switch (`undefined`:
+ * unset) and `RUNNER_TEMP` — and puts back what the process was handed. This file may itself be
+ * RUN in preset mode: a CI job hands `CLAUDISH_TEST_PRESET_HOME=1` to every process of it. A pin
+ * that means « outside preset mode » has to say so, not presume it of its own process.
+ */
+async function underLauncherEnv<T>(
+  launcher: { preset: string | undefined; runnerTemp: string },
+  body: () => Promise<T> | T
+): Promise<T> {
+  const before = {
+    preset: process.env.CLAUDISH_TEST_PRESET_HOME,
+    runnerTemp: process.env.RUNNER_TEMP,
+  };
+  setEnv("CLAUDISH_TEST_PRESET_HOME", launcher.preset);
+  process.env.RUNNER_TEMP = launcher.runnerTemp;
+  try {
+    return await body();
+  } finally {
+    setEnv("CLAUDISH_TEST_PRESET_HOME", before.preset);
+    setEnv("RUNNER_TEMP", before.runnerTemp);
+  }
+}
+
+function setEnv(name: string, value: string | undefined): void {
+  if (value === undefined) delete process.env[name];
+  else process.env[name] = value;
+}
+
+describe("sliceHome — one sandbox per slice (#641)", () => {
+  const preset = (extra: Record<string, string> = {}) => ({
+    CLAUDISH_TEST_PRESET_HOME: "1",
+    ...extra,
+  });
+
+  test("in preset mode a slice's home is beside the job's sandbox and named after the slice", () => {
+    expect(sliceHome("rest-2of30", preset({ RUNNER_TEMP: "/runner/temp" }))).toBe(
+      join("/runner/temp", `${SANDBOX_BASENAME}-rest-2of30`)
+    );
+  });
+
+  test("with no RUNNER_TEMP the home is under the temp directory", () => {
+    expect(sliceHome("idle-1of3", preset(), "/tmp")).toBe(
+      join("/tmp", `${SANDBOX_BASENAME}-idle-1of3`)
+    );
+  });
+
+  test("two slices never share a home, and neither is the job's own sandbox", () => {
+    const env = preset({ RUNNER_TEMP: "/runner/temp" });
+    const homes = ["rest-1of10", "rest-2of10", "rest-11of10"].map((label) => sliceHome(label, env));
+    expect(new Set(homes).size).toBe(3);
+    expect(homes).not.toContain(join("/runner/temp", SANDBOX_BASENAME));
+  });
+
+  test("outside preset mode nothing is overridden: the child keeps the launcher's home", () => {
+    expect(sliceHome("rest-2of30", { RUNNER_TEMP: "/runner/temp" })).toBeUndefined();
+    // Only the literal "1" is the preset; any other spelling leaves the home alone.
+    expect(
+      sliceHome("rest-2of30", { CLAUDISH_TEST_PRESET_HOME: "true", RUNNER_TEMP: "/runner/temp" })
+    ).toBeUndefined();
+  });
+
+  test("the preset guard admits the home a slice is given: a refused home turns a whole slice red", () => {
+    // On a runner the basename rule is relaxed; on a developer's machine it is not. Both admit it.
+    expect(
+      presetRefusal({
+        sandbox: sliceHome("rest-21of30", preset({ RUNNER_TEMP: "/runner/temp" }))!,
+        tmpDir: "/tmp",
+        runnerTemp: "/runner/temp",
+        githubActions: true,
+      })
+    ).toBeNull();
+    expect(
+      presetRefusal({
+        sandbox: sliceHome("rest-21of30", preset(), "/tmp")!,
+        tmpDir: "/tmp",
+        githubActions: false,
+      })
+    ).toBeNull();
+    // The control: the same guard, on the real home of an operator, refuses.
+    expect(
+      presetRefusal({ sandbox: "/home/operator", tmpDir: "/tmp", githubActions: false })
+    ).toMatch(/neither under/);
+  });
+
+  test("sliceEnv hands that home under HOME alone, and creates it on the way", async () => {
+    const runnerTemp = join(dir, "slice-env-runner-temp");
+    await inPresetMode(runnerTemp, () => {
+      const home = join(runnerTemp, `${SANDBOX_BASENAME}-rest-1of30`);
+      expect(sliceEnv("rest-1of30")).toEqual({ HOME: home });
+      // A home a test writes under must already be there, as a minted one always is.
+      expect(existsSync(home)).toBe(true);
+    });
+    // Outside preset mode the child keeps the launcher's own environment, and nothing is created.
+    // Said under a switch that is unset: this file may itself be running in preset mode.
+    await underLauncherEnv({ preset: undefined, runnerTemp }, () => {
+      expect(sliceEnv("rest-2of30")).toEqual({});
+      expect(existsSync(join(runnerTemp, `${SANDBOX_BASENAME}-rest-2of30`))).toBe(false);
+    });
+  });
+});
+
+describe("a preset-mode slice runs on its own home", () => {
+  test("runSlice hands its child the slice's home, and the child's `os.homedir()` is that home", async () => {
+    const runnerTemp = join(dir, "runner-temp");
+    const report = join(dir, "slice-home.txt");
+    const file = join(dir, "slice-home.test.ts");
+    // The home is read in the CHILD, after its preloads: what the slice ran on, not what was asked.
+    writeFileSync(
+      file,
+      'import { test } from "bun:test";\n' +
+        'import { existsSync, writeFileSync } from "node:fs";\n' +
+        'import { homedir } from "node:os";\n' +
+        `test("home", () => {\n` +
+        `  writeFileSync(${JSON.stringify(report)}, JSON.stringify({ homedir: homedir(), HOME: process.env.HOME ?? null, homeExists: existsSync(homedir()) }));\n` +
+        "});\n"
+    );
+    await inPresetMode(runnerTemp, async () => {
+      // The child's own preload gates the home: one it refuses fails the test, so exit 0 is part
+      // of the pin. `runner-temp` sits under the temp directory, where the preloads KEEP the home
+      // they are handed (under their temporary roots) — the layout in which a shared HOME is real.
+      expect(await runSlice("rest-1of1", [file], [], true)).toBe(0);
+    });
+    const home = join(runnerTemp, `${SANDBOX_BASENAME}-rest-1of1`);
+    expect(JSON.parse(readFileSync(report, "utf8"))).toEqual({
+      homedir: home,
+      HOME: home,
+      homeExists: true,
+    });
+  }, 60_000);
 });

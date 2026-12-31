@@ -406,6 +406,20 @@ an armed role still diverts it exactly as before. `a@<id>` and `api@<id>` are no
 they name the Claude API as always. `anthropic/<id>` is an OpenRouter vendor path, not this
 spelling.
 
+**A launch that signs with a Claude login only refuses `anthropic@<id>` without a login.** #1855
+keeps the launch's rule for that request too. On the MCP server's proxies, the TUI's and `--probe`'s
+probe proxies, `serve` without the API-billing opt-in and a launch that runs Claude on its login (a
+Claude subscription launch, or a Claude model or tier without `--anthropic-api-billing`), native
+requests are signed with a Claude Code login only. There a request that names `anthropic@<id>` is
+served only when it carries that login — never on your API key — and is refused with HTTP 401
+otherwise. The MCP server's `run_prompt` sends no login with the request it makes, so
+`anthropic@<id>` always gets that 401 there. The refusal names the Claude API and a launch that
+serves it on your key (`claudish --model anthropic@<id>`); it does not send you back to
+`anthropic@<id>`, which the same launch refuses. Upstream's blind suite expects otherwise in two
+titles, `runPromptViaProxy still signs an explicit anthropic@ spec with the API key` and
+`ensureProbeProxy still signs an explicit anthropic@ spec with the API key`: against this fork they
+fail, and this fork's copy of `proxy-caller-check.blind.test.ts` asserts the 401 instead.
+
 **Launching.**
 
 ```bash

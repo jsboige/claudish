@@ -35,7 +35,9 @@
  * run as concurrent `bun test` processes, each output line prefixed with its label. `--jobs N`
  * runs at most N of them at once, in the listed order; without it they all start together. `{label}` in
  * a passed-through argument becomes the label (`pane-2of6`), so each process can write its own
- * `--reporter-outfile`. The exit code is non-zero when any process fails.
+ * `--reporter-outfile`. In preset mode (`CLAUDISH_TEST_PRESET_HOME=1`) each process is also handed
+ * a sandbox home of its own (`sliceHome`), so two concurrent slices can never share one. The exit
+ * code is non-zero when any process fails.
  *
  * Slices are balanced by the measured seconds in ci-test-times.json, which `--update-times`
  * rewrites from Bun junit reports. A file missing from the table weighs 1 s, so a stale table
@@ -49,10 +51,11 @@
  * last nightly part (scripts/test-macos.ts).
  */
 import { type ChildProcess, spawn } from "node:child_process";
-import { readFileSync, rmSync, writeFileSync } from "node:fs";
-import { constants as osConstants } from "node:os";
+import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { constants as osConstants, tmpdir } from "node:os";
 import { join, resolve as resolvePath } from "node:path";
 import type { Readable } from "node:stream";
+import { SANDBOX_BASENAME } from "../src/test-sandbox.ts";
 import { takeTestSlot } from "./test-slots.ts";
 
 const CLI = join(import.meta.dir, "..");
@@ -840,6 +843,44 @@ export async function watchSlice(
 }
 
 /**
+ * The home a slice is handed when the launcher was started in preset mode; `undefined` otherwise.
+ *
+ * The workflow hands ONE sandbox to a job (`test.yml`: `HOME="$RUNNER_TEMP/claudish-test-home"`)
+ * and a job runs up to three slices at once. Whether those slices then share it is not decided
+ * here: upstream's preload (`scripts/test-preload.ts`) keeps an inherited `HOME` that is under its
+ * temporary roots and gives every process a home of its own otherwise, and on a bun that freezes
+ * `os.homedir()` at boot a kept HOME is the one the whole process runs on. So the sharing depends
+ * on the runner's layout and on the bun version — two things no test should rest on. The launcher
+ * now hands each slice a sandbox of its own, beside the job's and named after the slice, so two
+ * slices cannot share one whatever either of them is.
+ *
+ * What makes it work: the preset guard admits any `claudish-test-home[-*]` directory under the
+ * temp roots (`src/test-sandbox.ts`, `presetRefusal`), and the home must be the child's own
+ * environment — bun reads it at boot, and the preloads (`scripts/test-preload.ts`, then
+ * `src/test-preload.ts`) own every other spelling (`USERPROFILE` on Windows).
+ */
+export function sliceHome(
+  label: string,
+  env: Record<string, string | undefined> = process.env,
+  tempDir: string = tmpdir()
+): string | undefined {
+  if (env.CLAUDISH_TEST_PRESET_HOME !== "1") return undefined;
+  return join(env.RUNNER_TEMP || tempDir, `${SANDBOX_BASENAME}-${label}`);
+}
+
+/**
+ * The environment patch a preset-mode slice is handed: the home `sliceHome` names, created on
+ * the way (a home a test writes under must already be there, as a minted one always is). Empty
+ * outside preset mode — the child then keeps the launcher's own environment.
+ */
+export function sliceEnv(label: string): Record<string, string> {
+  const home = sliceHome(label);
+  if (!home) return {};
+  mkdirSync(home, { recursive: true });
+  return { HOME: home };
+}
+
+/**
  * Runs one slice as a `bun test` process, the leader of a process group of its own, and returns
  * its exit code. A process still running at `deadlineMs` is stopped with its group, SIGTERM and
  * then SIGKILL after `graceMs`, and the slice fails with a `(fail)` line naming the file whose
@@ -869,9 +910,11 @@ export async function runSlice(
   // without it the shard runner is the one entry point that could still let a
   // parasite repo-root `.env` load into the child.
   const out = prefixed ? "pipe" : "inherit";
+  // In preset mode this slice is handed its own home (`sliceEnv`). `HOME` is the spelling the
+  // preloads read; they set the others (`src/test-preload.ts`).
   const proc = spawn(process.execPath, ["--no-env-file", "test", ...args, ...files], {
     cwd: CLI,
-    env: { ...process.env },
+    env: { ...process.env, ...sliceEnv(label) },
     stdio: ["inherit", out, out],
     detached: true,
   });

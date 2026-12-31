@@ -193,13 +193,15 @@ export const CLAUDE_LOGIN_BEARER = /^Bearer\s+sk-ant-oat\d+-/i;
  *   it arrived with neither `authorization` nor `x-api-key`.
  * - `login-only`: the Claude subscription. Only a Claude login bearer is sent; an
  *   inbound `x-api-key` and any other bearer are dropped, and nothing is ever
- *   signed with an API key. A request with no login is refused.
+ *   signed with an API key. A request with no login is refused. On that rule a
+ *   request that names the Claude API itself (`explicitApiSpec`) is refused with
+ *   its own text, and served like any other.
  * - `launch-key`: the Claude API launch. Every inbound credential is dropped and
  *   the request is signed with the key the launch resolved.
  */
 export type NativeSigning =
   | { kind: "inbound"; fallbackKey: () => Promise<string | undefined> }
-  | { kind: "login-only" }
+  | { kind: "login-only"; explicitApiSpec?: true }
   | { kind: "launch-key"; key: () => string };
 
 /** The Claude subscription's signing, shared because it carries no state. */
@@ -222,8 +224,55 @@ export const CLAUDE_SUBSCRIPTION_API_KEY_REQUEST =
   "anthropic@<id> for the Claude API, or, for a bare Claude model name, pass " +
   "--anthropic-api-billing to bill the key.";
 
+/**
+ * Why a request that names the Claude API (`anthropic@<id>`, #1855) is answered
+ * 401 by a launch whose rule is `login-only`: the MCP server's proxies, the TUI's
+ * and `--probe`'s probe proxies, `serve` without the API-billing opt-in, a
+ * launch that runs Claude on its login. Such a launch never signs with an API
+ * key, so the bare name's text would send the caller back to the very spelling
+ * just refused. These texts name what was asked, what the launch signs with, and
+ * a launch that serves the Claude API on a key. Their wording never reads as a
+ * spent allowance: the answer is a 401.
+ */
+export const CLAUDE_API_SPEC_NO_LOGIN =
+  "Claude API request: anthropic@<id> names the Claude API, but this launch signs its Claude " +
+  "requests with a Claude Code login only, never with an API key, and this request carries no " +
+  "login. The Claude API is served by a launch that signs with your key, such as claudish " +
+  "--model anthropic@<id>.";
+
+/** {@link CLAUDE_API_SPEC_NO_LOGIN} for a request that carries an API key (`x-api-key`) and no login. */
+export const CLAUDE_API_SPEC_API_KEY_REQUEST =
+  "Claude API request: anthropic@<id> names the Claude API, but this launch signs its Claude " +
+  "requests with a Claude Code login only, never with an API key: the key this request carries " +
+  "(x-api-key) is not used here. The Claude API is served by a launch that signs with your key, " +
+  "such as claudish --model anthropic@<id>.";
+
 /** The Context key the request's signing is set under, for the native handler. */
 export const NATIVE_SIGNING_KEY = "nativeSigning" as const;
+
+/**
+ * The signing of a request that names the Claude API (`anthropic@<id>`, #1855)
+ * on a launch whose rule is `login-only`: that rule, marked. It serves exactly
+ * what `LOGIN_ONLY_SIGNING` serves (a Claude login alone); only its refusal
+ * differs. The route sets it; no launch is started with it.
+ */
+export const API_SPEC_LOGIN_ONLY_SIGNING: NativeSigning = {
+  kind: "login-only",
+  explicitApiSpec: true,
+};
+
+/**
+ * The 401 text of a `login-only` request that carries no Claude login: the
+ * Claude API's when the request names it (`explicitApiSpec`), else the Claude
+ * subscription's. First text for a request that carries an API key, second for
+ * one that carries no credential the rule could use.
+ */
+function loginOnlyRefusal(rule: { explicitApiSpec?: true }, carriesKey: boolean): string {
+  const texts = rule.explicitApiSpec
+    ? [CLAUDE_API_SPEC_API_KEY_REQUEST, CLAUDE_API_SPEC_NO_LOGIN]
+    : [CLAUDE_SUBSCRIPTION_API_KEY_REQUEST, CLAUDE_SUBSCRIPTION_NO_LOGIN];
+  return carriesKey ? texts[0] : texts[1];
+}
 
 /** Set the signing the native handler uses for the request on `c`. */
 export function setNativeSigning(c: Context, signing: NativeSigning): void {
@@ -288,9 +337,7 @@ export async function buildForwardRequest(
       if (!isLogin || inbound.authorization === undefined) {
         const carriesKey =
           inbound["x-api-key"] !== undefined && inbound.authorization === undefined;
-        return {
-          refused: carriesKey ? CLAUDE_SUBSCRIPTION_API_KEY_REQUEST : CLAUDE_SUBSCRIPTION_NO_LOGIN,
-        };
+        return { refused: loginOnlyRefusal(signing, carriesKey) };
       }
       headers.authorization = inbound.authorization;
       break;

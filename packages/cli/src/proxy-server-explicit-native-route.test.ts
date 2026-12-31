@@ -73,6 +73,34 @@
  *    spelling is a follow-up candidate — its `:N` was NOT measured.
  *  - `a@<id>` / `api@<id>` (v15-only synonyms of the Claude API) keep the
  *    base's route: not named by #1855, a role mapping can still catch them.
+ *
+ * Follow-up of #2153 (31/12) — the refusal on a launch that signs `login-only`
+ * (L1–L8, last block): #1855 keeps the launch's rule, and the MCP server's
+ * proxies, the probe proxies, `serve` without the opt-in and a launch that runs
+ * Claude on its login sign with a Claude login only. There an `anthropic@<id>`
+ * request is refused without a login, and its 401 used to advise
+ * `anthropic@<id>` — the spelling that launch refuses too. It now carries the
+ * Claude API's own texts (`CLAUDE_API_SPEC_NO_LOGIN`,
+ * `CLAUDE_API_SPEC_API_KEY_REQUEST`); the rule itself is unchanged (decision on
+ * #2153: accepted divergence from upstream, whose two `still signs an explicit
+ * anthropic@ spec with the API key` titles fail against this fork on purpose).
+ *
+ * Mutation proofs of that block (each applied alone to ONE production file,
+ * anthropic-forward.ts or proxy-server.ts, the file restored by copy after each
+ * and sha256-compared; unmutated 28 pass before and after: 12 mutants, 12
+ * killed, bench in the PR body):
+ *  A1   the explicit texts are never chosen  → L1 L2 L3 L4
+ *  A2   the two explicit texts swapped         → L1 L2 L3 L4
+ *  A3   the marked rule refuses a login too    → L5
+ *  A4   the text advises anthropic@ again      → L8
+ *  A5   the text advises --anthropic-api-billing → L8
+ *  A6   the text reads as a spent allowance    → L8
+ *  A7   the mark is never set on the rule      → L1 L2 L3 L4 L8
+ *  P1   the route does not mark login-only     → L1 L2 L3 L4
+ *  P2   the route marks every launch           → V5 V9 L7
+ *  P3   the route marks every launch but login-only → V5 V9 L1 L2 L3 L4 L7
+ *  P4   count_tokens ignores the route's signing → L4
+ *  P5   a claude@<id> request is marked as well → L6
  */
 
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
@@ -82,9 +110,20 @@ import { gunzipSync } from "node:zlib";
 import {
   getActiveFailovers,
   getSessionDwellPinForTests,
+  isQuotaExhaustion,
   resetFailoverForTests,
   setRoleNominalResolver,
 } from "./fork/failover.js";
+import {
+  API_SPEC_LOGIN_ONLY_SIGNING,
+  CLAUDE_API_SPEC_API_KEY_REQUEST,
+  CLAUDE_API_SPEC_NO_LOGIN,
+  CLAUDE_SUBSCRIPTION_API_KEY_REQUEST,
+  CLAUDE_SUBSCRIPTION_NO_LOGIN,
+  LOGIN_ONLY_SIGNING,
+  type NativeSigning,
+} from "./handlers/shared/anthropic-forward.js";
+import { isQuotaExhaustionError } from "./handlers/shared/quota-exhaustion.js";
 import type { ClaudishProfileConfig } from "./profile-config.js";
 import { ensureEndpointsRegistered } from "./providers/endpoint-registration.js";
 import * as proxyServer from "./proxy-server.js";
@@ -281,6 +320,8 @@ interface StartOptions {
   lineup?: Array<{ model: string; label: string }>;
   /** Set in the process BEFORE the proxy is built. */
   env?: Record<string, string>;
+  /** The launch's native signing; unset is the proxy's `inbound` rule. */
+  signing?: NativeSigning;
 }
 
 async function start(opts: StartOptions = {}): Promise<void> {
@@ -292,6 +333,7 @@ async function start(opts: StartOptions = {}): Promise<void> {
     callerAuth: "network",
     quiet: true,
     ...(opts.lineup ? { modelLineup: opts.lineup } : {}),
+    ...(opts.signing ? { nativeSigning: opts.signing } : {}),
   });
   proxyPort = Number(new URL(proxy.url).port);
   // createProxyServer reads the process env; the cascade is armed afterwards.
@@ -837,5 +879,127 @@ describe("wiring (#1855 port)", () => {
     expect(shadowedAt).toBeLessThan(markersAt);
     expect(markersAt).toBeLessThan(nativeAt);
     expect(nativeAt).toBeLessThan(routeAt);
+  });
+});
+
+// ─── the refusal on a launch that signs login-only ───────────────────────────
+
+describe("the refusal of an anthropic@<id> request on a launch that signs login-only", () => {
+  // #1855 keeps the launch's rule for the request, and some launches sign with a
+  // Claude login only: the MCP server's two proxies, the TUI's and `--probe`'s
+  // probe proxies, `serve` without the API-billing opt-in, a launch that runs
+  // Claude on its login. There the request is refused whenever it carries no
+  // Claude login, and its 401 must not advise `anthropic@<id>` — the spelling
+  // that launch refuses too (the bare name's text did). Built here in the fleet
+  // auth mode like every proxy of this file: the signing rule reads no auth mode.
+  const ID = "claude-sonnet-5-6";
+  const SPEC = `anthropic@${ID}`;
+  /** Anthropic's key shape, a stub: a login-only launch must never send it. */
+  const CALLER_KEY = "sk-ant-api03-caller-stub";
+  const LAUNCH_KEY = "sk-ant-api03-launch-stub";
+
+  /** The message of the 401 `authentication_error` the request is answered with. */
+  async function refusal(
+    path: string,
+    model: string,
+    headers: Record<string, string> = {}
+  ): Promise<string> {
+    const r = await post(path, model, headers, "hi", false);
+    expect(r.status).toBe(401);
+    const body = (await r.json()) as { error: { type: string; message: string } };
+    expect(body.error.type).toBe("authentication_error");
+    return body.error.message;
+  }
+
+  test("L1: no login — 401 with the Claude API's own text, nothing upstream, the process's key never used", async () => {
+    await start({ signing: LOGIN_ONLY_SIGNING });
+    expect(await refusal("/v1/messages", SPEC)).toBe(CLAUDE_API_SPEC_NO_LOGIN);
+    expect(calls).toEqual([]);
+  });
+
+  test("L2: an API key and no login — 401, the key is not used", async () => {
+    await start({ signing: LOGIN_ONLY_SIGNING });
+    expect(await refusal("/v1/messages", SPEC, { "x-api-key": CALLER_KEY })).toBe(
+      CLAUDE_API_SPEC_API_KEY_REQUEST
+    );
+    expect(calls).toEqual([]);
+  });
+
+  test("L3: a bearer that is not a Claude login is no login", async () => {
+    await start({ signing: LOGIN_ONLY_SIGNING });
+    expect(
+      await refusal("/v1/messages", SPEC, { authorization: "Bearer not-a-claude-login" })
+    ).toBe(CLAUDE_API_SPEC_NO_LOGIN);
+    expect(calls).toEqual([]);
+  });
+
+  test("L4: count_tokens answers the same on both credentials", async () => {
+    await start({ signing: LOGIN_ONLY_SIGNING });
+    const path = "/v1/messages/count_tokens";
+    expect(await refusal(path, SPEC)).toBe(CLAUDE_API_SPEC_NO_LOGIN);
+    expect(await refusal(path, SPEC, { "x-api-key": CALLER_KEY })).toBe(
+      CLAUDE_API_SPEC_API_KEY_REQUEST
+    );
+    expect(calls).toEqual([]);
+  });
+
+  test("L5 (control): with a Claude login the request is served, on that login alone", async () => {
+    await start({ signing: LOGIN_ONLY_SIGNING });
+    const r = await post("/v1/messages", SPEC, { "x-api-key": CALLER_KEY });
+    expect(r.status).toBe(200);
+    expect(r.headers.get("x-claudish-served-model")).toBe(ID);
+    expect(calls).toEqual([nativeCall("/v1/messages", ID)]);
+  });
+
+  test("L6 (control): a `claude@<id>` request on the same launch keeps the subscription's texts", async () => {
+    // No mapping and no armed cascade: a `claude@<id>` request keeps its role,
+    // and this harness's sonnet nominal (or armed step) would serve it instead
+    // of letting the refusal show.
+    await start({ map: {}, cascade: {}, signing: LOGIN_ONLY_SIGNING });
+    const sub = `claude@${ID}`;
+    expect(await refusal("/v1/messages", sub)).toBe(CLAUDE_SUBSCRIPTION_NO_LOGIN);
+    expect(await refusal("/v1/messages", sub, { "x-api-key": CALLER_KEY })).toBe(
+      CLAUDE_SUBSCRIPTION_API_KEY_REQUEST
+    );
+    expect(calls).toEqual([]);
+  });
+
+  test("L7 (control): on a launch that signs with its key the same keyless request is served on that key", async () => {
+    await start({ signing: { kind: "launch-key", key: () => LAUNCH_KEY } });
+    const r = await post("/v1/messages", SPEC, {}, "hi", false);
+    expect(r.status).toBe(200);
+    expect(calls).toEqual([
+      {
+        lane: "native",
+        path: "/v1/messages",
+        model: ID,
+        authorization: null,
+        xApiKey: LAUNCH_KEY,
+      },
+    ]);
+  });
+
+  test("L8: the Claude API texts advise no spelling or flag these launches refuse, and read as no spent allowance", () => {
+    for (const text of [CLAUDE_API_SPEC_NO_LOGIN, CLAUDE_API_SPEC_API_KEY_REQUEST]) {
+      // The bare names' advice, which loops on a login-only launch.
+      expect(text).not.toContain("anthropic@<id> for the Claude API");
+      expect(text).not.toContain("--anthropic-api-billing");
+      // What they say instead: the request, the launch's rule, a launch that
+      // serves the Claude API on a key.
+      expect(text).toContain("Claude API request: anthropic@<id> names the Claude API");
+      expect(text).toContain("Claude Code login only, never with an API key");
+      expect(text).toMatch(
+        /a launch that signs with your key, such as claudish --model anthropic@<id>\.$/
+      );
+      // Load-bearing wording: this answer is a 401, and one that reads as a
+      // spent allowance would arm a cascade.
+      expect(isQuotaExhaustionError(401, text)).toBe(false);
+      expect(isQuotaExhaustion(401, text)).toBe(false);
+    }
+    // The two differ by the credential the request carried, as the bare names' do.
+    expect(CLAUDE_API_SPEC_NO_LOGIN).toContain("this request carries no login");
+    expect(CLAUDE_API_SPEC_API_KEY_REQUEST).toContain("(x-api-key) is not used here");
+    // The marked rule is the launch's own, marked and nothing else.
+    expect(API_SPEC_LOGIN_ONLY_SIGNING).toEqual({ kind: "login-only", explicitApiSpec: true });
   });
 });
