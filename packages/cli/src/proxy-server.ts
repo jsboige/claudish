@@ -79,6 +79,7 @@ import {
   refuseAfterStop,
   shutdownRefuseEnabled,
 } from "./fork/server/shutdown-refusal.js";
+import { applyKeepAliveTimeout } from "./fork/server/keep-alive.js";
 import {
   announcedWallResetFor,
   anthropicUsageHealth,
@@ -5779,6 +5780,9 @@ export async function createProxyServer(
     port,
     hostname: hostnameConfig.hostname,
   });
+
+  // #1673 — keep an idle connection longer than the front that reuses it.
+  applyKeepAliveTimeout(server);
 
   // Port resolution
   const addr = server.address();

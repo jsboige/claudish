@@ -545,6 +545,9 @@ services:
       - CLAUDISH_UPSTREAM_COMPRESS=${CLAUDISH_UPSTREAM_COMPRESS:-}
       - CLAUDISH_UPSTREAM_COMPRESS_MIN_BYTES=${CLAUDISH_UPSTREAM_COMPRESS_MIN_BYTES:-}
       - CLAUDISH_STALL_THRESHOLD_MS=${CLAUDISH_STALL_THRESHOLD_MS:-}
+      # #1673: how long an idle client connection stays open. Must exceed what the
+      # front keeps its pooled connections (IIS/WinHTTP). Unset = 130000.
+      - CLAUDISH_KEEPALIVE_TIMEOUT_MS=${CLAUDISH_KEEPALIVE_TIMEOUT_MS:-}
       # #630 — bound on the proxy's graceful shutdown (ms), the complement of
       # stop_grace_period above: how long shutdown() waits for consumable work
       # (a request fully received whose response is still being written) before
