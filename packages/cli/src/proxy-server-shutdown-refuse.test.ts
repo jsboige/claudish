@@ -197,7 +197,7 @@ async function spin(): Promise<ProxyServer> {
     false,
     undefined,
     undefined,
-    { quiet: true }
+    { callerAuth: "network", quiet: true }
   );
   return activeProxy;
 }

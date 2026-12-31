@@ -629,6 +629,27 @@ describe("request-logger stdout format (pinning — RSM consumer contract)", () 
     expect(m![7]).toBeUndefined();
   });
 
+  // #2153 arbitration — the refresh logs `modelSpecForDisplay(model)` (15.8.0)
+  // where main logged the raw spec. For a SIMPLE model (a plain id, no URL, no
+  // marker) the display is the id itself, so the two traffic readers —
+  // `scripts/traffic-live.ps1` (`model=([^\s]+)`) and `claudish_traffic`'s
+  // REQUEST_RE (`model=(\S+)`) — still read the same token from the same line.
+  it("a simple model is logged verbatim and both traffic readers extract the same id", () => {
+    const psRe = /model=([^\s]+)/;
+    for (const model of ["glm-5.3", "claude-sonnet-5", "gpt-4o"]) {
+      const line = captureRequestLine(
+        { model, stream: true, messages: [{ role: "user", content: "x" }], max_tokens: 16 },
+        "ComposedHandler",
+        {}
+      );
+      const ps = psRe.exec(line)?.[1];
+      const rsm = consumerRe.exec(line)?.[1];
+      expect(ps).toBe(model);
+      expect(rsm).toBe(model);
+      expect(ps).toBe(rsm!);
+    }
+  });
+
   it("documented fixtures in __fixtures__/traffic-format still match the contract", () => {
     const fixture = readFileSync(
       join(import.meta.dir, "../../../__fixtures__/traffic-format/request-lines.txt"),

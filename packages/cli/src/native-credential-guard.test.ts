@@ -154,7 +154,7 @@ async function spin(anthropicApiKey?: string): Promise<void> {
     false,
     anthropicApiKey,
     undefined,
-    { quiet: true }
+    { callerAuth: "network", quiet: true }
   );
 }
 

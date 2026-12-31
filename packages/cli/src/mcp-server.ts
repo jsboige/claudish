@@ -25,7 +25,7 @@ import {
 } from "./auth/accounts/allowance-report-schema.js";
 import { prehydrateCredentialsForSpawn } from "./auth/credentials/prehydrate.js";
 import { setCredentialPromptRole } from "./auth/credentials/prompt-role.js";
-import { realValueFor } from "./env-placeholder.js";
+import { LOGIN_ONLY_SIGNING } from "./handlers/shared/anthropic-forward.js";
 // SSE spec: the space after `data:` is optional — parseAnthropicSse reads both
 // forms through the shared helper (upstream 3dbd3167; pin re-added with this
 // file's suite, #1054 CR B5).
@@ -90,8 +90,10 @@ import {
   ensureSwept,
   installPaneShutdownHooks,
   isReplayId,
+  modelAddressesInFlags,
   sockRootFor,
 } from "./pane/index.js";
+import { parseViewTarget } from "./pane/view-contract.js";
 import { findAvailablePort } from "./port-manager.js";
 import { getRunModelMapping, loadConfig } from "./profile-config.js";
 import { readAllModelsCache, readDiskCatalog } from "./providers/all-models-cache.js";
@@ -115,7 +117,13 @@ import { ensureEndpointsRegistered } from "./providers/endpoint-registration.js"
 // old shared-file writes were clobbering each other.
 import { loadMcpModelsList } from "./providers/mcp-models-list.js";
 import { compareByReleaseDateDesc } from "./providers/model-ordering.js";
-import { isLocalProviderName, parseModelChain, parseModelSpec } from "./providers/model-parser.js";
+import {
+  isLocalProviderName,
+  modelSpecForMessage,
+  modelSpecNamesRawUrl,
+  parseModelChain,
+  parseModelSpec,
+} from "./providers/model-parser.js";
 import {
   claudeSubscriptionInner,
   claudeSubscriptionSpecRefusal,
@@ -131,6 +139,7 @@ import {
 import { probeLink } from "./providers/probe-live.js";
 import type { ProbeTarget } from "./providers/probe-runner.js";
 import { BUILTIN_PROVIDERS } from "./providers/provider-definitions.js";
+import { rawUrlSpecRefusal } from "./providers/provider-registry.js";
 import { catalogModelId, gatherRouteCandidates } from "./providers/route-candidates.js";
 import {
   DEFAULT_FALLBACK_PROVIDER,
@@ -152,6 +161,7 @@ import {
   beginTeamCall,
   cancelTeamRun,
   captureTeamSlot,
+  followTeamPaneSize,
   getStatus,
   isSupersededRun,
   judgeResponses,
@@ -170,6 +180,8 @@ import {
   startModels,
   summarise,
   teamLiveMaps,
+  teamPaneAttached,
+  teamPaneInput,
   teamRunRow,
   teamRunRowFromDisk,
   teamViewSlot,
@@ -184,6 +196,8 @@ import { ViewClaims } from "./view/view-claims.js";
 import { ViewDirectory } from "./view/view-directory.js";
 import { ViewFeed } from "./view/view-feed.js";
 import { ViewServer } from "./view/view-server.js";
+import { selfArgv } from "./visible/self-argv.js";
+import { VisibleSessions } from "./visible/visible-sessions.js";
 
 // No `.env` load here. `index.ts` loads the working directory's `.env` through the
 // allowlist (dotenv-allowlist.ts) before it imports this module, and that is the only
@@ -311,9 +325,15 @@ async function getProxy(): Promise<ProxyServer> {
       process.env.OPENROUTER_API_KEY,
       undefined, // no default model — each call specifies its own
       false, // not monitor mode
-      realValueFor("ANTHROPIC_API_KEY", process.env.ANTHROPIC_API_KEY),
+      undefined, // no Anthropic key: a bare Claude name never reaches this proxy
       undefined, // no model map
-      { quiet: true, hostMode: "mcp" }
+      // run_prompt has checked the model before it asks (`modelChoiceProblems`).
+      {
+        quiet: true,
+        hostMode: "mcp",
+        nativeSigning: LOGIN_ONLY_SIGNING,
+        requestNamesModel: true,
+      }
     );
     proxyInstance = proxy;
     return proxy;
@@ -336,9 +356,15 @@ function getProbeProxy(): Promise<ProxyServer> {
       process.env.OPENROUTER_API_KEY,
       undefined,
       false,
-      realValueFor("ANTHROPIC_API_KEY", process.env.ANTHROPIC_API_KEY),
+      undefined, // no Anthropic key: a native link is never probed
       undefined,
-      { quiet: true, hooks: false, hostMode: "mcp", probeProxy: true }
+      {
+        quiet: true,
+        hooks: false,
+        hostMode: "mcp",
+        probeProxy: true,
+        nativeSigning: LOGIN_ONLY_SIGNING,
+      }
     );
   })().catch((err) => {
     // A later preflight may retry the start.
@@ -577,6 +603,9 @@ export const NEXT_STEP: Record<FailureReason, string> = {
     "neither the reply (assistant text after the task was read) nor any file the slot wrote " +
     "with Write matched — the model did not produce it. Re-prompt with the required format " +
     "restated; do NOT count this slot as a vote",
+  conversation_left:
+    "the user left this session's conversation in its own pane (/clear or /resume); what it " +
+    "had answered until then is kept. Start a new session if you need more",
 };
 
 // The preflight "no route" cell moved to `providers/preflight-chain.ts` with the
@@ -837,16 +866,17 @@ export function userRequiredProvidersArg(
 
 /**
  * The tool error for the first caller-given spec `claude@` cannot serve, or that
- * names a custom endpoint a Claude builtin took over (`shadowedEndpointRefusal`),
+ * names a custom endpoint a Claude builtin took over (`shadowedEndpointRefusal`), or
+ * a web address claudish cannot serve (`rawUrlSpecRefusal`),
  * checked on the strings exactly as given, before any provider strip, model-choice stop or
  * effort question, so nothing is started for it. Undefined when every spec passes.
  */
 export function claudeSpecRefusalResult(
   given: readonly string[]
 ): { content: Array<{ type: "text"; text: string }>; isError: true } | undefined {
-  const shadowed = shadowedEndpointRefusal(given);
-  if (shadowed) {
-    return { content: [{ type: "text" as const, text: `Error: ${shadowed}` }], isError: true };
+  const refused = shadowedEndpointRefusal(given) ?? rawUrlSpecRefusal(given);
+  if (refused) {
+    return { content: [{ type: "text" as const, text: `Error: ${refused}` }], isError: true };
   }
   for (const spec of given) {
     const refusal = claudeSubscriptionSpecRefusal(spec);
@@ -993,6 +1023,8 @@ export interface ModelChoiceProblem {
   kind: "unknown_model" | "not_recommended";
   /** Recommended ids of the same family or vendor, newest first. */
   matching: string[];
+  /** True for a web address; `spec` then shows its origin only. */
+  address?: boolean;
 }
 
 /**
@@ -1028,18 +1060,28 @@ function bareNameVerdict(
  * `pairs` holds each spec as the caller wrote it and as it will run (provider
  * removed). Never refused: a model the user named (`required`), an explicit
  * `provider@`, a chain, a native Claude name, a name a user routing rule routes or
- * an account's dynamic models catalog carries, and anything at all when no
+ * an account's dynamic models catalog carries, and any name at all when no
  * recommended list exists.
+ *
+ * A web address the user did not name is always refused: the caller would choose the
+ * host the prompt goes to. It is shown by its origin only.
  */
 export function modelChoiceProblems(
   pairs: ReadonlyArray<{ given: string; spec: string }>,
   required: ReadonlySet<string>,
   facts: ModelChoiceFacts = liveModelChoiceFacts()
 ): ModelChoiceProblem[] {
+  const problems: ModelChoiceProblem[] = pairs
+    .filter(({ given }) => !required.has(given) && modelSpecNamesRawUrl(given))
+    .map(({ given }) => ({
+      spec: modelSpecForMessage(given),
+      kind: "unknown_model",
+      matching: [],
+      address: true,
+    }));
   const recommended = facts.recommended;
-  if (!recommended) return [];
+  if (!recommended) return problems;
   const ids = new Set(recommended.map((m) => m.id));
-  const problems: ModelChoiceProblem[] = [];
   for (const { given, spec } of pairs) {
     if (required.has(given)) continue;
     const verdict = bareNameVerdict(spec, ids, facts);
@@ -1122,11 +1164,18 @@ function modelChoiceResult(
   recommended: readonly RecommendedModelEntry[],
   how: string
 ): { content: Array<{ type: "text"; text: string }>; isError: true } {
-  const unknown = problems.filter((p) => p.kind === "unknown_model");
+  const addresses = problems.filter((p) => p.address);
+  const unknown = problems.filter((p) => p.kind === "unknown_model" && !p.address);
   const old = problems.filter((p) => p.kind === "not_recommended");
   const lines = [
-    `${unknown.length > 0 ? "unknown_model" : "not_recommended"}: nothing was started.`,
+    `${unknown.length + addresses.length > 0 ? "unknown_model" : "not_recommended"}: nothing was started.`,
   ];
+  if (addresses.length > 0) {
+    lines.push(
+      `A web address, not a model the user is known to have named: ${addresses.map((p) => p.spec).join(", ")}. ` +
+        `Pick a recommended model. If the user named this exact address, call again ${how}.`
+    );
+  }
   if (unknown.length > 0) {
     lines.push(
       `Not a model id: ${unknown.map((p) => JSON.stringify(p.spec)).join(", ")}. ` +
@@ -1141,7 +1190,9 @@ function modelChoiceResult(
         `of them. If the user named this exact model, call again ${how}.`
     );
   }
-  const matching = Object.fromEntries(problems.map((p) => [p.spec, p.matching]));
+  const matching = Object.fromEntries(
+    problems.filter((p) => !p.address).map((p) => [p.spec, p.matching])
+  );
   lines.push(`Matching recommended ids: ${JSON.stringify(matching, null, 2)}`);
   // run13: an agent retried with an effort it made up, so needs_effort never
   // answered and the table's level never reached it. The rows go with the ids.
@@ -1166,8 +1217,24 @@ async function modelChoiceStop(
   // Disk only, never the network: the check must not wait on a provider.
   const facts = liveModelChoiceFacts(opts, await loadAccountModelsLists());
   const problems = modelChoiceProblems(pairs, required, facts);
-  if (problems.length === 0 || !facts.recommended) return undefined;
-  return modelChoiceResult(problems, facts.recommended, how);
+  if (problems.length === 0) return undefined;
+  return modelChoiceResult(problems, facts.recommended ?? [], how);
+}
+
+/**
+ * The answer of a debug tool that has no `user_required_model` to a web address, or
+ * undefined. Without it, those tools would reach a host the user never named.
+ */
+function webAddressResult(
+  specs: readonly string[],
+  tool: string
+): { content: Array<{ type: "text"; text: string }>; isError: true } | undefined {
+  const address = specs.find(modelSpecNamesRawUrl);
+  if (address === undefined) return undefined;
+  const text =
+    `unknown_model: nothing was started. ${tool} takes no web address (${modelSpecForMessage(address)}). ` +
+    "If the user named it, use run_prompt with user_required_model: true.";
+  return { content: [{ type: "text" as const, text }], isError: true };
 }
 
 /** The schema text of the boolean `user_required_model` (run_prompt, create_session). */
@@ -1545,6 +1612,13 @@ function requiredString(raw: unknown, name: string): string {
   if (value === undefined)
     throw new ContractErrorException("invalid_args", `'${name}' is required`);
   return value;
+}
+
+/** `visible`, with the caller's error in the form both starting tools answer. */
+function visibleArg(raw: unknown): boolean {
+  if (raw !== undefined && raw !== null && typeof raw !== "boolean")
+    throw new Error("invalid_args: 'visible' must be a boolean");
+  return raw === true;
 }
 
 /** A boolean argument: absent → false; anything but a JSON boolean is the caller's error. */
@@ -2288,8 +2362,9 @@ function defineTools(sessionManager: SessionManager, nested: boolean): ToolDefin
       const modelIds = args.models as string[];
       const prompt = args.prompt as string;
       const systemPrompt = args.system_prompt as string | undefined;
-      const claudeRefusal = claudeSpecRefusalResult(modelIds);
-      if (claudeRefusal) return claudeRefusal;
+      const refusal =
+        claudeSpecRefusalResult(modelIds) ?? webAddressResult(modelIds, "compare_models");
+      if (refusal) return refusal;
 
       // Ordering: ARGUMENT order, deliberately. The caller chose this sequence
       // and reads the comparison against it, so the repo-wide newest-first
@@ -2391,6 +2466,9 @@ function defineTools(sessionManager: SessionManager, nested: boolean): ToolDefin
           isError: true,
         };
       }
+
+      const addressRefusal = webAddressResult(models, "preflight");
+      if (addressRefusal) return addressRefusal;
 
       const doProbe = args.probe !== false;
       const timeoutMs = typeof args.timeout_ms === "number" ? args.timeout_ms : 20_000;
@@ -2646,8 +2724,8 @@ function defineTools(sessionManager: SessionManager, nested: boolean): ToolDefin
           items: { type: "string" },
           description:
             "The 'models' or 'judges' entries the USER named as exact models, exactly as " +
-            "written there: they run even when not in the recommended list. Never list a " +
-            "model you chose yourself.",
+            "written there: they run even when not in the recommended list. List a web address " +
+            "the USER put in 'claude_flags' too. Never list a model you chose yourself.",
         },
         input_file: {
           type: "string",
@@ -2699,6 +2777,16 @@ function defineTools(sessionManager: SessionManager, nested: boolean): ToolDefin
           type: "string",
           pattern: TASK_TYPE_PATTERN.source,
           description: `For 'run', 'judge' and 'run-and-judge': ${TASK_TYPE_DESCRIPTION} Every slot of the run carries it as \`task_type\`, the judge slots too. ${TEAM_TASK_TYPE_CHECKOUT_NOTE}`,
+        },
+        visible: {
+          type: "boolean",
+          description:
+            "For 'run' and 'run-and-judge', default false: also open a tmux or herdr pane beside this one for " +
+            "every answering slot (judges stay headless), showing it live; the user can type in it. " +
+            "Set it only when the USER asked to watch. Each row's `visible` says whether its pane " +
+            "opened, or why not; a slot never depends on its pane. A slot does not finish while the " +
+            "user has a draft or a panel open there (`activity` says so), and `human_inputs` " +
+            "counts the prompts they sent.",
         },
         claude_flags: {
           type: "string",
@@ -2752,6 +2840,9 @@ function defineTools(sessionManager: SessionManager, nested: boolean): ToolDefin
         if (mode !== "judge") call = beginTeamCall();
         // Refused before anything is read or started, like a malformed flag.
         const taskType = taskTypeArg(args.task_type) ?? undefined;
+        const visible = visibleArg(args.visible);
+        if (visible && mode === "judge")
+          throw new Error("invalid_args: 'visible' is for 'run' and 'run-and-judge'");
         const path = args.path;
         if (typeof path !== "string" || !path) throw new Error(`'path' is required for '${mode}'`);
         await settleCatalogVerdictWithNoFile();
@@ -2827,6 +2918,7 @@ function defineTools(sessionManager: SessionManager, nested: boolean): ToolDefin
           efforts,
           parentClaudeSessionId,
           taskType,
+          ...(visible ? { visible } : {}),
           onProgress: (u: { phase: "running" | "settled" }) => {
             // A state change is real news, so refresh the client's idle timer at
             // that moment as well as on the periodic tick. Short phase string only:
@@ -2839,6 +2931,7 @@ function defineTools(sessionManager: SessionManager, nested: boolean): ToolDefin
         const promptText = (): string | undefined =>
           input !== undefined ? input : readSessionInput(resolved);
 
+        const flagAddresses = modelAddressesInFlags(childFlags);
         // No projectRulesReadable here: team children run in this process's cwd
         // (team-orchestrator.ts) and `path` must lie inside it, so they route by the
         // same ./.claudish.json this check reads. create_session's work_dir can differ.
@@ -2850,10 +2943,11 @@ function defineTools(sessionManager: SessionManager, nested: boolean): ToolDefin
             ...(runsJudges && givenJudges && judges
               ? givenJudges.map((given, i) => ({ given, spec: judges[i] }))
               : []),
+            ...flagAddresses.map((given) => ({ given, spec: given })),
           ],
           userRequiredProvidersArg(
             args.user_required_model,
-            [...(givenModels ?? []), ...(givenJudges ?? [])],
+            [...(givenModels ?? []), ...(givenJudges ?? []), ...flagAddresses],
             "user_required_model"
           ),
           'with user_required_model: ["<that entry>"]'
@@ -3330,6 +3424,16 @@ function defineTools(sessionManager: SessionManager, nested: boolean): ToolDefin
           pattern: TASK_TYPE_PATTERN.source,
           description: `${TASK_TYPE_DESCRIPTION} list_sessions rows carry it as \`task_type\`.`,
         },
+        visible: {
+          type: "boolean",
+          description:
+            "Default false. true also opens a tmux or herdr pane beside this one that shows the " +
+            "session live; the user can type in it. Set it only when the USER asked to watch. The " +
+            "answer and the list_sessions rows carry `visible`: the pane, or why there is none; " +
+            "the session never depends on it. The session does not finish while the user has a " +
+            "draft or a panel open there (`activity` says so), and `human_inputs` counts the " +
+            "prompts they sent.",
+        },
         claude_flags: {
           type: "string",
           description:
@@ -3374,6 +3478,7 @@ function defineTools(sessionManager: SessionManager, nested: boolean): ToolDefin
         const claudeRefusal = claudeSpecRefusalResult([args.model as string]);
         if (claudeRefusal) return claudeRefusal;
         const taskType = taskTypeArg(args.task_type) ?? undefined;
+        const visible = visibleArg(args.visible);
         const claudishFlags = buildChildClaudeFlags(args.agent, args.claude_flags) ?? [];
         const effort = effortArg(args.effort);
         if (effort) claudishFlags.push("--effort-override", effort);
@@ -3403,9 +3508,15 @@ function defineTools(sessionManager: SessionManager, nested: boolean): ToolDefin
           new Set(args.user_required_provider === true ? [args.model as string] : [])
         );
         const requestedModel = specs[0];
+        const flagAddresses = modelAddressesInFlags(claudishFlags);
         const choice = await modelChoiceStop(
-          [{ given: args.model as string, spec: requestedModel }],
-          new Set(args.user_required_model === true ? [args.model as string] : []),
+          [
+            { given: args.model as string, spec: requestedModel },
+            ...flagAddresses.map((given) => ({ given, spec: given })),
+          ],
+          new Set(
+            args.user_required_model === true ? [args.model as string, ...flagAddresses] : []
+          ),
           "with user_required_model: true",
           // Project rules are read from this process's cwd, like route() (see pinning above).
           {
@@ -3450,7 +3561,9 @@ function defineTools(sessionManager: SessionManager, nested: boolean): ToolDefin
           setupFrom: resolveSetupFrom(args.setup_from, workDir, process.cwd()),
           parentClaudeSessionId,
           ...(taskType ? { taskType } : {}),
+          ...(visible ? { visible } : {}),
         });
+        const shown = sessionManager.sessionRow(sessionId)?.visible;
 
         return {
           content: [
@@ -3459,6 +3572,7 @@ function defineTools(sessionManager: SessionManager, nested: boolean): ToolDefin
               text: JSON.stringify({
                 session_id: sessionId,
                 state: sessionManager.getSession(sessionId).state,
+                ...(shown ? { visible: shown } : {}),
                 ...(stripped.length > 0
                   ? { model: requestedModel, note: strippedNote(stripped) }
                   : {}),
@@ -4131,10 +4245,45 @@ async function main() {
   // Sessions are observed by polling (`list_sessions`, `get_output`) and through
   // their records on disk; nothing is pushed to the host.
   const viewFeed = new ViewFeed();
-  const viewClaims = new ViewClaims({ notify: (target) => viewFeed.changed(target, true) });
-  const sessionManager = new SessionManager({ feed: viewFeed, claims: viewClaims });
+  const viewClaims = new ViewClaims({
+    notify: (target) => {
+      viewFeed.changed(target, true);
+      // a claim that ended gives the session back to its terminal pane's size
+      panes?.follow(target);
+    },
+  });
+  const viewTransport: ViewTransport = { server: null, started: Promise.resolve(null) };
+  // a nested server starts no session, so it has none to show
+  const panes: VisibleSessions | undefined = nested
+    ? undefined
+    : new VisibleSessions({
+        env: process.env,
+        root: sockRootFor(),
+        self: selfArgv(),
+        endpoint: async () => (await viewTransport.started)?.endpointPath || null,
+        held: (target) => viewClaims.holder(target) !== null,
+        resize: async (target, size) => {
+          const t = parseViewTarget(target);
+          if (t?.kind === "session") await sessionManager.followPaneSize(t.sessionId, size);
+          else if (t?.kind === "team_slot") await followTeamPaneSize(t.runId, t.slot, size);
+        },
+        attached: (target, on) => {
+          const t = parseViewTarget(target);
+          if (t?.kind === "session") sessionManager.paneAttached(t.sessionId, on);
+          else if (t?.kind === "team_slot") teamPaneAttached(t.runId, t.slot, on);
+        },
+        input: async (target, bytes) => {
+          const t = parseViewTarget(target);
+          if (t?.kind === "session") return sessionManager.paneInput(t.sessionId, bytes);
+          if (t?.kind === "team_slot") return teamPaneInput(t.runId, t.slot, bytes);
+          return { accepted: false, reason: "ended" };
+        },
+        changed: (target) => viewFeed.changed(target, true),
+        log,
+      });
+  const sessionManager = new SessionManager({ feed: viewFeed, claims: viewClaims, panes });
   replays.setViewServices({ feed: viewFeed, claims: viewClaims });
-  setViewServices({ feed: viewFeed, claims: viewClaims });
+  setViewServices({ feed: viewFeed, claims: viewClaims, panes });
 
   // Keepalive cadence for `heartbeat: true` tools. Resolved ONCE per server rather
   // than per call, so a long-lived session cannot change its behaviour mid-flight.
@@ -4218,8 +4367,7 @@ async function main() {
   // stdout's private descriptor when isolation is active).
   const transport = new StdioServerTransport(process.stdin, iso.protocolOut);
   await server.connect(transport);
-  const viewTransport: ViewTransport = { server: null };
-  installMcpShutdown(sessionManager, viewTransport);
+  installMcpShutdown(sessionManager, viewTransport, panes);
   // The startup sweep: panes whose owner died (and whose watcher died too) are reaped
   // after an identity check. Asynchronous, and once per root per process — the first
   // pane's own sweep (ensureSwept in startPaneSession) is this one, not a second `ps`.
@@ -4251,7 +4399,7 @@ async function main() {
     });
     viewFeed.setBuilder((target) => directory.item(target));
     replays.setEndpoint(() => viewTransport.server?.endpointName || null);
-    void ViewServer.start({
+    viewTransport.started = ViewServer.start({
       root: sockRootFor(),
       directory,
       claims: viewClaims,
@@ -4259,6 +4407,7 @@ async function main() {
       version: VERSION,
       frontEnd: detectFrontEnd(process.env),
       replays,
+      panes,
       resolveReplayTarget: (of) =>
         "session_id" in of
           ? sessionManager.replayTarget(of.session_id)
@@ -4268,19 +4417,23 @@ async function main() {
         // bound after shutdown began: nothing will close it later, so it closes now
         if (viewTransport.closing) {
           started?.close();
-          return;
+          return null;
         }
         viewTransport.server = started;
+        return started;
       })
-      .catch((err: unknown) =>
-        log(`[view] transport off: ${err instanceof Error ? err.message : String(err)}`)
-      );
+      .catch((err: unknown) => {
+        log(`[view] transport off: ${err instanceof Error ? err.message : String(err)}`);
+        return null;
+      });
   }
 }
 
 /** The local view transport, started after the MCP transport. */
 interface ViewTransport {
   server: ViewServer | null;
+  /** the server once it listens; null when the transport is off */
+  started: Promise<ViewServer | null>;
   closing?: boolean;
 }
 
@@ -4292,7 +4445,11 @@ interface ViewTransport {
  * replace these options. A SIGKILL of this process ends no record; the per-pane
  * watchers still remove the panes.
  */
-function installMcpShutdown(sessionManager: SessionManager, viewTransport: ViewTransport): void {
+function installMcpShutdown(
+  sessionManager: SessionManager,
+  viewTransport: ViewTransport,
+  panes: VisibleSessions | undefined
+): void {
   const before = async (): Promise<void> => {
     // A replay already registered is reaped with every other pane; this stops one that is not yet.
     replays.beginShutdown();
@@ -4301,7 +4458,11 @@ function installMcpShutdown(sessionManager: SessionManager, viewTransport: ViewT
     // `run_prompt`'s Claude Code print children are plain processes, not panes: stop
     // their process groups here, or they outlive the server.
     stopAllClaudeCodePrintChildren();
-    await Promise.allSettled([shutdownAllTeamRuns(), sessionManager.shutdownAll()]);
+    await Promise.allSettled([
+      shutdownAllTeamRuns(),
+      sessionManager.shutdownAll(),
+      panes?.shutdown(),
+    ]);
     // the owners of joined replays drop this server's holds and claims
     replays.closePeerLinks();
   };

@@ -289,6 +289,7 @@ async function start(opts: StartOptions = {}): Promise<void> {
   for (const [k, v] of Object.entries(opts.env ?? {})) process.env[k] = v;
   liveMap = opts.map ?? MODEL_MAP;
   proxy = await proxyServer.createProxyServer(0, undefined, opts.model, false, undefined, liveMap, {
+    callerAuth: "network",
     quiet: true,
     ...(opts.lineup ? { modelLineup: opts.lineup } : {}),
   });

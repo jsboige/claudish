@@ -236,7 +236,7 @@ async function spin(): Promise<void> {
     false,
     undefined,
     {},
-    { quiet: true }
+    { callerAuth: "network", quiet: true }
   );
   PROXY_PORT = activeProxy!.port;
 }

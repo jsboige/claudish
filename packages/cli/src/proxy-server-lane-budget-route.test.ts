@@ -263,6 +263,7 @@ async function spin(map?: Record<string, string>): Promise<void> {
     undefined,
     map ?? { sonnet: SONNET_NOMINAL },
     {
+      callerAuth: "network",
       quiet: true,
       // The standalone proxy's contract (fork/server/standalone-proxy.ts). Without
       // the opt-in, upstream v15 signs a native Claude name this modelMap chose
@@ -288,7 +289,7 @@ async function spinRelay(): Promise<void> {
     false,
     undefined,
     undefined,
-    { quiet: true, relay: createRelayState({ upstream: HUB_BASE }) }
+    { callerAuth: "network", quiet: true, relay: createRelayState({ upstream: HUB_BASE }) }
   );
 }
 

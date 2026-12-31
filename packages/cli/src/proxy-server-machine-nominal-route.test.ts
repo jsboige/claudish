@@ -352,7 +352,7 @@ async function spin(extraEnv: Record<string, string> = {}, withHaiku = false): P
     false,
     undefined,
     roleMap,
-    { quiet: true }
+    { callerAuth: "network", quiet: true }
   );
   resetFailoverForTests({ ...BASE_ENV, ...(withHaiku ? HAIKU_ENV : {}), ...extraEnv });
 }

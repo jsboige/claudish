@@ -149,6 +149,7 @@ function restore(): void {
 async function spin(): Promise<number> {
   const port = nextPort();
   activeProxy = await createProxyServer(port, undefined, undefined, false, undefined, undefined, {
+    callerAuth: "network",
     quiet: true,
   });
   return port;
@@ -162,6 +163,7 @@ async function spin(): Promise<number> {
 async function spinRelay(alive: boolean): Promise<number> {
   const port = nextPort();
   activeProxy = await createProxyServer(port, undefined, undefined, false, undefined, undefined, {
+    callerAuth: "network",
     quiet: true,
     relay: {
       upstream: "http://127.0.0.1:9",
@@ -698,12 +700,17 @@ describe("#1634 relay seat: an EXPLICIT known-provider spec with no credential i
   test("a URL model (custom-url) keeps its terminal 400 on a relay seat", async () => {
     // `custom-url` is a URL model, not a provider name (#1534): it names an
     // endpoint, which no hub serves on this seat's behalf either.
+    // v15.8.0 refresh: the raw-URL-model feature screens a web address BEFORE
+    // routing (proxy-server.ts `rawUrlSpecRefusal` / `unchosenRawUrlRefusal`):
+    // `http://a@b` names no model and is refused with that wording; the pin's
+    // intent is unchanged — a URL spec stays a terminal 400 with no
+    // retry-after on a relay seat, never the missing-credential 503.
     const port = await spinRelay(false);
     const { status, headers, raw } = await ask(port, "http://a@b");
 
     expect(status).toBe(400);
     expect(headers.get("retry-after")).toBeNull();
-    expect(raw?.error?.message).toContain('No API key for provider "custom-url".');
+    expect(raw?.error?.message).toContain("names no model");
   });
 
   test("a model NAME that carries the no-credential wording cannot buy the 503 — the class is typed, not prose-matched", async () => {

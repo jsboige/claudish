@@ -253,7 +253,7 @@ describe("#289 — boot wiring: createProxyServer arms the vision policy", () =>
       false,
       STORED_API_KEY,
       undefined,
-      { quiet: true }
+      { callerAuth: "network", quiet: true }
     );
     try {
       // THE wiring assertions — these are what mutation W turns red: with the

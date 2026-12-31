@@ -303,7 +303,11 @@ function armOpusCascade(): void {
 
 async function spin(): Promise<void> {
   process.env.CLAUDISH_PROXY_KEY = PROXY_KEY;
+  // #2153 — this file pins the fork's proxy-key middleware (#412 keyless exempt,
+  // #1427 pins, #439 counting): that middleware belongs to the fleet-facing
+  // `network` server; the default `caller-token` mode keeps upstream's contract.
   activeProxy = await createProxyServer(0, undefined, undefined, false, undefined, MODEL_MAP, {
+    callerAuth: "network",
     quiet: true,
   });
 }

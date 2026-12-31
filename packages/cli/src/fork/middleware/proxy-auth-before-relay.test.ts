@@ -147,6 +147,7 @@ async function spinSidecar(): Promise<void> {
     undefined,
     undefined,
     {
+      callerAuth: "network",
       quiet: true,
       relay: createRelayState({ upstream: HUB_BASE, proxyKey: PROXY_KEY }),
       // #641 G2 (branch-only): the v14 startup warmers dispatch real background

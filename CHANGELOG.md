@@ -2,6 +2,339 @@
 
 All notable changes to [Claudish](https://github.com/MadAppGang/claudish).
 
+## [15.8.0] - 2026-12-30
+
+### Bug Fixes
+
+- drop held keys when a dialog without a known name opens *(mcp)* ([`b6196e5`](https://github.com/MadAppGang/claudish/commit/b6196e5ce86011ee723cf709e8bb6679de7a0dc4))
+- report a closed visible pane when a tmux client never ends *(mcp)* ([`604bf63`](https://github.com/MadAppGang/claudish/commit/604bf6378970d665d84e8b7892af5630e9409417))
+- attach a visible pane's viewer again when its keys are refused *(mcp)* ([`e9631c0`](https://github.com/MadAppGang/claudish/commit/e9631c027670cd7305ea19dcabe797a510a4e30f))
+- keep a visible pane open when tmux answers late or not at all *(mcp)* ([`8208042`](https://github.com/MadAppGang/claudish/commit/8208042362f6112eafde7596492665dfb80d0669))
+- keep keys typed in a visible pane while its session starts *(mcp)* ([`5c77f7e`](https://github.com/MadAppGang/claudish/commit/5c77f7e0e6a86234a20bebea158a39cf107486bd))
+- write control keys apart from text typed in a visible pane *(mcp)* ([`eab0dce`](https://github.com/MadAppGang/claudish/commit/eab0dcecc76d893646b668562dd95248ce930382))
+- submit an Enter typed before a visible pane's viewer reads *(mcp)* ([`58eed98`](https://github.com/MadAppGang/claudish/commit/58eed9838924c23c221428627016629ae4269939))
+- keep a visible pane typing after its connection drops *(mcp)* ([`04989fc`](https://github.com/MadAppGang/claudish/commit/04989fcaa13699447cbbccd3fd88c338d53f8d0b))
+- detect a lost magmux connection on Bun 1.3 *(sessions)* ([`5f96d2c`](https://github.com/MadAppGang/claudish/commit/5f96d2c76da72ca46d83196aa3183b02e0ea4323))
+- correct process start times when ps answers late *(sessions)* ([`602c000`](https://github.com/MadAppGang/claudish/commit/602c0004456ec3d53caa1c6a532a530277ec3785))
+- detect a panel or a withdrawn prompt in a visible pane *(mcp)* ([`7c235a1`](https://github.com/MadAppGang/claudish/commit/7c235a11c9d825321270190530de7f61bce23262))
+
+### Documentation
+
+- update CHANGELOG.md for v15.7.6([`1ff0e5d`](https://github.com/MadAppGang/claudish/commit/1ff0e5db7c5c5616c1c182f70ee9784ed10c616a))
+- press Enter again if a new session keeps a long text unsent *(mcp)* ([`8a862ef`](https://github.com/MadAppGang/claudish/commit/8a862ef14f96941c56b195cbfc5d6397284a8701))
+- reword comments on the user in a visible pane *(mcp)* ([`ec79563`](https://github.com/MadAppGang/claudish/commit/ec79563bf38fb592a24ba66b1e16c684a8d08a06))
+
+### New Features
+
+- pass keys typed in a visible session's pane to Claude Code *(mcp)* ([`1e52b55`](https://github.com/MadAppGang/claudish/commit/1e52b55dfbc992517debb6f8e4083c7937298c6a))
+- open a tmux or herdr pane for a session with visible *(mcp)* ([`18f3618`](https://github.com/MadAppGang/claudish/commit/18f36185ee2b3a57a2d3da1f8a170736254f6b86))
+
+## [15.7.6] - 2026-12-30
+
+### Bug Fixes
+
+- use a custom endpoint's own URL, not a same-named vendor *(routing)* ([`7ffabeb`](https://github.com/MadAppGang/claudish/commit/7ffabeb8ec1fece2a074b8491e38a90a5b173d69))
+
+### Documentation
+
+- update CHANGELOG.md for v15.7.5([`ab7d52e`](https://github.com/MadAppGang/claudish/commit/ab7d52ea65eb44117c9d5320a495fb03e194ae14))
+
+## [15.7.5] - 2026-12-30
+
+### Bug Fixes
+
+- send the last good agy version when the read fails *(antigravity)* ([`c929dc8`](https://github.com/MadAppGang/claudish/commit/c929dc899b5af9fe10ebcd0169c1117dfa4f3adc))
+
+### Documentation
+
+- update CHANGELOG.md for v15.7.4([`7e360a1`](https://github.com/MadAppGang/claudish/commit/7e360a1c3d59d140c67b8f0b224d66a67d873ef5))
+
+## [15.7.4] - 2026-12-29
+
+### Bug Fixes
+
+- look for a line end only behind calls that were passed *(openai-sse)* ([`40484b9`](https://github.com/MadAppGang/claudish/commit/40484b9bff3e89774506b8ac0c86b957af5731ed))
+- hide closing tags before a call that comes in pieces *(openai-sse)* ([`bba4a51`](https://github.com/MadAppGang/claudish/commit/bba4a5151c8f8ff995666110dbd64bd1cacdc98d))
+- read a value over a </function_call> too *(openai-sse)* ([`f718ca5`](https://github.com/MadAppGang/claudish/commit/f718ca58869cc1d15d1f875d5b6281342a1cd706))
+- read a value over a </tool_call> that words follow *(openai-sse)* ([`5204e22`](https://github.com/MadAppGang/claudish/commit/5204e2298076243316e3b49f11fc9aaf232ad47b))
+- read repeated tokens and cut JSON once while text waits *(openai-sse)* ([`fb6ec07`](https://github.com/MadAppGang/claudish/commit/fb6ec0780df70ca6dd1b334becce80e45e85cd69))
+- stop holding text behind a call that is named in code *(openai-sse)* ([`f6c8506`](https://github.com/MadAppGang/claudish/commit/f6c8506878409cf2eefa802fb1df9834cca73321))
+- send text behind an open call before a structured call *(openai-sse)* ([`5f25460`](https://github.com/MadAppGang/claudish/commit/5f254605adba21fa8147706a3cdd658a89c8dd6d))
+- hold a call whose last value has no closing tag *(openai-sse)* ([`45d4144`](https://github.com/MadAppGang/claudish/commit/45d4144c2e468af3af708aed160a331e86b946b7))
+- keep a call as text when an open block hides its end *(tools)* ([`6a8eaab`](https://github.com/MadAppGang/claudish/commit/6a8eaab3a49d7201d03df186580e924a85e80541))
+- keep a function as text when a code block hides its end *(tools)* ([`9726119`](https://github.com/MadAppGang/claudish/commit/97261192a2eaf2d18f771caa1a79cf26e0476acb))
+- run a block whose functions hold parts of tags in JSON *(tools)* ([`fe30585`](https://github.com/MadAppGang/claudish/commit/fe30585bca8f441a13967ed20a3198e57cc222f1))
+- run a call with a name alone in TOOLCALL and TOOL_REQUEST *(tools)* ([`6b91453`](https://github.com/MadAppGang/claudish/commit/6b91453b47cdcf77788a3bfa208917a2f7b88185))
+- hold every written call back from its first character *(openai-sse)* ([`c3592ef`](https://github.com/MadAppGang/claudish/commit/c3592efe754a2f4c8bba1e2af0c07b86bfa09dac))
+- keep a call as text when an unknown function follows it *(tools)* ([`562d57e`](https://github.com/MadAppGang/claudish/commit/562d57ed9193c470486bc77a3e53cc0db7b6a172))
+- report a call cut off without finish_reason as error *(openai-sse)* ([`4a99b5a`](https://github.com/MadAppGang/claudish/commit/4a99b5a1c6cd585cf151c7b332857e4e4c137ab0))
+- send thinking behind the written call it followed *(openai-sse)* ([`7bfc4a3`](https://github.com/MadAppGang/claudish/commit/7bfc4a3f4fa07ef2979cd4a614d329b75c90a269))
+- run a call in tags with a description beside its arguments *(tools)* ([`245a4e9`](https://github.com/MadAppGang/claudish/commit/245a4e92b4d91ba7e15cfdb941fee10f488c1478))
+- run an unclosed function in front of an unknown one *(tools)* ([`063d150`](https://github.com/MadAppGang/claudish/commit/063d1507ffcfbd80008afbe19989c68af9210b32))
+- keep a function as text when parameters follow its end *(tools)* ([`de08053`](https://github.com/MadAppGang/claudish/commit/de080531d5cfdc45268e7d58b874d30394709683))
+- keep a call inside a DeepSeek DSML tag as text *(tools)* ([`26f42ce`](https://github.com/MadAppGang/claudish/commit/26f42cec1001c5d3edf2737f79afc2eb05d5eb9d))
+- run a call behind a tag or bracket named in a sentence *(tools)* ([`c40a7d3`](https://github.com/MadAppGang/claudish/commit/c40a7d34e71e5723abda3cacaaa007a5d7f30e0e))
+- run calls in TOOL_REQUEST, TOOLCALL, functools, tool_calls *(tools)* ([`0b257b6`](https://github.com/MadAppGang/claudish/commit/0b257b6fa6e7414c1db3a5e916b39f196314ad8f))
+- send the words around a written call to the client *(openai-sse)* ([`873cfa9`](https://github.com/MadAppGang/claudish/commit/873cfa9c87689cee60babb4b9bc21b1139141aee))
+- run a call beside a control token of a chat template *(tools)* ([`2a8faca`](https://github.com/MadAppGang/claudish/commit/2a8faca62ed8fddab734c1d77d6bf966a4c2aaab))
+- run a function whose last argument has no closing tag *(tools)* ([`a6cc1a8`](https://github.com/MadAppGang/claudish/commit/a6cc1a83dea6c2ea6723e8a4cefe21379961ba61))
+- keep a call inside brackets, tags or a list as text *(tools)* ([`86b84b8`](https://github.com/MadAppGang/claudish/commit/86b84b87006a478d70876d3e848ded078d944c63))
+- send a call written as xai:function_call to the client *(grok)* ([`3614c6e`](https://github.com/MadAppGang/claudish/commit/3614c6e3d36ae92aaab16901eab95b6b9b73a8a6))
+- read a written JSON call to its closing bracket *(tools)* ([`b0d9d0c`](https://github.com/MadAppGang/claudish/commit/b0d9d0cefe356d1610af067e9394acf61a95f16f))
+- read JSON arguments inside a function tag *(tools)* ([`42c1f9a`](https://github.com/MadAppGang/claudish/commit/42c1f9aa05bf035694b111cb01410d28bc0e7625))
+- end a written argument at its closing tag *(tools)* ([`2fadf94`](https://github.com/MadAppGang/claudish/commit/2fadf9457e5468ff6b10e6d3e102b528707d83b0))
+- run a written tool call only when it stands apart *(tools)* ([`e3f68a8`](https://github.com/MadAppGang/claudish/commit/e3f68a83e6bdee95d7a87f44644f080fefa626d6))
+- refuse an unrequested web address in claude_flags *(mcp)* ([`7b7208d`](https://github.com/MadAppGang/claudish/commit/7b7208d194ad9d05413d7fa16412bff5eae19a5f))
+- ignore an address in a model variable in Claude Code *(custom-url)* ([`c33b156`](https://github.com/MadAppGang/claudish/commit/c33b1561d4cb2f49a9133c9fc8852330ffa0672d))
+- explain a redirect that names no web address *(custom-url)* ([`df01a33`](https://github.com/MadAppGang/claudish/commit/df01a3306ea1d97600340257df13b0317a59d902))
+- stop telling Claude Code the window of a local server *(context)* ([`683d3f8`](https://github.com/MadAppGang/claudish/commit/683d3f8f567841c8ecbfacaad8070db60f901df9))
+- start a web address only when the user named it *(mcp)* ([`bdb204c`](https://github.com/MadAppGang/claudish/commit/bdb204cf8adc46aeea418b66dae270c998f7c019))
+- refuse a web address the launch did not choose *(custom-url)* ([`e362278`](https://github.com/MadAppGang/claudish/commit/e362278d5fad513426b7bfe206e23424a4097c7d))
+- stop a redirect to another server *(custom-url)* ([`478ac82`](https://github.com/MadAppGang/claudish/commit/478ac821f88963557a37792e372e553194bd4c4d))
+- show a web address without the path before its model *(custom-url)* ([`7b85615`](https://github.com/MadAppGang/claudish/commit/7b8561575811c017ab70bdf3dfc70727e07e9b32))
+- refuse a web address in a + chain or --advisor *(custom-url)* ([`ef86c2a`](https://github.com/MadAppGang/claudish/commit/ef86c2ac4d989ce087a14ab22a5d69e686042248))
+- show no price for a model on a local server *(billing)* ([`46c35ec`](https://github.com/MadAppGang/claudish/commit/46c35ecde3f8316053e03bbf1471f0b7cc8519c4))
+- tell Claude Code the window an Ollama server states *(context)* ([`0607eaa`](https://github.com/MadAppGang/claudish/commit/0607eaa6d019c7a0b72d900bbca11922883813a4))
+- refuse an address with no model or with a password *(custom-url)* ([`00bd743`](https://github.com/MadAppGang/claudish/commit/00bd743e8c661789f1bc68d6c4f6d903f60184fc))
+- show no price for a model named by its web address *(custom-url)* ([`99d98b1`](https://github.com/MadAppGang/claudish/commit/99d98b11fbc70488f5140a37ac2750be0aa90d83))
+- run a model named by its web address again *(custom-url)* ([`635aaf5`](https://github.com/MadAppGang/claudish/commit/635aaf539f7ae8e9d035a2ec3caa3ab15af80262))
+
+### Documentation
+
+- state the time of the slowest written-call text *(adapters)* ([`2f3be94`](https://github.com/MadAppGang/claudish/commit/2f3be94aeae0be83e8c59cca6311acaf3e6c67ab))
+- name the limits of a value that holds its own tags *(adapters)* ([`ec01015`](https://github.com/MadAppGang/claudish/commit/ec01015911383109be0395660db352f416a42fb5))
+- describe a call whose value ends in an open block *(adapters)* ([`13e3d03`](https://github.com/MadAppGang/claudish/commit/13e3d038eef0b618819467fa6e44032157bfc05a))
+- describe wrappers, parts and hold-back of written calls *(adapters)* ([`cc37a9d`](https://github.com/MadAppGang/claudish/commit/cc37a9de6754bd5281aa56a3623eca391176be12))
+- describe what encloses a written tool call *(adapters)* ([`98ab063`](https://github.com/MadAppGang/claudish/commit/98ab06326eb0d13baa07faa584e1f418c8d80ff9))
+- describe where a written tool call may stand *(adapters)* ([`908dcb8`](https://github.com/MadAppGang/claudish/commit/908dcb88305a114855b37f860ade3d265feb49a2))
+- describe which web addresses a launch serves *(custom-url)* ([`fca0420`](https://github.com/MadAppGang/claudish/commit/fca042049ae87b5202c7d42c6644d1d438db9270))
+- describe the address forms and what is refused *(custom-url)* ([`aa4bd14`](https://github.com/MadAppGang/claudish/commit/aa4bd1424c43b2496a08b79b39aa7e856f5a2371))
+- update CHANGELOG.md for v15.7.3([`22e0c47`](https://github.com/MadAppGang/claudish/commit/22e0c478da6d02c4c19914d0e785f540466157d8))
+
+## [15.7.3] - 2026-12-29
+
+### Bug Fixes
+
+- show the number of a signal that has no name *(keychain)* ([`e7583bb`](https://github.com/MadAppGang/claudish/commit/e7583bb42c5ee62cea4ca4b9f3cddef213449b1f))
+
+### Documentation
+
+- update CHANGELOG.md for v15.7.2([`a079d31`](https://github.com/MadAppGang/claudish/commit/a079d31dd677b269b7dcba0c33e1fb72044b81bb))
+
+### Other Changes
+
+- update hono, undici, zod, the MCP SDK and the prompts *(deps)* ([`89d784f`](https://github.com/MadAppGang/claudish/commit/89d784f850b30c15462259d07113e540947b98ec))
+
+## [15.7.2] - 2026-12-29
+
+### Bug Fixes
+
+- show "ends in 2d" in the row of each Claude login to renew *(accounts)* ([`b78ed48`](https://github.com/MadAppGang/claudish/commit/b78ed489f447400be3de22ca54ffccb7224a5620))
+- remove the "This Mac's tokens" line under SPEED *(allowance)* ([`5062280`](https://github.com/MadAppGang/claudish/commit/5062280decc75db49eadecf130a97a932886a719))
+
+### Documentation
+
+- update CHANGELOG.md for v15.7.1([`3aacd63`](https://github.com/MadAppGang/claudish/commit/3aacd6302bfd69a5c45901125ae8c23b3a835f3c))
+
+## [15.7.1] - 2026-12-29
+
+### Bug Fixes
+
+- return an error when a foreign model calls WebSearch *(adapters)* ([`3692a20`](https://github.com/MadAppGang/claudish/commit/3692a20db0249dfa74234fd020ccebad42381168))
+
+### Documentation
+
+- update CHANGELOG.md for v15.7.0([`b41209f`](https://github.com/MadAppGang/claudish/commit/b41209fab79351fc677d35a53c286f7e5c64a29e))
+
+## [15.7.0] - 2026-12-29
+
+### Documentation
+
+- update CHANGELOG.md for v15.6.3([`4af84ab`](https://github.com/MadAppGang/claudish/commit/4af84ab5e7f02b111b2c83e3f519c4f4afe46217))
+
+### New Features
+
+- warn before Claude logins end, renew them with --ending *(accounts)* ([`ce97a55`](https://github.com/MadAppGang/claudish/commit/ce97a55c621b0b76babb2afd61eb48d7d6ac19d4))
+
+### Refactoring
+
+- shorten the login end and login again texts *(accounts)* ([`c71020d`](https://github.com/MadAppGang/claudish/commit/c71020d87382bce9752b4ce4a7e7d5ac8e5db4a0))
+
+## [15.6.3] - 2026-12-29
+
+### Bug Fixes
+
+- send text held back for a tool call that never came *(adapters)* ([`1fa6010`](https://github.com/MadAppGang/claudish/commit/1fa6010d5761604c1929def28045f02cb9731e0d))
+- stop running a tool that a model only names in a sentence *(tools)* ([`b6d0b6d`](https://github.com/MadAppGang/claudish/commit/b6d0b6d679a73ab5f028f94fd225fdfdb6fb8982))
+
+### Documentation
+
+- update CHANGELOG.md for v15.6.2([`d4711c4`](https://github.com/MadAppGang/claudish/commit/d4711c4af21725a902813af382648a4661e7eaa6))
+
+## [15.6.2] - 2026-12-29
+
+### Bug Fixes
+
+- send a tool call written as text once, not twice *(adapters)* ([`717d790`](https://github.com/MadAppGang/claudish/commit/717d7901ae6a5997078744afd3fee98313fdcdb9))
+
+### Documentation
+
+- update CHANGELOG.md for v15.6.1([`e662864`](https://github.com/MadAppGang/claudish/commit/e6628649dea34404da05f03c69ad50c9139edeb7))
+
+## [15.6.1] - 2026-12-29
+
+### Bug Fixes
+
+- make running Claude sessions take a switched login *(accounts)* ([`377525c`](https://github.com/MadAppGang/claudish/commit/377525c6ca2e8d036a0bcca3ae3161e66950a37b))
+- show other devices' use apart in the week chart's past *(allowance)* ([`54bc002`](https://github.com/MadAppGang/claudish/commit/54bc0028ff3e9001ec4163ea21fa758b302c3cd8))
+- count each token once in the history's tokens a day *(allowance)* ([`a072b43`](https://github.com/MadAppGang/claudish/commit/a072b43a17bccd223400ef32a3fef11dfbf27c4f))
+- show the Claude pool's speeds in tokens per hour *(allowance)* ([`0218b97`](https://github.com/MadAppGang/claudish/commit/0218b97c90feb94e6a50090e705e36d58b6e0b0b))
+- report success when bun fails on another global package *(update)* ([`197e110`](https://github.com/MadAppGang/claudish/commit/197e110cca45058dc5a9e8bafac04f3486d0fa71))
+
+### Documentation
+
+- update CHANGELOG.md for v15.6.0([`80453a9`](https://github.com/MadAppGang/claudish/commit/80453a944d5ab30e41a32ae738ed8eb666c5aa39))
+
+## [15.6.0] - 2026-12-28
+
+### Bug Fixes
+
+- move the light at full speed when the safe pace is 0 *(allowance)* ([`a117c4d`](https://github.com/MadAppGang/claudish/commit/a117c4d88659bcc9f9e4ee541eeb18dd63f4de03))
+- give accounts with only a weekly window 5 unread hours *(allowance)* ([`bb97a3e`](https://github.com/MadAppGang/claudish/commit/bb97a3ea17a12cd3a73666035e898161adde881a))
+- keep measured account sizes after a pause over 48 hours *(accounts)* ([`ef772e1`](https://github.com/MadAppGang/claudish/commit/ef772e12f0a676654a44bbe1ca5f0df9c8e30517))
+- ignore the refills of accounts that are turned off *(allowance)* ([`7022cdb`](https://github.com/MadAppGang/claudish/commit/7022cdbe4960554bd86a0480d9a046b71de4b654))
+- say a percentage pool has no switch, not too little data *(allowance)* ([`0bedd3f`](https://github.com/MadAppGang/claudish/commit/0bedd3fa4f78a1597511b76baf43e8fd962d0b24))
+- price a request the ledger holds twice only once *(accounts)* ([`97bcbe4`](https://github.com/MadAppGang/claudish/commit/97bcbe4bd7cc6c3bbe090ec8c55a1e9c375031f1))
+- judge the Claude pool's pace at a safe pace of 0% *(allowance)* ([`278816d`](https://github.com/MadAppGang/claudish/commit/278816dac4c83f739ad4a7e2739a396dc3775e7c))
+- ignore a short unread end of a refilled weekly window *(allowance)* ([`d172763`](https://github.com/MadAppGang/claudish/commit/d172763a9d79309839ad5c9554a1c7ba46cd3d3f))
+- do not wait for a usage database's recovery in compaction *(accounts)* ([`40413bd`](https://github.com/MadAppGang/claudish/commit/40413bd9c601d07b7a354be3423f14d0917c0f41))
+- show a reread day as unknown without a cursor too *(accounts)* ([`5c59514`](https://github.com/MadAppGang/claudish/commit/5c5951472a5117c8594ad5cbd0a56575cff5acbd))
+- keep a request's counted tokens in a repeated read *(accounts)* ([`31d7669`](https://github.com/MadAppGang/claudish/commit/31d7669c9dcae2e614d730d96edbe369bbed7c35))
+- judge a day's kept transcripts by its own config folders *(accounts)* ([`83d3911`](https://github.com/MadAppGang/claudish/commit/83d39113fa4f7292e214321b85bc7bbf8941f605))
+- count unseen use only after the account's short window *(allowance)* ([`271b00d`](https://github.com/MadAppGang/claudish/commit/271b00de2aa683010f65ca05800b7bbc9bfde6a5))
+- ignore a read interval that ends before it starts *(accounts)* ([`a4512e9`](https://github.com/MadAppGang/claudish/commit/a4512e910540b6ceb5fcbcde2eb0ef01b07d910c))
+- do not wait for a locked usage database in compaction *(accounts)* ([`8dca81d`](https://github.com/MadAppGang/claudish/commit/8dca81d7f737484035fc5a330cfba15a5aeb9fae))
+- ignore a late answer for a reset window when judging age *(allowance)* ([`a980c47`](https://github.com/MadAppGang/claudish/commit/a980c47d14c807f2a2f94766d4ae4c75441ca295))
+- show no use of a reread day until its rows are loaded *(accounts)* ([`e0b3ae7`](https://github.com/MadAppGang/claudish/commit/e0b3ae71ac36b285cae464fdc928b8f820263a39))
+- keep an item unread when its folder goes mid-feed *(accounts)* ([`97f62f6`](https://github.com/MadAppGang/claudish/commit/97f62f6743103117826fe5f12e8b44c63943ff65))
+- count a request written twice to the ledger once *(accounts)* ([`0096cb4`](https://github.com/MadAppGang/claudish/commit/0096cb4a9f48a49da88511931d13fdcbeb1e91f8))
+- count a day as unread while a skipped record waits *(accounts)* ([`82d62d3`](https://github.com/MadAppGang/claudish/commit/82d62d314f15db081dd9effbebd914394ddda7c3))
+- keep counted requests whose login is unknown later *(accounts)* ([`ce6d8fc`](https://github.com/MadAppGang/claudish/commit/ce6d8fc1fe7d9a4757f5d9f9c35e1adad379e490))
+- read a day again when an unused config folder is gone *(accounts)* ([`c3631ab`](https://github.com/MadAppGang/claudish/commit/c3631abc45535fe56d99bffdde99e286777c1911))
+- ignore a past outage in the Claude pool's safe pace *(accounts)* ([`bfa1cc3`](https://github.com/MadAppGang/claudish/commit/bfa1cc36edb36563dab9431e0f8fc58ab45d1321))
+- count plan sizes in the pace before a day of readings *(accounts)* ([`a5f7afb`](https://github.com/MadAppGang/claudish/commit/a5f7afbb5ea52d55ba07e5cdf3ef7e16ab8f9b71))
+- count unread accounts in the use claudish did not see *(accounts)* ([`9a91ae1`](https://github.com/MadAppGang/claudish/commit/9a91ae13c21fe5d6c1609960d30ea1db4ce06a9d))
+- hide projected losses while percentages are old *(accounts)* ([`181898f`](https://github.com/MadAppGang/claudish/commit/181898f44d847da3eb0aa6a3d0d814596ca38fd7))
+- keep a reread day unknown until its rows are loaded *(accounts)* ([`39eb141`](https://github.com/MadAppGang/claudish/commit/39eb14171dcddcf4a8a18c48ca23095504aa2da0))
+- leave a day unread while a request's account is unknown *(accounts)* ([`4854a3f`](https://github.com/MadAppGang/claudish/commit/4854a3f8018b43488ede79ca4dd1f8677b6594e9))
+- write no usage rows after losing the feed lock *(accounts)* ([`c4b218f`](https://github.com/MadAppGang/claudish/commit/c4b218fe84d8fe71b3057c3a2baf5db9aac09317))
+- keep a day unread when its raw ledger file is full *(accounts)* ([`f8b7f89`](https://github.com/MadAppGang/claudish/commit/f8b7f89f380994ed8bcc2db6d244567fece037f2))
+- stop read intervals that end before they start *(accounts)* ([`34de064`](https://github.com/MadAppGang/claudish/commit/34de064bec33163a5c50e913298bcabc56c55616))
+- treat a missing transcript folder as unread *(accounts)* ([`89b1cdb`](https://github.com/MadAppGang/claudish/commit/89b1cdb70094d1647baf21c82a29e4cc95f6744f))
+- keep counted requests of sessions proxied later that day *(accounts)* ([`6a8426e`](https://github.com/MadAppGang/claudish/commit/6a8426e34bb88159f3bfe311e8ffa88ece34c987))
+- keep days known after a config folder is no longer used *(accounts)* ([`2d72d36`](https://github.com/MadAppGang/claudish/commit/2d72d36d09bf0fa628b7d901fc51dcb48b7c150a))
+- count 5-hour use beside an unchanged weekly reading *(accounts)* ([`5430567`](https://github.com/MadAppGang/claudish/commit/5430567134782e0a34c6f72d91b30f477a453cca))
+- take the Claude forecast's spread from the percentages *(accounts)* ([`8239c4c`](https://github.com/MadAppGang/claudish/commit/8239c4c3da796c58317dfa6b152ed6f0ef971249))
+- forecast Claude use by hour of day, not by weekday *(accounts)* ([`11f023c`](https://github.com/MadAppGang/claudish/commit/11f023cb82f4de2f1ec711d9b5aa5b8522f8ed9e))
+- skip a reread that would count a proxied request twice *(accounts)* ([`0a82b9d`](https://github.com/MadAppGang/claudish/commit/0a82b9d4b4456dbf786274a54d3ae9f80aa3e927))
+- write reread days in slices, not one 0.4 s block *(accounts)* ([`6c8ba32`](https://github.com/MadAppGang/claudish/commit/6c8ba32c37998ce00f48c535f5aec3759a0fd617))
+- wait an hour after a failed repeated read of a day *(accounts)* ([`611f42a`](https://github.com/MadAppGang/claudish/commit/611f42a490d22e7a1143c6b5aceb63015f312ea9))
+- mark hours with no data on the allowance panel *(accounts)* ([`52493e5`](https://github.com/MadAppGang/claudish/commit/52493e5fa1221696e6045360eee3d6dbad150ca1))
+- refill unread days from the transcripts in background *(accounts)* ([`fceadad`](https://github.com/MadAppGang/claudish/commit/fceadadd8499946173e193ddb139b4742b58de67))
+- name unread hours in the switch history *(accounts)* ([`a911dcb`](https://github.com/MadAppGang/claudish/commit/a911dcb97db4931df3d575c7917b97a05c0fbf70))
+- count a reread day once in the usage store *(accounts)* ([`5eca519`](https://github.com/MadAppGang/claudish/commit/5eca519f5bb27c9a1f0891519bf2a21116f4f708))
+- report hours of unread transcripts as unknown *(accounts)* ([`df43d29`](https://github.com/MadAppGang/claudish/commit/df43d291d779db08573495b0e9ad06a32346314d))
+- leave hours of unread transcripts out of the Claude rates *(accounts)* ([`ed4c0c2`](https://github.com/MadAppGang/claudish/commit/ed4c0c2e29684081e2f7529e9d30d5e08aa11a2a))
+- read all transcripts when their listing is slow *(accounts)* ([`81e831a`](https://github.com/MadAppGang/claudish/commit/81e831a7f33497c2d8b3f9df2b3e01d0f63d5e55))
+- keep a day uncompacted until its own items are read *(accounts)* ([`887a0d6`](https://github.com/MadAppGang/claudish/commit/887a0d6c7c9074f0520d4104e20cfef1c47fc733))
+- count use of unknown account in the hourly chart *(accounts)* ([`f339308`](https://github.com/MadAppGang/claudish/commit/f339308452632004ed7d06e4a1849f53170351bb))
+- keep measured account sizes across a restart *(accounts)* ([`3f62fb8`](https://github.com/MadAppGang/claudish/commit/3f62fb8a615f4c7bce3de4d3a7767d89081ce5a4))
+- send no safe pace without measured account sizes *(accounts)* ([`4a00f48`](https://github.com/MadAppGang/claudish/commit/4a00f487674343f7026c1b30f408f9212ecd17bd))
+- hide the Claude forecast while transcripts are unread *(accounts)* ([`cf1ae94`](https://github.com/MadAppGang/claudish/commit/cf1ae94134b02544d964a96567f73b7d0a43e75d))
+- keep a day uncompacted until its transcripts are read *(accounts)* ([`9525952`](https://github.com/MadAppGang/claudish/commit/95259523c2fc02db5b30d540b81529d42dc86553))
+- count Claude Code use of unknown account in pool demand *(accounts)* ([`a3b0f94`](https://github.com/MadAppGang/claudish/commit/a3b0f94cb51d567f389acb0546481fbb2e8b4953))
+- size Claude accounts only from transcript time that was read *(accounts)* ([`9bfdf99`](https://github.com/MadAppGang/claudish/commit/9bfdf990890b3c609178ab2ef5d9fa74a98611f0))
+- track which transcript time the usage feeder has read *(accounts)* ([`3cd4d4c`](https://github.com/MadAppGang/claudish/commit/3cd4d4cc6a61a9ed7944aa34842d900f0d875700))
+
+### Documentation
+
+- name closed days read in full in the account size rule *(allowance)* ([`8eda6ef`](https://github.com/MadAppGang/claudish/commit/8eda6ef64d5f07352424b4a3689aa7481d0f9d43))
+- name the known limits of the ledger and the forecast *(allowance)* ([`393f56d`](https://github.com/MadAppGang/claudish/commit/393f56d54da62f5f4895f7bf6f28798cbd60ecf1))
+- say what a lower weekly reading changes in reportedUse *(accounts)* ([`ec464f5`](https://github.com/MadAppGang/claudish/commit/ec464f5f8b22235ee6437512940055315c21c242))
+- say how many forecasts the 7-day replay figures cover *(accounts)* ([`60c6ef3`](https://github.com/MadAppGang/claudish/commit/60c6ef3ca9f99b1478c7ffd83c2740c9b770c090))
+- record the Claude pool's percent forecast and figures *(accounts)* ([`3f40163`](https://github.com/MadAppGang/claudish/commit/3f40163bc257871e6aaf91538fe16a03dfa8cbbd))
+- describe the repeated read of a closed day *(accounts)* ([`d27694a`](https://github.com/MadAppGang/claudish/commit/d27694a3bcaeaf97161cbddd91739c3857562dd6))
+- record how the feeder reads many transcripts *(accounts)* ([`c98bab3`](https://github.com/MadAppGang/claudish/commit/c98bab313e27959a2ede127720bfb37ccc6868b2))
+- record the read interval behind the Claude forecast *(accounts)* ([`24143e4`](https://github.com/MadAppGang/claudish/commit/24143e4b51aeb5d6c9948687bcf10c30f8320536))
+- update CHANGELOG.md for v15.5.0([`bd73ae5`](https://github.com/MadAppGang/claudish/commit/bd73ae51719c06f3074372bdb71a5dde5e3f3ac1))
+
+### New Features
+
+- say in the switch history that its tokens are this Mac's *(accounts)* ([`89b801f`](https://github.com/MadAppGang/claudish/commit/89b801f2fced1e3b75dbb49cd3a533af600382e6))
+- show the Claude pool's speed in percent, not tokens *(accounts)* ([`52a37ec`](https://github.com/MadAppGang/claudish/commit/52a37ec69682d57cfc589755f60bfa84f31a8072))
+- report the Claude pool's pace as a share of its week *(accounts)* ([`592f12b`](https://github.com/MadAppGang/claudish/commit/592f12bf454f917498f792ee8cfbbf55c69f6cae))
+- forecast the Claude pool from its reported percentages *(accounts)* ([`ffe363b`](https://github.com/MadAppGang/claudish/commit/ffe363beac9bfe90eac3bd7cdf3f540e93bf9754))
+- read the pool's use from the reported percentages *(accounts)* ([`e8b0b7c`](https://github.com/MadAppGang/claudish/commit/e8b0b7c2528902c42940746d07c815e6ce5078c6))
+- read a compacted day again when transcripts were missed *(accounts)* ([`936a597`](https://github.com/MadAppGang/claudish/commit/936a597ae0334b78b7d43e108048cb5c591af06e))
+- mark a compacted day whose transcripts were read in full *(accounts)* ([`1e81696`](https://github.com/MadAppGang/claudish/commit/1e81696996744a306359f185f17bdecd0e6a8c1d))
+
+### Performance
+
+- skip unchanged day summaries in a usage store sync *(accounts)* ([`79237e7`](https://github.com/MadAppGang/claudish/commit/79237e76113066acc6aed0abd3a38f0607aee87a))
+
+### Refactoring
+
+- use one median in the allowance model *(accounts)* ([`004f1d6`](https://github.com/MadAppGang/claudish/commit/004f1d61c6c1a3d594cb42c9ad2c082b8f49a459))
+- read the model's token figures from one source list *(accounts)* ([`f0a6bdf`](https://github.com/MadAppGang/claudish/commit/f0a6bdf6fdc415a56ec8e941569968c49caa00bb))
+- move transcript file reading into its own module *(accounts)* ([`1a6e2b8`](https://github.com/MadAppGang/claudish/commit/1a6e2b8a9442c2c40c956fa749fc8a4c83843229))
+
+## [15.5.0] - 2026-12-27
+
+### ⚠ BREAKING CHANGES
+
+- a client of claudish serve must send a token as *(proxy)* ([`4bdcc00`](https://github.com/MadAppGang/claudish/commit/4bdcc004d3d81d397babd1315ff9715ac350e041))
+
+### Bug Fixes
+
+- refuse local requests that lack the proxy's caller token *(proxy)* ([`4bdcc00`](https://github.com/MadAppGang/claudish/commit/4bdcc004d3d81d397babd1315ff9715ac350e041))
+
+### Documentation
+
+- update CHANGELOG.md for v15.4.7([`76d12a4`](https://github.com/MadAppGang/claudish/commit/76d12a4096a9e6d12566181507d35628a2d4ece3))
+
+## [15.4.7] - 2026-12-24
+
+### Bug Fixes
+
+- raise the active account row to 4.5:1 text contrast *(accounts)* ([`f110a57`](https://github.com/MadAppGang/claudish/commit/f110a57558fa29efcedf0a7aafc8f74d57754960))
+- raise green gauge text to 4.5:1 contrast on light *(accounts)* ([`cb828b6`](https://github.com/MadAppGang/claudish/commit/cb828b65054c6b7ac034686b32d6f0e88ed96beb))
+- raise unselected tab text to 4.5:1 contrast on dark *(accounts)* ([`b8ffe8f`](https://github.com/MadAppGang/claudish/commit/b8ffe8f441a15bc2cc51a6a15ebac9c9d3fb8d00))
+
+### Documentation
+
+- update CHANGELOG.md for v15.4.6([`b7e47c3`](https://github.com/MadAppGang/claudish/commit/b7e47c3c5c006e2d72acb08ae8f27808805bced3))
+
+## [15.4.6] - 2026-12-24
+
+### Bug Fixes
+
+- raise unreadable account badge text to 4.5:1 contrast *(accounts)* ([`ea70dfa`](https://github.com/MadAppGang/claudish/commit/ea70dfafb9a6a534f91b732afd9504aa7f32c22d))
+
+### Documentation
+
+- update CHANGELOG.md for v15.4.5([`2e76cb0`](https://github.com/MadAppGang/claudish/commit/2e76cb065515e7284c3b1e759275dc2f839a2b58))
+
+## [15.4.5] - 2026-12-24
+
+### Bug Fixes
+
+- keep the switch chart's predicted bars beside a busy past *(accounts)* ([`4a5dea8`](https://github.com/MadAppGang/claudish/commit/4a5dea8fb76f0a741ed17b8346935cd5527ed647))
+- say when there is too little data to forecast a switch *(accounts)* ([`6647e92`](https://github.com/MadAppGang/claudish/commit/6647e9257a7b9b82e53478603fd3f297a8ff583d))
+
+### Documentation
+
+- update CHANGELOG.md for v15.4.4([`8b52b28`](https://github.com/MadAppGang/claudish/commit/8b52b287ecd6daf9b76c07216e5678972530e819))
+
 ## [15.4.4] - 2026-12-23
 
 ### Bug Fixes

@@ -344,7 +344,11 @@ import {
   ensureEndpointsRegistered,
   getCustomEndpointResult,
 } from "./providers/endpoint-registration.js";
-import { parseModelSpec } from "./providers/model-parser.js";
+import {
+  modelSpecForDisplay,
+  modelSpecForMessage,
+  parseModelSpec,
+} from "./providers/model-parser.js";
 import { applyNativePinOverride, pinAfterModelRefusal } from "./providers/native-pin-auto.js";
 import {
   claudeSubscriptionSpecRefusal,
@@ -353,6 +357,11 @@ import {
 } from "./providers/native-route.js";
 import { PROBE_HOP_ORIGIN_HEADER, probeHopOriginOf } from "./providers/probe-hop-origin.js";
 import { describeMissingCredential, getProviderByName } from "./providers/provider-definitions.js";
+import {
+  rawUrlKey,
+  rawUrlSpecRefusal,
+  unchosenRawUrlRefusal,
+} from "./providers/provider-registry.js";
 import {
   describeRoutingRuleProblem,
   loadRoutingRuleSources,
@@ -386,8 +395,9 @@ import {
   type WireMarkers,
   splitWireMarkers,
 } from "./providers/wire-markers.js";
+import { createProxyCallerGuard } from "./proxy-caller-guard.js";
 import { closeAllEpisodes } from "./recovery/coordinator.js";
-import { redactExactValues, redactForClient } from "./redact.js";
+import { acquireSigningLease, redactExactValues, redactForClient } from "./redact.js";
 import { warmPricingCache } from "./services/pricing-cache.js";
 import { resolveTokenFilePath } from "./session/token-file.js";
 import { resolveUpstreamUrl } from "./test-upstream.js";
@@ -693,6 +703,12 @@ export interface ProxyServerOptions {
    */
   probeProxy?: boolean;
   /**
+   * True only for a proxy whose one client is claudish itself (MCP `run_prompt`), so
+   * a request's model is the caller's choice. A probe proxy counts as one. On every
+   * other proxy a request may name a web address only when the launch chose it.
+   */
+  requestNamesModel?: boolean;
+  /**
    * Classifier passthrough (opt-in). When `enabled`, Claude Code's auto-mode
    * permission classifier request (detected by content) is rewritten onto
    * `model` (absent: the newest Sonnet in the cloud models catalog, read per
@@ -811,6 +827,28 @@ export interface ProxyServerOptions {
    * Default `"other"`. The first proxy of a process decides it.
    */
   hostMode?: HostMode;
+  /**
+   * The token a caller must present (`proxy-caller-guard.ts`). Only `serve` sets
+   * it: its client is given the token separately and never sees `url`, so setting
+   * it also accepts the token as `Authorization: Bearer` or `x-api-key`. Absent ⇒
+   * a random token per proxy, accepted only in the path, as `url` carries it.
+   */
+  callerToken?: string;
+  /**
+   * Which gate guards this proxy (#641 / #2153 arbitration). Default `"caller-token"`:
+   *
+   * - `"caller-token"` — upstream 15.8.0's contract to the letter: every request
+   *   carries the proxy's caller token (`proxy-caller-guard.ts`), a browser
+   *   request is refused, CORS is NOT registered, `GET /health` answers the
+   *   exact `{"status":"ok"}` to a loopback caller. The CLI session, the MCP
+   *   server, the probe proxies and `serve` take it.
+   * - `"network"` — the fleet-facing server, `main`'s contract as on v14: no
+   *   caller-token guard; the fork's `createProxyAuthMiddleware` (proxy keys and
+   *   scoped inbound keys), its CORS registration for the local pane and its
+   *   full `/health` body. Only `fork/server/standalone-proxy.ts` (hub and
+   *   sidecars) passes it.
+   */
+  callerAuth?: "caller-token" | "network";
 }
 
 /**
@@ -1559,6 +1597,18 @@ export async function createProxyServer(
     return roleOfRequest(requestedModel, scopedPin);
   };
 
+  /** The web addresses this launch chose (`rawUrlKey`); a request may name no other. */
+  const chosenRawUrls = new Set(
+    [
+      model,
+      ...(options.modelChain ?? []),
+      ...Object.values(modelMap ?? {}),
+      ...[...(options.slotMap?.values() ?? [])].map((slot) =>
+        slot.provider ? `${slot.provider}@${slot.model}` : slot.model
+      ),
+    ].map((spec) => (spec ? rawUrlKey(spec) : null))
+  );
+
   const resolveHandlerForRequest = async (
     requestedModel: string,
     out: RequestResolution,
@@ -1603,9 +1653,6 @@ export async function createProxyServer(
           : slot.model;
       slotMatched = true;
       targetFromLaunch = true;
-      if (!options.quiet) {
-        logStderr(`[Serve] slot ${requestedModel} → ${target}`);
-      }
     }
 
     // 2-claude-row. On a launch that lists providers and keeps the user's login
@@ -1687,6 +1734,27 @@ export async function createProxyServer(
     if (shadowed) {
       out.refusal = shadowed;
       return nativeHandler;
+    }
+    // A web address that names no model has no handler of its own and would reach
+    // the OpenRouter step below; one with a password or query would be printed
+    // with it. Refused before anything routes or logs the target.
+    const rawUrlRefusal = rawUrlSpecRefusal([target]);
+    if (rawUrlRefusal) {
+      out.refusal = rawUrlRefusal;
+      return nativeHandler;
+    }
+    const rawUrl = rawUrlKey(target);
+    if (
+      rawUrl !== null &&
+      !chosenRawUrls.has(rawUrl) &&
+      !options.requestNamesModel &&
+      !options.probeProxy
+    ) {
+      out.refusal = unchosenRawUrlRefusal(target);
+      return nativeHandler;
+    }
+    if (slotMatched && !options.quiet) {
+      logStderr(`[Serve] slot ${requestedModel} → ${modelSpecForDisplay(target)}`);
     }
 
     try {
@@ -2134,8 +2202,35 @@ export async function createProxyServer(
     }
   };
 
-  const app = new Hono();
-  app.use("*", cors());
+  // #641 / #2153 arbitration — two modes, one explicit option. In the default
+  // `caller-token` mode the proxy keeps upstream's contract to the letter: the
+  // guard is the FIRST middleware (a refused request reaches nothing else and
+  // holds no credential) and CORS is NOT registered — the guard refuses any
+  // request that carries an Origin, so a registration could serve nobody. In
+  // `network` mode the fleet-facing server keeps `main`'s: no caller-token
+  // guard, the fork's CORS registration for the local pane's browser calls.
+  const callerGuard =
+    options.callerAuth === "network" ? null : createProxyCallerGuard(options.callerToken);
+  const app = callerGuard ? new Hono({ getPath: callerGuard.getPath }) : new Hono();
+  if (callerGuard) {
+    app.use("*", callerGuard.middleware);
+  } else {
+    app.use("*", cors());
+  }
+  // `network` without any proxy key on a non-loopback bind serves every caller
+  // that can reach the address, as `main` does today: the behaviour is kept,
+  // one line says it out loud.
+  const bindHost = options.hostname ?? "127.0.0.1";
+  if (
+    !callerGuard &&
+    proxyKeys.length === 0 &&
+    !/^(?:127\.|localhost$|\[?::1\]?$)/i.test(bindHost)
+  ) {
+    log(
+      `[Proxy] WARNING: callerAuth "network", host ${bindHost}, no proxy key configured — every caller that can reach this address is served without authentication.`,
+      true
+    );
+  }
 
   // #641 G3 (fork extension): FULL proxy auth, replacing G2's keyless marker
   // wholesale. Registration order is the security property: this middleware
@@ -2146,11 +2241,14 @@ export async function createProxyServer(
   // stay exempt inside the middleware. Registered only when a proxy key
   // exists — a keyless deployment keeps serving everything, as on the fork.
   // (proxyKeys is resolved above, before the handlers are built.)
+  // The fork's proxy-key gate belongs to the fleet-facing `network` server: in
+  // `caller-token` mode upstream's guard already admits only the local caller
+  // that holds the token, and upstream's contract carries no such middleware.
   const inboundKeys = configSnapshot ? resolveInboundKeys(configSnapshot, proxyKeys) : [];
   const routedBareNames = configSnapshot
     ? collectRoutedBareNames(configSnapshot)
     : (new Set<string>() as ReadonlySet<string>);
-  if (proxyKeys.length) {
+  if (!callerGuard && proxyKeys.length) {
     app.use("/v1/*", createProxyAuthMiddleware(proxyKeys, inboundKeys, routedBareNames));
     // Count logged unconditionally (lengths, never values): closing a rotation
     // window must be as greppable as opening one (review feedback on #95).
@@ -5066,6 +5164,11 @@ export async function createProxyServer(
   // relay.ts's heartbeat; the 2026-09-19 ARR-loop shape, answered "ok" 4h40
   // while flapping 193 times).
   app.get("/health", (c) => {
+    // Caller-token mode answers upstream's exact body (#2153 arbitration); the
+    // rich body below belongs to the fleet-facing `network` server, whose every
+    // reader (relay prober, watchdog, container healthcheck, saturation watch)
+    // reads a standalone proxy.
+    if (callerGuard) return c.json({ status: "ok" });
     const thresholdMs = stallThresholdMs();
     const stalled = streamTracker.isStalled(thresholdMs);
     const { role, upstream } = relayHealthFields(options.relay);
@@ -5597,7 +5700,7 @@ export async function createProxyServer(
       // log). Captures the three fields claudish otherwise never reads, to
       // diff ultracode vs plain-xhigh sessions for a wire-level marker.
       log(
-        `[RequestMeta] model=${body.model} output_config=${JSON.stringify(body.output_config) ?? "(none)"} metadata=${JSON.stringify(body.metadata) ?? "(none)"} anthropic-beta=${c.req.header("anthropic-beta") ?? "(none)"}`
+        `[RequestMeta] model=${typeof body.model === "string" ? modelSpecForMessage(body.model) : body.model} output_config=${JSON.stringify(body.output_config) ?? "(none)"} metadata=${JSON.stringify(body.metadata) ?? "(none)"} anthropic-beta=${c.req.header("anthropic-beta") ?? "(none)"}`
       );
 
       // Ground-truth capture (no-op unless CLAUDISH_CLASSIFIER_DEBUG). Runs
@@ -6332,6 +6435,12 @@ export async function createProxyServer(
   // listen it is always set. `port` 0 means "pick a free one", so read it back.
   const resolvedPort = server.port ?? port;
 
+  // The caller token opens every credential this proxy signs with, so it is
+  // redacted by value for as long as the proxy accepts it (caller-token mode
+  // only: the network server holds no caller token).
+  const callerTokenLease = callerGuard ? acquireSigningLease() : null;
+  if (callerTokenLease && callerGuard) callerTokenLease.add([callerGuard.token]);
+
   log(`[Proxy] Server started on port ${resolvedPort}`);
 
   // Warm pricing cache in background (non-blocking)
@@ -6357,7 +6466,11 @@ export async function createProxyServer(
 
   return {
     port: resolvedPort,
-    url: `http://127.0.0.1:${resolvedPort}`,
+    // Holds the caller token in `caller-token` mode: a secret, never logged or
+    // printed. The network-mode server accepts no caller token.
+    url: callerGuard
+      ? `http://127.0.0.1:${resolvedPort}/${callerGuard.token}`
+      : `http://127.0.0.1:${resolvedPort}`,
     modelRequestCount: () => modelRequestCount,
     // #641 G2 (fork extension): what a drain script asks before picking its
     // moment — how many streams are still writing. Reads the same registry
@@ -6420,6 +6533,7 @@ export async function createProxyServer(
       // This proxy's session totals end with it: its handlers' trackers wrote
       // the file keyed by `port`, and a later proxy on that port starts at zero.
       clearTokenFileTotals(resolveTokenFilePath(port));
+      callerTokenLease?.release();
     },
     invalidateHandlerCache: (providerSlug?: string) => {
       if (!providerSlug) {

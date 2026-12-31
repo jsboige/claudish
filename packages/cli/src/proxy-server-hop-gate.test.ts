@@ -215,7 +215,7 @@ async function spinNominalRelay(): Promise<void> {
     false,
     undefined,
     undefined,
-    { quiet: true, relay: createRelayState({ upstream: HUB_BASE }) }
+    { callerAuth: "network", quiet: true, relay: createRelayState({ upstream: HUB_BASE }) }
   );
 }
 

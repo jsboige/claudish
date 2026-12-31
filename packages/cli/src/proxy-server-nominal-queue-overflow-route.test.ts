@@ -412,6 +412,7 @@ afterEach(async () => {
 
 async function spin(map: Record<string, string> = { sonnet: SONNET_NOMINAL }): Promise<void> {
   activeProxy = await createProxyServer(PROXY_PORT, undefined, undefined, false, undefined, map, {
+    callerAuth: "network",
     quiet: true,
   });
 }

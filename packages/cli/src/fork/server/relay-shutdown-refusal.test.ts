@@ -385,6 +385,7 @@ describe("#2076 — a real sidecar, a hub answering the refusal", () => {
     const upstream = await startHub();
     const state = createRelayState({ upstream, proxyKey: PROXY_KEY });
     sidecar = await createProxyServer(0, undefined, undefined, false, undefined, undefined, {
+      callerAuth: "network",
       quiet: true,
       relay: state,
     });
@@ -412,6 +413,7 @@ describe("#2076 — a real sidecar, a hub answering the refusal", () => {
     const upstream = await startHub();
     const state = createRelayState({ upstream, proxyKey: PROXY_KEY });
     sidecar = await createProxyServer(0, undefined, undefined, false, undefined, undefined, {
+      callerAuth: "network",
       quiet: true,
       relay: state,
     });

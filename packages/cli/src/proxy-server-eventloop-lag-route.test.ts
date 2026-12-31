@@ -27,9 +27,7 @@ async function startProxy(): Promise<ProxyServer> {
     false,
     "lag-pin-key",
     {},
-    {
-      quiet: true,
-    }
+    { callerAuth: "network", quiet: true }
   );
   return activeProxy;
 }

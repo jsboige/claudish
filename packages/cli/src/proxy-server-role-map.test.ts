@@ -518,7 +518,11 @@ async function spin(
    *  billing; P8's control needs the latter to forward its count. */
   apiBillingOptIn?: boolean
 ): Promise<void> {
+  // #2153 — the scoped inbound key (#1427) is the fork's proxy-key middleware,
+  // carried by the fleet-facing `network` server; the default `caller-token`
+  // mode keeps upstream's contract (no such middleware).
   activeProxy = await createProxyServer(0, undefined, undefined, false, anthropicKey, roleMap, {
+    callerAuth: "network",
     quiet: true,
     apiBillingOptIn,
   });

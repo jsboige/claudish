@@ -322,7 +322,7 @@ async function spin(map?: Record<string, string>): Promise<void> {
     false,
     undefined,
     map ?? { sonnet: SONNET_NOMINAL },
-    { quiet: true }
+    { callerAuth: "network", quiet: true }
   );
 }
 

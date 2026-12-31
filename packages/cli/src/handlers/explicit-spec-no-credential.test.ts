@@ -73,7 +73,7 @@ function restore(): void {
   }
 }
 
-async function spin(): Promise<number> {
+async function spin(): Promise<string> {
   const port = nextPort();
   activeProxy = await createProxyServer(
     port,
@@ -84,11 +84,11 @@ async function spin(): Promise<number> {
     undefined,
     { quiet: true }
   );
-  return port;
+  return activeProxy.url;
 }
 
-async function ask(port: number, model: string): Promise<{ status: number; raw: any }> {
-  const res = await fetch(`http://127.0.0.1:${port}/v1/messages`, {
+async function ask(proxyUrl: string, model: string): Promise<{ status: number; raw: any }> {
+  const res = await fetch(`${proxyUrl}/v1/messages`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({
@@ -125,8 +125,8 @@ describe("explicit provider@model with missing credential — fail loud, no sile
   });
 
   test("sc@fugu-ultra (no Sakana key) returns a terminal 400, not a retryable 500/200", async () => {
-    const port = await spin();
-    const { status, raw } = await ask(port, "sc@fugu-ultra");
+    const proxyUrl = await spin();
+    const { status, raw } = await ask(proxyUrl, "sc@fugu-ultra");
 
     // Terminal: 400 so Claude Code surfaces it verbatim and does NOT retry.
     // (A 500 would loop "API error · Retrying"; a 2xx would mean it silently
@@ -137,8 +137,8 @@ describe("explicit provider@model with missing credential — fail loud, no sile
   });
 
   test("the 400 message names the missing Sakana credential (actionable)", async () => {
-    const port = await spin();
-    const { raw } = await ask(port, "sc@fugu-ultra");
+    const proxyUrl = await spin();
+    const { raw } = await ask(proxyUrl, "sc@fugu-ultra");
     const msg: string = raw?.error?.message ?? "";
 
     // Must mention the provider and the env var to set — the real cause, not
@@ -150,8 +150,8 @@ describe("explicit provider@model with missing credential — fail loud, no sile
   });
 
   test("fugu@fugu-ultra (sakana token plan, no key) also fails loud with SAKANA_API_KEY hint", async () => {
-    const port = await spin();
-    const { status, raw } = await ask(port, "fugu@fugu-ultra");
+    const proxyUrl = await spin();
+    const { status, raw } = await ask(proxyUrl, "fugu@fugu-ultra");
     expect(status).toBe(400);
     expect(raw?.error?.message ?? "").toContain("SAKANA_API_KEY");
   });

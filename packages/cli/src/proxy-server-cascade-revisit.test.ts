@@ -167,7 +167,7 @@ describe("#263 — a concurrent nominal success does not make a request re-pay a
       false,
       undefined,
       undefined,
-      { quiet: true }
+      { callerAuth: "network", quiet: true }
     );
     resetFailoverForTests({
       CLAUDISH_FAILOVER_SONNET: "a-ep@fake-a>b-ep@fake-b>c-ep@fake-c",

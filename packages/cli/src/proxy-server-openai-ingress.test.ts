@@ -185,7 +185,7 @@ async function spin(): Promise<void> {
     false,
     undefined,
     undefined,
-    { quiet: true }
+    { callerAuth: "network", quiet: true }
   );
   resetFailoverForTests(); // nothing armed — the cascade is unwired on v14 anyway
 }

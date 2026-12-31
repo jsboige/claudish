@@ -39,6 +39,8 @@ export type AllowanceViewAccount = {
   binding?: AllowanceSpan | null;
   /** true when the account's login must be renewed before claudish can use it; absent when not known */
   relogin?: true;
+  /** when its login ends, epoch ms; set only once that is near or past */
+  loginEndsAt?: number;
   /**
    * how its size is known: its own readings, a same-plan account's, or assumed (the pool's typical
    * size; the screen says `size assumed`); absent when the forecast is in account fractions
@@ -124,6 +126,8 @@ export type AllowanceTakeover = { account: number; at: number };
 export type AllowanceHourly = {
   start: number;
   served: { account: number; amount: number }[][];
+  /** beside `paceShare`: the amounts are shares of an account's window, while `pastUse` is tokens */
+  inShares?: true;
 };
 
 export type AllowanceWeekUnused = {
@@ -175,6 +179,30 @@ export type AllowanceView = {
     weekHours?: number | null;
     safe: number | null;
   };
+  /**
+   * the Claude pool's pace, every device's use in it (the report's `burn.pool`): shares of all
+   * accounts' weekly allowance per 7 days, null where not known. `hiddenUpTo`: the most the week
+   * may have used besides. With it, `rate` is this machine's tokens alone, and the safe pace is
+   * turned into them (`safePaceOf`); absent for Codex and from an older claudish
+   */
+  paceShare?: {
+    week: number | null;
+    day: number | null;
+    safe: number | null;
+    hiddenUpTo: number | null;
+  };
+  /** with `paceShare`: when an account's weekly percentage was last read (`burn.reportedTo`); null: never */
+  percentReadAt?: number | null;
+  /**
+   * the time up to which Claude Code's own usage is read (the report's `burn.readTo`); null: not
+   * read yet; absent where the report does not say (Codex, an older claudish)
+   */
+  usageReadTo?: number | null;
+  /**
+   * whether the accounts' sizes are measured, so the forecast ran in tokens (the report's
+   * `burn.sized`); absent where the report does not say (Codex, an older claudish)
+   */
+  usageSized?: boolean;
   accounts: AllowanceViewAccount[];
   pool: { remaining: number | null; capacity: number | null };
   gaps: AllowanceGap[];
@@ -224,6 +252,30 @@ export type AllowanceView = {
   priorityPinned?: true;
   /** what the drawn path serves per hour for the coming week, from the one simulation run */
   hourly?: AllowanceHourly;
+  /**
+   * this machine's own tokens per past hour, from its ledger, every account and the use of no known
+   * account summed (the report's `usage`): the past beside a forecast in tokens whose level came from that ledger. `used[i]`
+   * covers the hour from `start` + i hours (ms). null: such a forecast without the ledger's hours,
+   * so no past is drawn; absent: the forecast's level came from the windows, and the past is the
+   * drop in `history`
+   */
+  pastUse?: { start: number; used: number[] } | null;
+  /**
+   * beside `paceShare`: `pastUse` by account (the report's `usage`), and the use of no known account
+   * apart. An account's percentage counts every device, so a drop in `history` in hours without
+   * tokens here is another device's. Absent: the two cannot be told apart
+   */
+  hereUse?: {
+    start: number;
+    accounts: { account: number; used: number[] }[];
+    noAccount: number[];
+  };
+  /**
+   * the past hours whose use is not known, because Claude Code's transcripts of them were not all
+   * read (the report's `usage.unknown`), as spans of whole hours (ms): in none of the rates, and in
+   * `pastUse` only the part that was read. Absent when there is none
+   */
+  unknownUse?: { from: number; to: number }[];
   /** how many hours ahead the forecast reaches (the report's `horizonHours`); absent when not known */
   horizonHours?: number;
   /**

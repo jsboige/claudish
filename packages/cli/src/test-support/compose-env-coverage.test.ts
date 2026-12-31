@@ -122,6 +122,18 @@ const EXEMPT: ReadonlyArray<{ name: string; why: string }> = [
     why: "host-side view CLI title (view/view-cli.ts) — same family as CLAUDISH_HERDR",
   },
   {
+    name: "CLAUDISH_SERVE_TOKEN",
+    why: "claudish serve's caller token (serve-command.ts, upstream 4bdcc004d): the local serve mode's access credential, host-side CLI; the container runs standalone-proxy, not serve",
+  },
+  {
+    name: "CLAUDISH_VIEW_PANE_ENDPOINT",
+    why: "host-side pane viewer attachment (visible/viewer-env.ts) — the viewer runs in the user's terminal; no viewer runs in the proxy container",
+  },
+  {
+    name: "CLAUDISH_VIEW_PANE_TOKEN_FILE",
+    why: "host-side pane viewer one-use token file (visible/viewer-env.ts) — same family as CLAUDISH_VIEW_PANE_ENDPOINT",
+  },
+  {
     name: "CLAUDISH_THEME",
     why: "host-side theme mode (theme/theme-mode.ts) — the container serves no TUI",
   },

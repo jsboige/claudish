@@ -204,7 +204,10 @@ async function spin(a: Stub, b: Stub): Promise<ProxyServer> {
     "utf-8"
   );
   setConfigFileOverride(join(scratchDir, "config.json"));
-  return createProxyServer(0, undefined, undefined, false, undefined, undefined, { quiet: true });
+  return createProxyServer(0, undefined, undefined, false, undefined, undefined, {
+    callerAuth: "network",
+    quiet: true,
+  });
 }
 
 async function ask(

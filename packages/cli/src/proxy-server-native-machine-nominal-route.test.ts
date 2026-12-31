@@ -137,7 +137,7 @@ async function start(env: Record<string, string> = {}): Promise<void> {
     false,
     undefined,
     { opus: "claude-opus-5-6", sonnet: "nom-ep@budget-sonnet", haiku: "nom-ep@budget-haiku" },
-    { quiet: true }
+    { callerAuth: "network", quiet: true }
   );
   port = Number(new URL(proxy.url).port);
   // createProxyServer reads the process env; the cascade is armed afterwards.

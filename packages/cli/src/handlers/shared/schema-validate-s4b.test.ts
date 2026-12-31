@@ -31,57 +31,54 @@ import {
   missingRequired,
   renameToDeclaredKeys,
 } from "./schema-validate.js";
-import { extractToolCallsFromText, parseFunctionTagEnvelope } from "./tool-call-recovery.js";
+import { extractToolCallsFromText } from "./tool-call-recovery.js";
 
-describe("S4-b lot B2: parseFunctionTagEnvelope (4a0948c)", () => {
-  test("a pure envelope parses strictly, values trimmed", () => {
-    const calls = parseFunctionTagEnvelope(
+describe("S4-b lot B2: function-tag envelopes through the public API", () => {
+  // Upstream 15.8.0 rewrote tool-call-recovery.ts: `parseFunctionTagEnvelope` and
+  // the strict/loose split are GONE, and the tags are read by
+  // `written-call-places.ts`. The outcomes the fork pinned are kept here, on the
+  // API that survives; the one that changed is named where it is read.
+  test("a pure envelope parses, values trimmed", () => {
+    const calls = extractToolCallsFromText(
       "<function=Bash><parameter=command>ls -la</parameter></function>"
     );
-    expect(calls).not.toBeNull();
-    expect(calls!.length).toBe(1);
-    expect(calls![0].name).toBe("Bash");
-    expect(calls![0].arguments).toEqual({ command: "ls -la" });
+    expect(calls.length).toBe(1);
+    expect(calls[0].name).toBe("Bash");
+    expect(calls[0].arguments).toEqual({ command: "ls -la" });
   });
 
   test("two blocks parse as two calls", () => {
-    const calls = parseFunctionTagEnvelope(
+    const calls = extractToolCallsFromText(
       "<function=Read><parameter=file_path>/a</parameter></function>\n" +
         "<function=Bash><parameter=command>ls</parameter></function>"
     );
-    expect(calls).not.toBeNull();
-    expect(calls!.map((c) => c.name)).toEqual(["Read", "Bash"]);
+    expect(calls.map((c) => c.name)).toEqual(["Read", "Bash"]);
   });
 
-  test("prose in front returns null — it must not short-circuit the loose patterns", () => {
-    expect(
-      parseFunctionTagEnvelope(
-        "Let me run this: <function=Bash><parameter=command>ls</parameter></function>"
-      )
-    ).toBeNull();
+  test("a call after prose on the same line is still recovered", () => {
+    // Was: the strict parser returned null here and the loose path recovered it.
+    // There is one path now, and the call is recovered.
+    const calls = extractToolCallsFromText(
+      "Let me run this: <function=Bash><parameter=command>ls</parameter></function>"
+    );
+    expect(calls.length).toBe(1);
+    expect(calls[0].name).toBe("Bash");
   });
 
-  test("a model EXPLAINING the format returns null", () => {
+  test("a model EXPLAINING the format yields no call", () => {
     expect(
-      parseFunctionTagEnvelope(
+      extractToolCallsFromText(
         "The format is <function=NAME><parameter=P>value — here's an example."
       )
-    ).toBeNull();
+    ).toEqual([]);
   });
 
-  test("empty / whitespace input returns null", () => {
-    expect(parseFunctionTagEnvelope("")).toBeNull();
-    expect(parseFunctionTagEnvelope("   ")).toBeNull();
+  test("empty / whitespace input yields no call", () => {
+    expect(extractToolCallsFromText("")).toEqual([]);
+    expect(extractToolCallsFromText("   ")).toEqual([]);
   });
 
-  test("extractToolCallsFromText prefers the strict envelope over the loose scan", () => {
-    const text = "<function=Bash><parameter=command>ls</parameter></function>";
-    const calls = extractToolCallsFromText(text);
-    expect(calls.length).toBe(1);
-    expect(calls![0].arguments).toEqual({ command: "ls" });
-  });
-
-  test("the strict path still runs through the allowlist", () => {
+  test("the tag path still runs through the allowlist", () => {
     const text = "<function=Bash><parameter=command>ls</parameter></function>";
     expect(extractToolCallsFromText(text, ["Read"]).length).toBe(0);
     expect(extractToolCallsFromText(text, ["Bash"]).length).toBe(1);

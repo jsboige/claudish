@@ -15,14 +15,12 @@
  */
 import { loadConfig } from "../profile-config.js";
 import { ensureEndpointsRegistered } from "./endpoint-registration.js";
+import { CUSTOM_URL_PROVIDER } from "./model-parser.js";
 import { ownEntry } from "./own-entry.js";
 import { PREDEFINED_ENDPOINTS } from "./predefined-catalog.js";
 import { getProviderByName, getShortcuts, getShortestPrefix } from "./provider-definitions.js";
 import { gatherRouteCandidates } from "./route-candidates.js";
 import { hopLabel } from "./routing-rules.js";
-
-/** The raw-URL provider `parseModelSpec` produces for `http(s)://…`; it has no definition. */
-const CUSTOM_URL_PROVIDER = "custom-url";
 
 /**
  * A name claudish can route an explicit spec to, whether or not it holds a credential:
