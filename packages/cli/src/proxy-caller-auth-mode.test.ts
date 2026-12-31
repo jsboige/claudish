@@ -92,8 +92,12 @@ beforeEach(async () => {
   configBackup = configExisted ? readFileSync(REAL_CONFIG_PATH, "utf-8") : null;
   mkdirSync(CONFIG_DIR, { recursive: true });
   // No routing / customEndpoints / inboundKeys written: `gpt-4o` stays a plain
-  // non-native name the fork middleware enforces the proxy key on.
-  writeFileSync(REAL_CONFIG_PATH, JSON.stringify({}), "utf-8");
+  // non-native name the fork middleware enforces the proxy key on. Only rewrite
+  // a config that is already there: on a fresh test home (CI's throwaway
+  // sandbox home, shared by the parallel slices of one job) an absent file
+  // already reads as defaults, and writing one more copy would only add a
+  // writer to that shared file's race.
+  if (configExisted) writeFileSync(REAL_CONFIG_PATH, JSON.stringify({}), "utf-8");
   for (const k of SANDBOX_ENV_KEYS) {
     savedEnv[k] = process.env[k];
     delete process.env[k];
