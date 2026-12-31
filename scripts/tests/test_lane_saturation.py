@@ -380,6 +380,11 @@ class Mute(Base):
         self.assertLess(text.index('MUETTE'), text.index('| lane |'))
         self.assertNotIn('MUETTE', s.render(data, lane='another'))
 
+    def test_the_line_names_the_last_served_answer(self):
+        text = s.render(self.read(self.served(170) + self.refused(120, 60)))
+        self.assertIn('2 requêtes sans réponse servie depuis %s' % s.clock(NOW.timestamp() - 120 * 60, True), text)
+        self.assertIn('dernière réponse servie : %s' % s.clock(NOW.timestamp() - 170 * 60, True), text)
+
     def test_the_watch_is_told_while_the_session_still_tries(self):
         data = self.read(self.served(170) + self.refused(120, 59))
         self.assertEqual([a.split(' :')[0] for a in s.alerts(data, [])], ['MUETTE m1:CoursIA `aaaaaaaa`'])
