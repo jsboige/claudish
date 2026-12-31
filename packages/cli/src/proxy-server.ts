@@ -1,7 +1,6 @@
 import { appendFileSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { type Context, Hono } from "hono";
-import { cors } from "hono/cors";
 import { isEffortLevel } from "./adapters/base-api-format.js";
 import { credentials } from "./auth/credentials/authority.js";
 import {
@@ -344,7 +343,11 @@ import {
   ensureEndpointsRegistered,
   getCustomEndpointResult,
 } from "./providers/endpoint-registration.js";
-import { parseModelSpec } from "./providers/model-parser.js";
+import {
+  modelSpecForDisplay,
+  modelSpecForMessage,
+  parseModelSpec,
+} from "./providers/model-parser.js";
 import { applyNativePinOverride, pinAfterModelRefusal } from "./providers/native-pin-auto.js";
 import {
   claudeSubscriptionSpecRefusal,
@@ -353,6 +356,11 @@ import {
 } from "./providers/native-route.js";
 import { PROBE_HOP_ORIGIN_HEADER, probeHopOriginOf } from "./providers/probe-hop-origin.js";
 import { describeMissingCredential, getProviderByName } from "./providers/provider-definitions.js";
+import {
+  rawUrlKey,
+  rawUrlSpecRefusal,
+  unchosenRawUrlRefusal,
+} from "./providers/provider-registry.js";
 import {
   describeRoutingRuleProblem,
   loadRoutingRuleSources,
@@ -386,8 +394,9 @@ import {
   type WireMarkers,
   splitWireMarkers,
 } from "./providers/wire-markers.js";
+import { createProxyCallerGuard } from "./proxy-caller-guard.js";
 import { closeAllEpisodes } from "./recovery/coordinator.js";
-import { redactExactValues, redactForClient } from "./redact.js";
+import { acquireSigningLease, redactExactValues, redactForClient } from "./redact.js";
 import { warmPricingCache } from "./services/pricing-cache.js";
 import { resolveTokenFilePath } from "./session/token-file.js";
 import { resolveUpstreamUrl } from "./test-upstream.js";
@@ -693,6 +702,12 @@ export interface ProxyServerOptions {
    */
   probeProxy?: boolean;
   /**
+   * True only for a proxy whose one client is claudish itself (MCP `run_prompt`), so
+   * a request's model is the caller's choice. A probe proxy counts as one. On every
+   * other proxy a request may name a web address only when the launch chose it.
+   */
+  requestNamesModel?: boolean;
+  /**
    * Classifier passthrough (opt-in). When `enabled`, Claude Code's auto-mode
    * permission classifier request (detected by content) is rewritten onto
    * `model` (absent: the newest Sonnet in the cloud models catalog, read per
@@ -811,6 +826,13 @@ export interface ProxyServerOptions {
    * Default `"other"`. The first proxy of a process decides it.
    */
   hostMode?: HostMode;
+  /**
+   * The token a caller must present (`proxy-caller-guard.ts`). Only `serve` sets
+   * it: its client is given the token separately and never sees `url`, so setting
+   * it also accepts the token as `Authorization: Bearer` or `x-api-key`. Absent ⇒
+   * a random token per proxy, accepted only in the path, as `url` carries it.
+   */
+  callerToken?: string;
 }
 
 /**
@@ -1559,6 +1581,18 @@ export async function createProxyServer(
     return roleOfRequest(requestedModel, scopedPin);
   };
 
+  /** The web addresses this launch chose (`rawUrlKey`); a request may name no other. */
+  const chosenRawUrls = new Set(
+    [
+      model,
+      ...(options.modelChain ?? []),
+      ...Object.values(modelMap ?? {}),
+      ...[...(options.slotMap?.values() ?? [])].map((slot) =>
+        slot.provider ? `${slot.provider}@${slot.model}` : slot.model
+      ),
+    ].map((spec) => (spec ? rawUrlKey(spec) : null))
+  );
+
   const resolveHandlerForRequest = async (
     requestedModel: string,
     out: RequestResolution,
@@ -1603,9 +1637,6 @@ export async function createProxyServer(
           : slot.model;
       slotMatched = true;
       targetFromLaunch = true;
-      if (!options.quiet) {
-        logStderr(`[Serve] slot ${requestedModel} → ${target}`);
-      }
     }
 
     // 2-claude-row. On a launch that lists providers and keeps the user's login
@@ -1687,6 +1718,27 @@ export async function createProxyServer(
     if (shadowed) {
       out.refusal = shadowed;
       return nativeHandler;
+    }
+    // A web address that names no model has no handler of its own and would reach
+    // the OpenRouter step below; one with a password or query would be printed
+    // with it. Refused before anything routes or logs the target.
+    const rawUrlRefusal = rawUrlSpecRefusal([target]);
+    if (rawUrlRefusal) {
+      out.refusal = rawUrlRefusal;
+      return nativeHandler;
+    }
+    const rawUrl = rawUrlKey(target);
+    if (
+      rawUrl !== null &&
+      !chosenRawUrls.has(rawUrl) &&
+      !options.requestNamesModel &&
+      !options.probeProxy
+    ) {
+      out.refusal = unchosenRawUrlRefusal(target);
+      return nativeHandler;
+    }
+    if (slotMatched && !options.quiet) {
+      logStderr(`[Serve] slot ${requestedModel} → ${modelSpecForDisplay(target)}`);
     }
 
     try {
@@ -2134,7 +2186,15 @@ export async function createProxyServer(
     }
   };
 
-  const app = new Hono();
+  // First, before the signing lease and the request count below: a refused request
+  // must hold no credential and must not count as model traffic.
+  const callerGuard = createProxyCallerGuard(options.callerToken);
+  const app = new Hono({ getPath: callerGuard.getPath });
+  app.use("*", callerGuard.middleware);
+  // The fork keeps its CORS registration (the local pane's browser calls need
+  // it). It comes AFTER the caller guard, which must stay the first middleware:
+  // the pane's URL carries the token as its first path segment, so its
+  // preflight passes the guard and reaches CORS.
   app.use("*", cors());
 
   // #641 G3 (fork extension): FULL proxy auth, replacing G2's keyless marker
@@ -5590,7 +5650,7 @@ export async function createProxyServer(
       // log). Captures the three fields claudish otherwise never reads, to
       // diff ultracode vs plain-xhigh sessions for a wire-level marker.
       log(
-        `[RequestMeta] model=${body.model} output_config=${JSON.stringify(body.output_config) ?? "(none)"} metadata=${JSON.stringify(body.metadata) ?? "(none)"} anthropic-beta=${c.req.header("anthropic-beta") ?? "(none)"}`
+        `[RequestMeta] model=${typeof body.model === "string" ? modelSpecForMessage(body.model) : body.model} output_config=${JSON.stringify(body.output_config) ?? "(none)"} metadata=${JSON.stringify(body.metadata) ?? "(none)"} anthropic-beta=${c.req.header("anthropic-beta") ?? "(none)"}`
       );
 
       // Ground-truth capture (no-op unless CLAUDISH_CLASSIFIER_DEBUG). Runs
@@ -6325,6 +6385,11 @@ export async function createProxyServer(
   // listen it is always set. `port` 0 means "pick a free one", so read it back.
   const resolvedPort = server.port ?? port;
 
+  // The caller token opens every credential this proxy signs with, so it is
+  // redacted by value for as long as the proxy accepts it.
+  const callerTokenLease = acquireSigningLease();
+  callerTokenLease.add([callerGuard.token]);
+
   log(`[Proxy] Server started on port ${resolvedPort}`);
 
   // Warm pricing cache in background (non-blocking)
@@ -6350,7 +6415,8 @@ export async function createProxyServer(
 
   return {
     port: resolvedPort,
-    url: `http://127.0.0.1:${resolvedPort}`,
+    // Holds the caller token: a secret, never logged or printed.
+    url: `http://127.0.0.1:${resolvedPort}/${callerGuard.token}`,
     modelRequestCount: () => modelRequestCount,
     // #641 G2 (fork extension): what a drain script asks before picking its
     // moment — how many streams are still writing. Reads the same registry
@@ -6413,6 +6479,7 @@ export async function createProxyServer(
       // This proxy's session totals end with it: its handlers' trackers wrote
       // the file keyed by `port`, and a later proxy on that port starts at zero.
       clearTokenFileTotals(resolveTokenFilePath(port));
+      callerTokenLease.release();
     },
     invalidateHandlerCache: (providerSlug?: string) => {
       if (!providerSlug) {

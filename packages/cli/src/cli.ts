@@ -71,10 +71,12 @@ import { ensureEndpointsRegistered } from "./providers/endpoint-registration.js"
 import { explainRouteSettled } from "./providers/explain-route-settled.js";
 import { describeMuseSigningSource } from "./providers/meta-muse/muse-credentials.js";
 import {
+  modelSpecForDisplay,
   parseListingEntry,
   parseModelChain,
   parseModelFlags,
   parseModelSpec,
+  rawUrlForMessage,
 } from "./providers/model-parser.js";
 import { NATIVE_NOT_PROBED } from "./providers/native-route.js";
 import { fetchOllamaModels } from "./providers/ollama-discovery.js";
@@ -97,6 +99,7 @@ import {
   type ProviderDefinition,
   getProviderByName,
 } from "./providers/provider-definitions.js";
+import { rawUrlSpecRefusal } from "./providers/provider-registry.js";
 import { resolveProviderSlug } from "./providers/provider-slug-resolve.js";
 import {
   type RouteExplanation,
@@ -632,6 +635,12 @@ export async function parseArgs(args: string[]): Promise<ClaudishConfig> {
       // Code — then behaves exactly as it does for an ordinary `--model`, and
       // only the proxy needs to know a chain exists. A plain value yields a
       // one-element chain, so this costs nothing in the common case.
+      // Read before the split: an address inside a chain is refused, not cut.
+      const addressRefusal = rawUrlSpecRefusal([modelArg]);
+      if (addressRefusal) {
+        console.error(`[claudish] Error: --model: ${addressRefusal}`);
+        process.exit(1);
+      }
       // Native SELECTORS (`internal`, `default`) are normalized to the tier they
       // select before anything downstream sees them — Claude Code exits 1 on the
       // selector and 0 on the tier. See normalizeNativeModelSpec.
@@ -760,6 +769,14 @@ export async function parseArgs(args: string[]): Promise<ClaudishConfig> {
       if (!modelsArg) {
         console.error(
           "--advisor requires a comma-separated list of models (e.g., 'gemini-3-pro,grok-3')"
+        );
+        process.exit(1);
+      }
+      // The flag splits at its last ":", which every address holds.
+      const address = /https?:\/\/[^\s,]+/i.exec(modelsArg)?.[0];
+      if (address) {
+        console.error(
+          `[claudish] Error: --advisor takes no web address (${rawUrlForMessage(address)}). Declare the server under customEndpoints in ~/.claudish/config.json and use <name>@<model>.`
         );
         process.exit(1);
       }
@@ -960,6 +977,12 @@ export async function parseArgs(args: string[]): Promise<ClaudishConfig> {
         console.error("--probe requires at least one model name");
         console.error("Usage: claudish --probe minimax-m2.5 kimi-k2.5 gemini-3.1-pro-preview");
         console.error("   or: claudish --probe minimax-m2.5,kimi-k2.5,gemini-3.1-pro-preview");
+        process.exit(1);
+      }
+      // Before anything prints: the probe shows each model as it was typed.
+      const rawUrlRefusal = rawUrlSpecRefusal(expandedModels);
+      if (rawUrlRefusal) {
+        console.error(`[claudish] Error: ${rawUrlRefusal}`);
         process.exit(1);
       }
       const hasJsonFlag = args.includes("--json");
@@ -1866,7 +1889,12 @@ async function probeModelRouting(
     // probed, so it has no target.
     const probed = chain.filter((link) => !link.notProbed);
     const targets = probeTargets(explanation).map((target, i) => ({ target, link: probed[i] }));
-    return { modelInput, explanation, chain, dropped, targets };
+    // Shown, never sent: a target keeps the whole address.
+    for (const link of chain) {
+      link.modelSpec = modelSpecForDisplay(link.modelSpec);
+      if (link.wireId) link.wireId = modelSpecForDisplay(link.wireId);
+    }
+    return { modelInput: modelSpecForDisplay(modelInput), explanation, chain, dropped, targets };
   }
 
   /**
@@ -2057,6 +2085,7 @@ async function probeModelRouting(
       try {
         const { findAvailablePort } = await import("./port-manager.js");
         const { createProxyServer } = await import("./proxy-server.js");
+        const { LOGIN_ONLY_SIGNING } = await import("./handlers/shared/anthropic-forward.js");
         const probePort = await findAvailablePort(47600);
         console.error(
           `${DIM}Probing providers via live requests (may incur small cost, use --no-probe to skip)...${RESET}`
@@ -2066,11 +2095,11 @@ async function probeModelRouting(
           process.env.OPENROUTER_API_KEY,
           undefined,
           false,
-          realValueFor("ANTHROPIC_API_KEY", process.env.ANTHROPIC_API_KEY),
+          undefined, // no Anthropic key: a native link is never probed
           undefined,
           // Hooks never see --probe traffic. A probe proxy builds a hop marked
           // as routed the way real traffic builds a routing chain's hop.
-          { quiet: true, hooks: false, probeProxy: true }
+          { quiet: true, hooks: false, probeProxy: true, nativeSigning: LOGIN_ONLY_SIGNING }
         );
       } catch (e: unknown) {
         const msg = e instanceof Error ? e.message : String(e);
@@ -2183,17 +2212,18 @@ async function probeModelRouting(
       try {
         const { findAvailablePort } = await import("./port-manager.js");
         const { createProxyServer } = await import("./proxy-server.js");
+        const { LOGIN_ONLY_SIGNING } = await import("./handlers/shared/anthropic-forward.js");
         const probePort = await findAvailablePort(47600);
         liveProxy = await createProxyServer(
           probePort,
           process.env.OPENROUTER_API_KEY,
           undefined,
           false,
-          realValueFor("ANTHROPIC_API_KEY", process.env.ANTHROPIC_API_KEY),
+          undefined, // no Anthropic key: a native link is never probed
           undefined,
           // Hooks never see --probe traffic. A probe proxy builds a hop marked
           // as routed the way real traffic builds a routing chain's hop.
-          { quiet: true, hooks: false, probeProxy: true }
+          { quiet: true, hooks: false, probeProxy: true, nativeSigning: LOGIN_ONLY_SIGNING }
         );
         updateStep("Starting probe proxy", "done");
       } catch {
@@ -2719,6 +2749,7 @@ ${h("ENVIRONMENT VARIABLES")}
   ${blue("CLAUDISH_DEBUG")}                  Always enable debug logging: 1 / true ${dim("(same as -d)")}
   ${blue("CLAUDISH_ANTHROPIC_API_BILLING")}  Bill native Claude to your API key ${dim("(see --anthropic-api-billing)")}
   ${blue("CLAUDISH_MCP_TOOLS")}              MCP tool gating: all / low-level / agentic / session / debug
+  ${blue("CLAUDISH_SERVE_TOKEN")}            API key a claudish serve client must send ${dim("(32+ letters, digits, _ or -; unset: one is printed)")}
   ${blue("CLAUDISH_MODEL_OPUS")}             Override model for Opus role
   ${blue("CLAUDISH_MODEL_SONNET")}           Override model for Sonnet role
   ${blue("CLAUDISH_MODEL_HAIKU")}            Override model for Haiku role

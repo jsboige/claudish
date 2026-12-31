@@ -128,7 +128,7 @@ function clearHomeSandbox(): void {
 async function spinProxy(opts: {
   defaultModel?: string;
   quiet?: boolean;
-}): Promise<number> {
+}): Promise<string> {
   const port = nextPort();
   activeProxy = await createProxyServer(
     port,
@@ -139,7 +139,7 @@ async function spinProxy(opts: {
     undefined,
     { quiet: opts.quiet ?? false }
   );
-  return port;
+  return activeProxy.url;
 }
 
 async function killProxy(): Promise<void> {
@@ -171,12 +171,12 @@ afterAll(async () => {
  * zero output tokens on "say hi" prompts and return an empty SSE stream.
  */
 async function askProxy(
-  port: number,
+  proxyUrl: string,
   model: string,
   prompt: string,
   maxTokens = 64
 ): Promise<{ ok: boolean; status: number; text: string; raw: any }> {
-  const res = await fetch(`http://127.0.0.1:${port}/v1/messages`, {
+  const res = await fetch(`${proxyUrl}/v1/messages`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({
@@ -453,10 +453,10 @@ describe("Group B — live provider roundtrips", () => {
       });
       captureStderr();
       const t0 = Date.now();
-      const port = await spinProxy({ quiet: false });
+      const proxyUrl = await spinProxy({ quiet: false });
       const marker = MARKER();
       const { ok, status, text, raw } = await askProxy(
-        port,
+        proxyUrl,
         "gpt-5.4",
         `say hi with marker ${marker}`
       );
@@ -511,7 +511,7 @@ describe("Group B — live provider roundtrips", () => {
       });
       captureStderr();
       const t0 = Date.now();
-      const port = await spinProxy({ quiet: false });
+      const proxyUrl = await spinProxy({ quiet: false });
       const marker = MARKER();
       // 256, not the 64 default: gemini-3.1-pro-preview is a THINKING model and
       // its reasoning is billed against max_tokens. Measured against OpenRouter
@@ -519,7 +519,7 @@ describe("Group B — live provider roundtrips", () => {
       // whole budget (1/3 runs returned empty content with finish_reason=length,
       // 2/3 truncated mid-sentence); at 256, 3/3 complete with finish_reason=stop.
       const { ok, status, text, raw } = await askProxy(
-        port,
+        proxyUrl,
         "gemini-3.1-pro-preview",
         `say hi marker ${marker}`,
         256
@@ -560,8 +560,12 @@ describe("Group B — live provider roundtrips", () => {
       });
       captureStderr();
       const t0 = Date.now();
-      const port = await spinProxy({ quiet: false });
-      const { ok, status, text, raw } = await askProxy(port, "minimax-m2.5", `say hi ${MARKER()}`);
+      const proxyUrl = await spinProxy({ quiet: false });
+      const { ok, status, text, raw } = await askProxy(
+        proxyUrl,
+        "minimax-m2.5",
+        `say hi ${MARKER()}`
+      );
       const stderr = releaseStderr();
       const elapsed = Date.now() - t0;
 
@@ -596,9 +600,9 @@ describe("Group B — live provider roundtrips", () => {
       });
       captureStderr();
       const t0 = Date.now();
-      const port = await spinProxy({ quiet: false });
+      const proxyUrl = await spinProxy({ quiet: false });
       const { ok, status, text, raw } = await askProxy(
-        port,
+        proxyUrl,
         "xai@grok-code-fast-1",
         `say hi ${MARKER()}`
       );
@@ -634,8 +638,8 @@ describe("Group B — live provider roundtrips", () => {
       sandboxHome({ version: "1.0.0", defaultProfile: "default", profiles: {} });
 
       captureStderr();
-      const port = await spinProxy({ quiet: false });
-      await askProxy(port, "minimax-m2.5", `hi ${MARKER()}`);
+      const proxyUrl = await spinProxy({ quiet: false });
+      await askProxy(proxyUrl, "minimax-m2.5", `hi ${MARKER()}`);
       await killProxy();
       const firstStderr = releaseStderr();
       const firstLower = firstStderr.toLowerCase();
@@ -643,8 +647,8 @@ describe("Group B — live provider roundtrips", () => {
       expect(firstBanner).toBe(false);
 
       captureStderr();
-      const port2 = await spinProxy({ quiet: false });
-      await askProxy(port2, "minimax-m2.5", `hi ${MARKER()}`);
+      const proxyUrl2 = await spinProxy({ quiet: false });
+      await askProxy(proxyUrl2, "minimax-m2.5", `hi ${MARKER()}`);
       const secondStderr = releaseStderr();
       const secondLower = secondStderr.toLowerCase();
       const secondBanner = secondLower.includes("deprecat") && secondLower.includes("litellm");
@@ -689,8 +693,8 @@ describe("Group C — live custom-endpoint roundtrips", () => {
 
       captureStderr();
       const t0 = Date.now();
-      const port = await spinProxy({ quiet: false });
-      const { ok, status, text, raw } = await askProxy(port, C_MODEL, `say hi ${MARKER()}`);
+      const proxyUrl = await spinProxy({ quiet: false });
+      const { ok, status, text, raw } = await askProxy(proxyUrl, C_MODEL, `say hi ${MARKER()}`);
       const stderr = releaseStderr();
       const elapsed = Date.now() - t0;
 
@@ -735,8 +739,8 @@ describe("Group C — live custom-endpoint roundtrips", () => {
 
       captureStderr();
       const t0 = Date.now();
-      const port = await spinProxy({ quiet: false });
-      const { ok, status, text, raw } = await askProxy(port, "gpt-5.4", `hi ${MARKER()}`);
+      const proxyUrl = await spinProxy({ quiet: false });
+      const { ok, status, text, raw } = await askProxy(proxyUrl, "gpt-5.4", `hi ${MARKER()}`);
       const stderr = releaseStderr();
       const elapsed = Date.now() - t0;
 
@@ -787,8 +791,8 @@ describe("Group C — live custom-endpoint roundtrips", () => {
 
         captureStderr();
         const t0 = Date.now();
-        const port = await spinProxy({ quiet: false });
-        const { ok, status, text, raw } = await askProxy(port, C_MODEL, `hi ${MARKER()}`);
+        const proxyUrl = await spinProxy({ quiet: false });
+        const { ok, status, text, raw } = await askProxy(proxyUrl, C_MODEL, `hi ${MARKER()}`);
         const stderr = releaseStderr();
         const elapsed = Date.now() - t0;
 
@@ -941,8 +945,8 @@ describe("Group E — config flip happy path", () => {
 
       captureStderr();
       const t0 = Date.now();
-      const port = await spinProxy({ quiet: false });
-      const phase1 = await askProxy(port, "grok-4.20", `say hi ${MARKER()}`);
+      const proxyUrl = await spinProxy({ quiet: false });
+      const phase1 = await askProxy(proxyUrl, "grok-4.20", `say hi ${MARKER()}`);
       await killProxy();
       const phase1Stderr = releaseStderr();
       const elapsed1 = Date.now() - t0;
@@ -976,8 +980,8 @@ describe("Group E — config flip happy path", () => {
 
       captureStderr();
       const t1 = Date.now();
-      const port2 = await spinProxy({ quiet: false });
-      const phase2 = await askProxy(port2, "grok-4.20", `hi ${MARKER()}`);
+      const proxyUrl2 = await spinProxy({ quiet: false });
+      const phase2 = await askProxy(proxyUrl2, "grok-4.20", `hi ${MARKER()}`);
       const phase2Stderr = releaseStderr();
       const elapsed2 = Date.now() - t1;
       const lower2 = phase2Stderr.toLowerCase();

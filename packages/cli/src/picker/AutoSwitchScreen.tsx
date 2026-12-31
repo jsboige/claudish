@@ -57,7 +57,7 @@ import type {
   SwitchAtAnswer,
 } from "../accounts-cli/backend.js";
 import { SPEND_FRAME_MS, isSpending } from "../allowance-panel/active-sweep.js";
-import type { AllowanceColors } from "../allowance-panel/colors.js";
+import { type AllowanceColors, badgeInk } from "../allowance-panel/colors.js";
 import {
   type AccountColumn,
   FORECAST_TEXT,
@@ -69,6 +69,7 @@ import {
 } from "../allowance-panel/forecast.js";
 import { type HistoryDays, type HistoryView, historyLines } from "../allowance-panel/history.js";
 import { type PaneLine, lineCells, linesText } from "../allowance-panel/lines.js";
+import { drawnView } from "../allowance-panel/usage-read.js";
 import type { AllowanceView } from "../allowance-panel/view.js";
 import { SWITCH_AT_REFUSAL } from "../auth/accounts/types.js";
 import { displayWidth, truncate } from "../tui/viz/text.js";
@@ -115,8 +116,9 @@ export type {
 
 /**
  * The tab strip: each tab ` 1 overview ` on a fill of its own, the one shown in the page colour on
- * the text colour and bold, the others dim on the meter track's colour; then `tab next` dim. The
- * keys live here and not in the hint row, which is already as wide as the dialog.
+ * the text colour and bold, the others on the meter track's colour, dim where that reads there, else
+ * in the text colour (badgeInk); then `tab next` dim. The keys live here and not in the hint row,
+ * which is already as wide as the dialog.
  */
 export function tabBar(titles: readonly string[], current: number, c: AllowanceColors): PaneLine {
   const line: PaneLine = [];
@@ -126,7 +128,7 @@ export function tabBar(titles: readonly string[], current: number, c: AllowanceC
     line.push(
       i === current
         ? { text: said, color: c.page, backgroundColor: c.text, bold: true }
-        : { text: said, color: c.dim, backgroundColor: c.track }
+        : { text: said, color: badgeInk(c.track, c, c.dim), backgroundColor: c.track }
     );
   });
   line.push("   ", { text: "tab", color: c.text, bold: true }, { text: " next", color: c.dim });
@@ -203,16 +205,17 @@ export function selectedFields(
 
 /**
  * The key hints, in order; `f` names what it does in the current state. `⏎` is left out while the
- * selected account is the one in use (`inUse`); `a` is offered with `add`.
+ * selected account is the one in use (`inUse`); `a` is offered with `add`, `l` with `loginsEnding`.
  */
 export function autoSwitchHints(
   follow: LiveFollowState | undefined,
   pinned = false,
   history = false,
-  o: { inUse?: boolean; add?: boolean } = {}
+  o: { inUse?: boolean; add?: boolean; loginsEnding?: boolean } = {}
 ) {
   return [
     { key: "↑↓", label: "account" },
+    ...(o.loginsEnding === true ? [{ key: "l", label: "log in again" }] : []),
     ...(o.inUse === true ? [] : [{ key: "⏎", label: "use now" }]),
     ...(o.add === true ? [{ key: "a", label: "add" }] : []),
     { key: "s", label: "usage threshold" },
@@ -369,6 +372,8 @@ export interface AutoSwitchScreenProps {
   noticeMs?: number;
   /** Offers the `a` key, which returns `{ kind: "add" }`. */
   add?: boolean;
+  /** Some login ends soon, before the first refresh: offers the `l` key (`{ kind: "renew" }`). */
+  loginsEnding?: boolean;
   onDone: (choice: AutoSwitchChoice) => void;
 }
 
@@ -479,6 +484,7 @@ export function AutoSwitchScreen({
   copy,
   noticeMs = NOTICE_MS,
   add = false,
+  loginsEnding: openingLoginsEnding,
   onDone: done,
 }: AutoSwitchScreenProps): ReactNode {
   const { width: termWidth, height: fullHeight } = useTerminalDimensions();
@@ -626,7 +632,10 @@ export function AutoSwitchScreen({
   // is above zero, so the light sweeps the account in use's block. Idle, the block stands still
   // and no timer runs.
   const loading = frame === null && failure === null;
-  const spending = !loading && historyDays === null && isSpending(frame?.view?.rate.short ?? null);
+  const spending =
+    !loading &&
+    historyDays === null &&
+    isSpending(frame?.view ? drawnView(frame.view, now()).rate.short : null);
   const animating = loading || spending;
   const animationMs = loading ? frameMs : spendFrameMs;
   useEffect(() => {
@@ -635,6 +644,7 @@ export function AutoSwitchScreen({
     return () => clearInterval(timer);
   }, [animating, animationMs]);
   const follow = frame ? frame.follow : openingFollow;
+  const loginsEnding = frame ? frame.loginsEnding : openingLoginsEnding;
   const [cursor, setCursor] = useState(() =>
     Math.max(
       0,
@@ -873,6 +883,10 @@ export function AutoSwitchScreen({
       onDone({ kind: "add" });
       return;
     }
+    if (name === "l" && plain(key) && loginsEnding === true) {
+      onDone({ kind: "renew" });
+      return;
+    }
     if (name === "t" && plain(key)) {
       setQuestion({ target: { scope: "all" }, window: "5h", draft: "" });
       return;
@@ -1017,6 +1031,7 @@ export function AutoSwitchScreen({
       : autoSwitchHints(follow, view?.priorityPinned === true, live.history !== undefined, {
           inUse: inUseAt(cursor),
           add,
+          loginsEnding: loginsEnding === true,
         });
   // The dialog keeps the width of the whole forecast, so switching tabs does not narrow it.
   const widest = Math.max(

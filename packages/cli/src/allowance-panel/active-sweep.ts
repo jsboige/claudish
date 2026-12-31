@@ -8,8 +8,8 @@
  * owns the only clock (its animation frame) and the lines drawn for the mod, which pass no frame,
  * carry no light. Presentation only: it reads the view's short and safe rates and changes no data.
  */
-import { type AllowanceColors, mix, tint } from "./colors.js";
-import { type PaneLine, type PaneSegment, lineCells } from "./lines.js";
+import { type AllowanceColors, badgeInk, mix, tint } from "./colors.js";
+import { type PaneLine, type PaneSegment, isGraphic, lineCells } from "./lines.js";
 
 /** The light's length in cells, head included. */
 export const SWEEP_CELLS = 8;
@@ -32,15 +32,15 @@ export function isSpending(rate: number | null | undefined): rate is number {
 
 /**
  * How far the light moves per frame, in cells: STEP_AT_SAFE at the safe pace, in proportion to
- * the rate against it, within STEP_MIN..STEP_MAX. Without a safe pace a spending rate moves at
- * STEP_AT_SAFE. 0 while nothing is spent.
+ * the rate against it, within STEP_MIN..STEP_MAX: STEP_MAX for any use at a safe pace of 0.
+ * Without a safe pace a spending rate moves at STEP_AT_SAFE. 0 while nothing is spent.
  */
 export function spendStep(
   rate: number | null | undefined,
   safe: number | null | undefined
 ): number {
   if (!isSpending(rate)) return 0;
-  const pace = typeof safe === "number" && Number.isFinite(safe) && safe > 0 ? rate / safe : 1;
+  const pace = typeof safe === "number" && Number.isFinite(safe) && safe >= 0 ? rate / safe : 1;
   return Math.min(STEP_MAX, Math.max(STEP_MIN, STEP_AT_SAFE * pace));
 }
 
@@ -84,7 +84,8 @@ export function spendSweepHead(
 /**
  * `line` with the light laid over it, its head at cell `head` in `light`'s colour. Text and glyphs
  * keep their place: a lit cell only changes colour (toward the light, the head toward the text
- * colour too) and the head turns bold. A cell `empty` says holds nothing is drawn as the light
+ * colour too) and the head turns bold. Text on a background takes the lit colour only where it reads
+ * there, else badgeInk's ink. A cell `empty` says holds nothing is drawn as the light
  * itself (`━`, the head bold in `light`, the tail tinted toward the page), as the loading lanes
  * are. Cells before `from`, those `skip` keeps, and blank cells are never lit. A segment the light
  * misses is kept as it is; `adopt` is told of every segment made from a lit one (`from` null for
@@ -138,7 +139,9 @@ export function lightLine(
 /**
  * Cell `ch` of `seg` under the light at tint `t` (null: unlit, kept as it is). An `empty`
  * cell is drawn as the light itself (`drawn`); any other keeps its glyph and moves its colour
- * toward the light, the head also toward the text colour. The head is bold.
+ * toward the light, the head also toward the text colour. On a background, text whose moved colour
+ * does not read there takes badgeInk's ink; drawn marks (isGraphic) always take the moved colour. The
+ * head is bold.
  */
 function litCell(
   seg: PaneSegment,
@@ -156,10 +159,12 @@ function litCell(
       drawn: true,
     };
   const toward = t === 0 ? mix(light, c.text, HEAD_GLOW) : light;
-  return {
-    seg: { ...seg, text: ch, color: mix(seg.color ?? c.text, toward, 1 - t), ...head },
-    drawn: false,
-  };
+  const mixed = mix(seg.color ?? c.text, toward, 1 - t);
+  const color =
+    seg.backgroundColor === undefined || isGraphic(seg.text)
+      ? mixed
+      : badgeInk(seg.backgroundColor, c, mixed);
+  return { seg: { ...seg, text: ch, color, ...head }, drawn: false };
 }
 
 /** Neighbouring cells of one look (colour, bold, background, drawn or not) joined into one segment. */
