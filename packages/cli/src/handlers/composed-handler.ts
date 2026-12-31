@@ -37,7 +37,13 @@ import { transformOpenAIToClaude } from "../transform.js";
 import { filterIdentity } from "./shared/openai-compat.js";
 import { stripReasoningContent } from "./shared/format/openai-messages.js";
 import { toolReferencesAsText } from "./shared/format/tool-reference-text.js";
-import { countReplayedReasoningItems } from "../adapters/codex-api-format.js";
+import { countReplayedReasoningItems, stripReplayedReasoningItems } from "../adapters/codex-api-format.js";
+import {
+  codexReplayStripEnabled,
+  isCodexReplaySuspended,
+  logCodexReplayStrip,
+  suspendCodexReplay,
+} from "./shared/codex-replay-strip.js";
 import { resolveInlineSystemMessages } from "./shared/format/inline-system.js";
 import {
   CLIENT_CHAT_TEMPLATE_REASONING_EFFORT_CONTEXT_KEY,
@@ -48,6 +54,7 @@ import {
 } from "./shared/format/openai-request-to-anthropic.js";
 import { createStreamingResponseHandler } from "./shared/stream-parsers/openai-sse.js";
 import { createResponsesStreamHandler } from "./shared/stream-parsers/openai-responses-sse.js";
+import type { ResponsesReplayStrip } from "./shared/stream-parsers/openai-responses-sse.js";
 import { createAnthropicPassthroughStream } from "./shared/stream-parsers/anthropic-sse.js";
 import { createOllamaJsonlStream } from "./shared/stream-parsers/ollama-jsonl.js";
 import { createGeminiSseStream } from "./shared/stream-parsers/gemini-sse.js";
@@ -62,7 +69,7 @@ import {
 } from "./shared/stream-parsers/policy-refusal.js";
 import { collectAnthropicSseToMessage } from "./shared/collect-sse-message.js";
 import { appendConnectionError, appendUpstreamError } from "./shared/response-capture.js";
-import { endUpstreamAttempt } from "../fork/usage-ledger.js";
+import { deriveSession8, endUpstreamAttempt } from "../fork/usage-ledger.js";
 import {
   classifyContextOverflow,
   estimatePayloadTokens,
@@ -1367,6 +1374,44 @@ export class ComposedHandler implements ModelHandler {
       requestPayload = this.provider.transformPayload(requestPayload, claudeRequest);
     }
 
+    // #2144 — a session whose replayed reasoning the backend refused for good
+    // leaves WITHOUT the replay from its first attempt. Only a body that
+    // replays something is touched, and only a session a served stripped
+    // re-issue remembered (`codex-replay-strip.ts`); every other request is
+    // the same object it was. `replayedSent` is then what THIS body carries,
+    // and it is what a later refusal is read against.
+    const replaySessionKey = extractSessionKey(claudeRequest);
+    // The id the usage ledger and the hub's tables count a session by. A client
+    // may send `user_id` as an OBJECT (`extractSessionKey` reads both shapes):
+    // it is serialized first, because the reader matches on text and this line
+    // runs on every composed request, not only on the Codex lane.
+    const replayUserId = claudeRequest?.metadata?.user_id;
+    const replaySession8 = deriveSession8(
+      typeof replayUserId === "string" ? replayUserId : JSON.stringify(replayUserId ?? "")
+    );
+    let replayedSent = countReplayedReasoningItems(requestPayload);
+    if (
+      replayedSent > 0 &&
+      codexReplayStripEnabled() &&
+      isCodexReplaySuspended(replaySessionKey)
+    ) {
+      try {
+        const stripped = stripReplayedReasoningItems(requestPayload);
+        requestPayload = stripped.payload;
+        replayedSent = 0;
+        logCodexReplayStrip({
+          session: replaySession8,
+          dropped: stripped.removed,
+          served: null,
+          where: "memory",
+          model: this.bareModelName,
+          provider: this.provider.name,
+        });
+      } catch {
+        // A saving that failed is a request served as before.
+      }
+    }
+
     // 6. Middleware before request.
     // Use bareModelName — must match the key used by getActiveNames() and
     // afterStreamComplete() so the same set of middlewares is selected at both ends.
@@ -1630,6 +1675,54 @@ export class ComposedHandler implements ModelHandler {
     // we fall back to today's bare closure.
     const gatedFetch = (): Promise<Response> =>
       this.provider.gateRequest ? this.provider.gateRequest(doFetch) : doFetch();
+
+    // #2144 — the SAME request without the `reasoning` items it replays, for
+    // the one re-issue a policy refusal is answered with (pre-stream branch
+    // below, in-stream through `handleStream`). It exists only for a body
+    // that replays some: a body that replays nothing keeps #65 whole. Same
+    // endpoint, init, gate and client-gone chokepoint as `gatedFetch` — only
+    // the body differs. Built on the first refusal that needs it, never per
+    // request; its own headers copy, because #909 sets `content-encoding` on
+    // the object it is handed and a shorter body may not clear the floor the
+    // first one did. Null when it cannot be built → the #65 path, unchanged.
+    let replayStrippedWire: { headers: Record<string, string>; body: string | Uint8Array } | null =
+      null;
+    let replayStrippedDropped = 0;
+    let replayStrippedFetch: (() => Promise<Response | null>) | null = null;
+    if (replayedSent > 0 && codexReplayStripEnabled()) {
+      replayStrippedFetch = async () => {
+        try {
+          if (clientGone?.aborted) return null;
+          if (!replayStrippedWire) {
+            const stripped = stripReplayedReasoningItems(requestPayload);
+            if (stripped.removed === 0) return null;
+            const strippedHeaders: Record<string, string> = { ...headers };
+            delete strippedHeaders["content-encoding"];
+            replayStrippedWire = {
+              headers: strippedHeaders,
+              body: compressUpstreamRequestBody({
+                capability: this.provider.requestCompression,
+                headers: strippedHeaders,
+                body: JSON.stringify(stripped.payload),
+                label: `${this.provider.displayName} ${this.targetModel}`,
+              }),
+            };
+            replayStrippedDropped = stripped.removed;
+          }
+          const wire = replayStrippedWire;
+          const issue = (): Promise<Response> =>
+            fetch(endpoint, {
+              method: "POST",
+              headers: wire.headers,
+              body: wire.body,
+              ...fetchInit,
+            });
+          return await (this.provider.gateRequest ? this.provider.gateRequest(issue) : issue());
+        } catch {
+          return null;
+        }
+      };
+    }
 
     let response: Response;
     try {
@@ -2065,15 +2158,74 @@ export class ComposedHandler implements ModelHandler {
             : format.includes("responses")
               ? "responses"
               : "openai";
-          const retried = await preStreamPolicyRetry(gatedFetch, {
-            lane,
-            model: this.bareModelName,
-            provider: this.provider.name,
-            // #1209 (2/2) — a client that left gets no retry of the identical
-            // body: the ledger (#41/#60 count these lines per provider/model)
-            // stays about refusals, never about departures.
-            shouldStop: () => clientGone?.aborted === true,
-          });
+          let retried: { response: Response | null; attempts: number };
+          if (replayStrippedFetch) {
+            // #2144 — ONE re-issue without the replayed reasoning, in place
+            // of the identical-body retries: that body was just refused, and
+            // a session the backend refuses this way is refused on every
+            // shot (five sessions without an answer, up to 32 h, from
+            // 29/12). No backoff — the refusal is about the body, not about
+            // the moment. Refused again → the labeled turn below, nothing
+            // else is re-issued.
+            if (clientGone?.aborted) {
+              // #1209 (2/2) — a client that left gets no re-issue and no
+              // `action=retry` line: nothing was issued.
+              retried = { response: null, attempts: 0 };
+            } else {
+              logPolicyRefusal({
+                lane,
+                model: this.bareModelName,
+                provider: this.provider.name,
+                attempt: 1,
+                action: "retry",
+              });
+              const strippedResponse = await replayStrippedFetch();
+              let served: 0 | 1 = 0;
+              // A non-ok that is no longer a refusal (a quota wall, say)
+              // belongs to the generic error path, as after an identical retry.
+              let foreign = false;
+              if (strippedResponse?.ok) {
+                served = 1;
+              } else if (strippedResponse) {
+                let strippedText = "";
+                try {
+                  strippedText = await strippedResponse.clone().text();
+                } catch {
+                  // body read is best-effort — read as a refusal
+                }
+                foreign = !preStreamPolicyRefusal(strippedResponse.status, strippedText);
+              }
+              logCodexReplayStrip({
+                session: replaySession8,
+                dropped: replayStrippedDropped,
+                served,
+                where: "prestream",
+                model: this.bareModelName,
+                provider: this.provider.name,
+              });
+              if (served) {
+                // The session is remembered: its next requests leave without
+                // the replay from the first attempt. The stream that serves
+                // carried none, and the markers say so.
+                suspendCodexReplay(replaySessionKey);
+                replayedSent = 0;
+              }
+              retried =
+                served || foreign
+                  ? { response: strippedResponse, attempts: 1 }
+                  : { response: null, attempts: 1 };
+            }
+          } else {
+            retried = await preStreamPolicyRetry(gatedFetch, {
+              lane,
+              model: this.bareModelName,
+              provider: this.provider.name,
+              // #1209 (2/2) — a client that left gets no retry of the identical
+              // body: the ledger (#41/#60 count these lines per provider/model)
+              // stays about refusals, never about departures.
+              shouldStop: () => clientGone?.aborted === true,
+            });
+          }
           // #1209 (2/2) — and it gets no labeled refusal either: the refusal
           // was real, but this answer belongs to nobody.
           if (clientGone?.aborted) {
@@ -2841,8 +2993,20 @@ export class ComposedHandler implements ModelHandler {
       // `encrypted_content` (the reader leg of the round trip, on the Codex
       // wire). The parser prints it on the REASONING marker, beside what the
       // backend gives: the two together are what is read on the hub after
-      // deployment.
-      countReplayedReasoningItems(requestPayload)
+      // deployment. #2144: what the attempt that serves carried — 0 once a
+      // remembered session or a served stripped re-issue removed them.
+      replayedSent,
+      // #2144 — a policy refusal arriving IN the stream of a body that
+      // replayed reasoning is answered by the same single stripped re-issue
+      // (own watchdog, `boundRetryUpstream`), only while nothing is
+      // client-visible. Absent for a body that replays nothing.
+      replayStrippedFetch && replayedSent > 0
+        ? {
+            retryUpstreamWithoutReplay: replayStrippedFetch,
+            session: replaySession8,
+            onServed: () => suspendCodexReplay(replaySessionKey),
+          }
+        : undefined
     );
 
     if (wantsStreaming) {
@@ -3037,7 +3201,10 @@ export class ComposedHandler implements ModelHandler {
     // (` sync`). Absent = streamed, the marker byte-identical to before.
     clientSync?: boolean,
     // #1208 — how many `reasoning` items the request replayed (the reader leg).
-    replayedReasoning?: number
+    replayedReasoning?: number,
+    // #2144 — the one stripped re-issue an in-stream policy refusal of a
+    // replaying body is answered with; see the call site above.
+    replayStrip?: ResponsesReplayStrip
   ): Response {
     // #518: the seed identity. Same extractor as the dwell seam (#91 p4) so
     // "a session" means the same thing here as everywhere else in the proxy.
@@ -3122,6 +3289,17 @@ export class ComposedHandler implements ModelHandler {
       streamFormat !== "ollama-jsonl" && retryUpstream
         ? boundRetryUpstream(retryUpstream, this.bareModelName)
         : retryUpstream;
+    // #2144 — the stripped re-issue is a retried stream too: its own watchdog.
+    const replayStripBounded: ResponsesReplayStrip | undefined = replayStrip
+      ? {
+          retryUpstreamWithoutReplay:
+            streamFormat !== "ollama-jsonl"
+              ? boundRetryUpstream(replayStrip.retryUpstreamWithoutReplay, this.bareModelName)
+              : replayStrip.retryUpstreamWithoutReplay,
+          session: replayStrip.session,
+          onServed: replayStrip.onServed,
+        }
+      : undefined;
     // Stream parsers receive bareModelName: it is used both as the middleware-identity
     // key (must match beforeRequest() / getActiveNames()) AND as the value echoed in
     // `message_start.message.model` for display. Passing the routed form here was the
@@ -3166,6 +3344,7 @@ export class ComposedHandler implements ModelHandler {
           providerName: this.provider.name,
           clientSync,
           replayedReasoning,
+          replayStrip: replayStripBounded,
         });
 
       case "anthropic-sse":
