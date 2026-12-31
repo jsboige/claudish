@@ -83,7 +83,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent
 HOME = Path(os.path.expanduser("~"))
 DASHBOARD_TOOL = "roosync_dashboard"
-# The tag first, or right after the lane's own signature: « **Claude Code @ m:w** — [HANDOVER] ».
+# The tag first, or right after a lane signature: « **Claude Code @ m:w** — [HANDOVER] ». Whose signature is not checked.
 OPENS_WITH_HANDOVER = re.compile(r"[\s*#]*(?:Claude Code @ [\w.:-]+[\s*]*[—–-][\s*]*)?\[HANDOVER\]")
 # Everything a running session exports. Left in, the new session is written as
 # NESTED and the extension's history hides it.

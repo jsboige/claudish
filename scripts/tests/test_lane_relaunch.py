@@ -91,6 +91,7 @@ def test_only_a_post_that_opens_with_the_tag_is_a_handover(tmp_path):
     assert read(post(signed + " — [HANDOVER] avant redémarrage** : fin")) == (HANDED, None)
     assert read(post(signed + "** — [INFO] no [HANDOVER] seen yet")) == (None, None)
     assert read(post("[INFO] no [HANDOVER] seen yet")) == (None, None)
+    assert read(post("> [HANDOVER] lane rendue")) == (None, None)  # a quote
     assert read(post("[HANDOVER]", action="read")) == (None, None)
 
 
