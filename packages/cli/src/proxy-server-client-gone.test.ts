@@ -62,11 +62,7 @@ import {
   startClientGoneDetectionProbe,
   verdictOf,
 } from "./fork/client-gone-detect.js";
-import {
-  armFailover,
-  resetFailoverForTests,
-  setRoleNominalResolver,
-} from "./fork/failover.js";
+import { armFailover, resetFailoverForTests, setRoleNominalResolver } from "./fork/failover.js";
 import {
   ComposedHandler,
   combineAbortSignals,
@@ -500,6 +496,70 @@ describe("#1209 (2/2) — the terminal answer to a client that left", () => {
       restore();
     }
   }
+
+  test("a content refusal arriving after the client leaves is not logged or answered as a refusal", async () => {
+    const ac = new AbortController();
+    const reached = deferred();
+    let release!: (response: Response) => void;
+    const gate = new Promise<Response>((resolve) => {
+      release = resolve;
+    });
+    const previousFetch = globalThis.fetch;
+    const previousLog = console.log;
+    const lines: string[] = [];
+    let calls = 0;
+    console.log = (...args: unknown[]) => {
+      lines.push(args.map(String).join(" "));
+    };
+    globalThis.fetch = (async () => {
+      calls++;
+      reached.resolve();
+      return gate;
+    }) as unknown as typeof fetch;
+    try {
+      const transport = {
+        name: "test-provider",
+        displayName: "Test",
+        streamFormat: "openai-sse",
+        getEndpoint: () => UPSTREAM,
+        getHeaders: () => ({}),
+      } as unknown as ProviderTransport;
+      const payload = {
+        model: "test-model",
+        max_tokens: 64,
+        stream: false,
+        messages: [{ role: "user", content: "hello" }],
+      };
+      const handler = new ComposedHandler(transport, "test-model", "test-model", 8462, {});
+      const app = new Hono();
+      app.post("/v1/messages", (c: Context) => handler.handle(c, payload));
+      const pending = Promise.resolve(
+        app.request("/v1/messages", {
+          method: "POST",
+          body: JSON.stringify(payload),
+          headers: { "content-type": "application/json" },
+          signal: ac.signal,
+        })
+      );
+      await withTimeout(reached.promise, 5000, "upstream not reached");
+      ac.abort("client gone");
+      release(
+        new Response(JSON.stringify({ code: "DataInspectionFailed", message: "Content refused" }), {
+          status: 400,
+          headers: { "content-type": "application/json" },
+        })
+      );
+      const res = await withTimeout(pending, 5000, "handler did not answer");
+      expectClientGone(res);
+      const body = await res.text();
+      expect(body).not.toContain("Upstream content refusal");
+      expect(lines.some((line) => line.includes("[ContentRefusal]"))).toBe(false);
+      expect(calls).toBe(1);
+    } finally {
+      globalThis.fetch = previousFetch;
+      console.log = previousLog;
+    }
+  }, 20000);
 
   test("a client that aborts before headers gets a well-formed 200, marked, never a 500", async () => {
     const ac = new AbortController();
@@ -1282,7 +1342,8 @@ function registerClientGoneTwinTests(test: ScopedTest) {
     await waitFor(
       () =>
         printed.some(
-          (line) => line.includes("[ClientGone]") && line.includes("spliced from the concurrency queue")
+          (line) =>
+            line.includes("[ClientGone]") && line.includes("spliced from the concurrency queue")
         ),
       8000,
       "the queued waiter was never spliced — no marked client-gone answer"
@@ -1308,42 +1369,38 @@ function registerClientGoneTwinTests(test: ScopedTest) {
   }
 
   for (const stream of [true, false]) {
-    test(
-      `${stream ? "stream:true" : "stream:false"} twin — queued behind a held slot, the client aborts: no fetch, nothing booked, the slot transmitted`,
-      async () => {
-        const e = await departedWaiter(stream);
+    test(`${stream ? "stream:true" : "stream:false"} twin — queued behind a held slot, the client aborts: no fetch, nothing booked, the slot transmitted`, async () => {
+      const e = await departedWaiter(stream);
 
-        // The answer: ONE marked line, naming the splice and its own stream.
-        const gone = clientGoneRequestLines(e.lines);
-        expect(gone.length).toBe(1);
-        expect(gone[0]).toContain("spliced from the concurrency queue");
-        expect(gone[0]).toContain(`(stream:${stream})`);
+      // The answer: ONE marked line, naming the splice and its own stream.
+      const gone = clientGoneRequestLines(e.lines);
+      expect(gone.length).toBe(1);
+      expect(gone[0]).toContain("spliced from the concurrency queue");
+      expect(gone[0]).toContain(`(stream:${stream})`);
 
-        // Nothing was booked on the step: no busy skip, no walk, no advance, and
-        // no "recovery" credited to an answer nobody received.
-        const booked = e.lines.filter((line) =>
-          /\[StepBusy\]|\[Fallback\]|\[Failover\] (SKIP|WALK|STEP-ADVANCE|STEP-UNROUTABLE|RECOVERED|DELEGATION-WALK)/.test(
-            line
-          )
-        );
-        expect(booked).toEqual([]);
+      // Nothing was booked on the step: no busy skip, no walk, no advance, and
+      // no "recovery" credited to an answer nobody received.
+      const booked = e.lines.filter((line) =>
+        /\[StepBusy\]|\[Fallback\]|\[Failover\] (SKIP|WALK|STEP-ADVANCE|STEP-UNROUTABLE|RECOVERED|DELEGATION-WALK)/.test(
+          line
+        )
+      );
+      expect(booked).toEqual([]);
 
-        // The holder was served to the end of its body.
-        expect(e.holderText).toContain("holder");
+      // The holder was served to the end of its body.
+      expect(e.holderText).toContain("holder");
 
-        // The next waiter is served by the STEP itself: a failure mark on it
-        // would have benched it and paid the successor instead.
-        expect(e.arrivals.capped).toBe(2);
-        expect(e.arrivals.payg).toBe(0);
-        expect(e.next.status).toBe(200);
-        expect(e.next.headers.get("x-claudish-client-gone")).toBeNull();
-        expect(await e.next.text()).toContain("ok-after");
+      // The next waiter is served by the STEP itself: a failure mark on it
+      // would have benched it and paid the successor instead.
+      expect(e.arrivals.capped).toBe(2);
+      expect(e.arrivals.payg).toBe(0);
+      expect(e.next.status).toBe(200);
+      expect(e.next.headers.get("x-claudish-client-gone")).toBeNull();
+      expect(await e.next.text()).toContain("ok-after");
 
-        const health = await fetch(`http://127.0.0.1:${proxy!.port}/health`);
-        expect(health.status).toBe(200);
-      },
-      60000
-    );
+      const health = await fetch(`http://127.0.0.1:${proxy!.port}/health`);
+      expect(health.status).toBe(200);
+    }, 60000);
   }
 }
 
