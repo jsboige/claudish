@@ -213,18 +213,16 @@ beforeEach(() => {
     delete process.env[k];
   }
   // #1370 — memoized resolution is per PROVIDER instance and `credentials` is
-  // a singleton shared by every file of the group's ONE process. A file that
-  // resolves the native credential with NO key leaves a memoized EMPTY one
-  // (`NativeAnthropicCredentialProvider.resolveKey` caches "" when no op
-  // source exists), and B3's `ANTHROPIC_API_KEY` set AFTER boot is then never
-  // read — the proxy answers the 403 reserved for a host without a credential.
-  // Measured: `[proxy-server-routing-error, this file]` in one `bun test` is
-  // red on B3 alone; 64 other macOS-preceding files leave it green. Both ends
-  // are invalidated (the oat-route idiom): with BOTH hooks removed the pair is
-  // red again, while the afterEach alone already keeps B3 green here (B1/B2
-  // tear down before B3 runs) — the START hook is what holds if the first row
-  // ever becomes the native one, and it is the direction that cannot be
-  // reconstructed after the fact.
+  // a singleton shared by every file of the group's ONE process. Until #2135 a
+  // file that resolved the native credential with NO key left a memoized EMPTY
+  // one, and B3's `ANTHROPIC_API_KEY` set AFTER boot was then never read — the
+  // proxy answered the 403 reserved for a host without a credential (measured
+  // then: `[proxy-server-routing-error, this file]` in one `bun test` was red
+  // on B3 alone). An absence now covers the vaults only, so that order is
+  // green with this START hook commented out (measured 2026-12-31, 44/0). The
+  // call stays for the other half: a FOUND key is the settled answer until
+  // `invalidate()`, and this file's rows resolve from this file's env, not
+  // from a predecessor's. The pin at the end of this file holds both halves.
   credentials.invalidate("native-anthropic");
   globalThis.fetch = (async (input: any, init: any) => {
     const url = typeof input === "string" ? input : String(input?.url ?? input?.href ?? "");
@@ -253,9 +251,10 @@ afterEach(async () => {
     if (savedEnv[k] === undefined) delete process.env[k];
     else process.env[k] = savedEnv[k];
   }
-  // The memo must not outlive the env it was read from (#1370): B3 leaves
-  // "test-native-key" cached here, and a later file expecting the 403 of a
-  // host without a credential would instead reach the wire with this key.
+  // A FOUND key must not outlive the env it was read from (#1370): B3 leaves
+  // "test-native-key" settled here, and a settled key is the answer for every
+  // later file of the process until something releases it. (The EMPTY half
+  // needs no release since #2135 — an absence covers the vaults only.)
   credentials.invalidate("native-anthropic");
   resetFailoverForTests();
 });
@@ -386,8 +385,8 @@ const HERMETIC_CONFIG = join(
   `claudish-billing-strip-route-${process.pid}-does-not-exist.json`
 );
 
-describe("#1370 — the state an earlier file leaves behind: a memoized EMPTY native credential", () => {
-  test("an empty resolution is MEMOIZED — a key set afterwards is not read until invalidate() drops the memo", async () => {
+describe("#1370 / #2135 — the state an earlier file leaves behind: a memoized EMPTY native credential", () => {
+  test("an empty resolution shadows no arrival — a key set afterwards is read; a FOUND one still waits for invalidate()", async () => {
     // Hermetic by construction, whatever ran before: no key in the env (the
     // beforeEach scrub), no op:// source, no config file. The kill switch is
     // read BEFORE `hasOpSources()`'s own sniff memo, so a prior file's sniff
@@ -406,19 +405,31 @@ describe("#1370 — the state an earlier file leaves behind: a memoized EMPTY na
         arm: "api-key",
         headers: {},
       });
-      // THE STATE — the key arrives after the memo and the authority keeps
-      // answering the memo. This is B3's exact sequence behind
-      // proxy-server-routing-error.test.ts in one process (403, shape=A).
+      // THE ARRIVAL (#2135) — the key arrives after the empty answer. A
+      // memoized absence covers the vaults only: the environment is read again
+      // before it is answered, so the key signs now, with no `invalidate()`.
+      // Until #2135 the memo answered first and B3's sequence behind
+      // proxy-server-routing-error.test.ts in one process ended on the 403
+      // reserved for a host without a credential (shape=A) — the two hooks of
+      // this file were the workaround; the product closes the class.
       process.env.ANTHROPIC_API_KEY = "test-native-key";
       expect(await credentials.getRequestAuth("native-anthropic", ctx)).toEqual({
         arm: "api-key",
-        headers: {},
+        headers: { "x-api-key": "test-native-key" },
+      });
+      // THE OTHER WAY ROUND — a FOUND key is the settled answer until
+      // `invalidate()`: the variable leaving the environment does not take it
+      // back. This half is why the two hooks stay.
+      delete process.env.ANTHROPIC_API_KEY;
+      expect(await credentials.getRequestAuth("native-anthropic", ctx)).toEqual({
+        arm: "api-key",
+        headers: { "x-api-key": "test-native-key" },
       });
       // THE RELEASE — what the beforeEach/afterEach invalidates apply.
       credentials.invalidate("native-anthropic");
       expect(await credentials.getRequestAuth("native-anthropic", ctx)).toEqual({
         arm: "api-key",
-        headers: { "x-api-key": "test-native-key" },
+        headers: {},
       });
     } finally {
       if (savedFlag === undefined) delete process.env.CLAUDISH_DISABLE_OP;

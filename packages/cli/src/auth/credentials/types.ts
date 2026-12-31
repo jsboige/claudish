@@ -6,7 +6,11 @@
  * from 1Password on demand when env/config/oauth-file miss. There is NO sync
  * readiness oracle anymore: 1Password resolution is async, so a credential
  * decision is async too. Resolution is memoized per provider, so the first
- * await pays the SDK cost and subsequent reads are free.
+ * await pays the SDK cost and subsequent reads are free — with ONE exception
+ * (#2135): a memoized ABSENCE covers the vault only. The environment and the
+ * config are read again before it is answered, so a key that arrives there
+ * later is not shadowed for the rest of the process. A FOUND key stays in the
+ * memo until `invalidate()`.
  *
  *  - `isAvailable()` — ASYNC readiness: env var set? config key? oauth file on
  *    disk? local provider enabled? op:// resolvable? Normally never throws (a
@@ -261,7 +265,11 @@ export interface CredentialProvider {
    * could be read back for a different account.
    */
   accountIdentity?(opts?: { allowOpPrompt?: boolean }): Promise<string | undefined>;
-  /** Drop any memoized resolution so the next read re-resolves (TUI hydrate-on-add). */
+  /**
+   * Drop any memoized resolution so the next read re-resolves (TUI
+   * hydrate-on-add). A FOUND key answers until this call; a memoized ABSENCE
+   * is released by it too, but no longer needs to be (#2135).
+   */
   invalidate?(): void;
   /** OPTIONAL: the environment variables this provider reads its key from. */
   keyEnvVars?(): string[];

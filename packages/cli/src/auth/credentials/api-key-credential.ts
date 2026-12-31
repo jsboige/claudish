@@ -47,6 +47,9 @@
  * reads return the cached result. `invalidate()` clears it (TUI hydrate-on-add).
  * An empty/failed op resolve is NOT cached as "" — it's cached as "unavailable"
  * only after the op source is consulted, and `invalidate()` re-opens it.
+ * A memoized absence covers the VAULTS only (#2135): the environment and the
+ * config are read again before it is answered, so a key that arrives there
+ * later is not shadowed. A found key stays in the memo until `invalidate()`.
  */
 
 import { existsSync } from "node:fs";
@@ -302,13 +305,22 @@ export class ApiKeyCredentialProvider implements CredentialProvider {
    */
   private async resolveKeyDetailed(opts?: { allowOpPrompt?: boolean }): Promise<KeyResolution> {
     if (this.replacement) return this.settle(this.replacement.key, this.replacement.source);
-    // A cached key is a SETTLED answer — either a real value or a stable,
+    // A memoized answer is a SETTLED one — a real value or a stable,
     // deliberately-memoized absence. Neither carries a failure, because the
     // rules below refuse to cache anything that might have been one.
-    if (this.cachedKey !== undefined) {
-      return this.cachedKey && this.lastOrigin
+    if (this.cachedKey) {
+      return this.lastOrigin
         ? { key: this.cachedKey, source: this.lastOrigin.source }
         : { key: this.cachedKey };
+    }
+    // A memoized ABSENCE covers the vaults only (#2135). The environment and
+    // the config are read again before it is answered: a key that has since
+    // arrived there signs now, where the memo used to answer first and keep it
+    // off the wire. A found key is the settled answer above, until `invalidate()`.
+    if (this.cachedKey === "") {
+      const arrived = this.resolveFromEnvConfig();
+      if (arrived) return this.settle(arrived, this.localSource());
+      return { key: "" };
     }
     if (this.resolving) return this.resolving;
 
@@ -422,7 +434,12 @@ export class ApiKeyCredentialProvider implements CredentialProvider {
       // Nothing in the Keychain, so the resolution below reaches no Keychain
       // value read: only the 1Password step can answer.
     }
-    const { key, failure } = await this.resolveKeyDetailed(opts);
+    // The local steps were read just above and held nothing, so a memoized
+    // absence is complete as it stands: the vaults answered empty once, and
+    // `resolveKeyDetailed` would read the environment and the config a second
+    // time to learn the same thing (#2135).
+    const { key, failure } =
+      this.cachedKey === "" ? { key: "" } : await this.resolveKeyDetailed(opts);
     if (key) return { readiness: "present" };
     // No key AND no failure means every store answered and none holds one —
     // which is the ordinary state of every provider the user has not set up,
