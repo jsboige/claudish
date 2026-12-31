@@ -925,6 +925,103 @@ describe("forwardToUpstream — failover hysteresis (FAIL path)", () => {
     expect(lines.some((l) => l.includes("hub HTTP 502") && l.includes("served LOCALLY"))).toBe(true);
   });
 
+  // ── #1673: the 5xx fall-through line carries the forward's wait ────────────
+  // This line is the request's FIRST one — the relay branch returns before
+  // `logRequest`, and `reqN` is taken after it — so its timestamp says when
+  // the 5xx came back and nothing says when the forward began. Measured on
+  // myia-po-2027 (reading 9 on #1673): 39 such lines in 42 h, and the start of
+  // each request had to be rebuilt from the client's own transcript.
+  it("an UNMARKED 5xx fall-through line ends with the forward's wait — the start the line does not carry (#1673)", async () => {
+    const realConsoleLog = console.log;
+    const lines: string[] = [];
+    console.log = ((m: unknown) => {
+      lines.push(String(m));
+    }) as typeof console.log;
+    const HOLD_MS = 60;
+    const state = deadState();
+    const startedAt = performance.now();
+    let callMs = 0;
+    try {
+      fetchImpl = async () => {
+        await new Promise((r) => setTimeout(r, HOLD_MS));
+        return new Response(UPSTREAM_502_BODY, {
+          status: 502,
+          headers: { "content-type": "application/json" },
+        });
+      };
+      await forwardToUpstream(mockForwardContext({}), { model: "m", stream: false }, state);
+      callMs = performance.now() - startedAt;
+    } finally {
+      console.log = realConsoleLog;
+    }
+    const line = lines.find((l) => l.includes("served LOCALLY"));
+    expect(line).toBeDefined();
+    // The prefix every reader keys on, byte for byte.
+    expect(line).toContain(
+      "forward failed (hub HTTP 502) → this request served LOCALLY [1/3 before AUTONOMOUS]"
+    );
+    // …and then the wait, which cannot be shorter than the hold the stub imposed.
+    const wait = / — headers after (\d+)ms$/.exec(line!);
+    expect(wait).not.toBeNull();
+    expect(Number(wait![1])).toBeGreaterThanOrEqual(HOLD_MS - 10);
+    // Nor longer than the whole call: a clock reading in place of a difference
+    // is an age, always above the hold.
+    expect(Number(wait![1])).toBeLessThanOrEqual(Math.ceil(callMs));
+    // The fall-through is unchanged otherwise: the request was not served, and
+    // the failure still feeds the hysteresis.
+    expect(state.consecutiveFail).toBe(1);
+    expect(state.alive).toBe(true);
+  });
+
+  it("a fall-through that measures no wait carries no suffix — a zero would be a guess (#1673)", async () => {
+    const realConsoleLog = console.log;
+    const lines: string[] = [];
+    console.log = ((m: unknown) => {
+      lines.push(String(m));
+    }) as typeof console.log;
+    try {
+      fetchImpl = async () => {
+        throw new Error("ECONNREFUSED");
+      };
+      await forwardToUpstream(mockForwardContext({}), { model: "m", stream: false }, deadState());
+    } finally {
+      console.log = realConsoleLog;
+    }
+    const line = lines.find((l) => l.includes("served LOCALLY"));
+    expect(line).toBeDefined();
+    expect(line).toContain("forward failed (connect: Error: ECONNREFUSED) → this request served LOCALLY");
+    expect(line).toMatch(/before AUTONOMOUS\]$/);
+    expect(line).not.toContain("headers after");
+  });
+
+  it("the reason the hysteresis records is unchanged — `forward-http-<code>`, which the episode reader parses (#1673)", async () => {
+    const realConsoleLog = console.log;
+    const lines: string[] = [];
+    console.log = ((m: unknown) => {
+      lines.push(String(m));
+    }) as typeof console.log;
+    const state = deadState();
+    try {
+      fetchImpl = async () =>
+        new Response(UPSTREAM_502_BODY, {
+          status: 502,
+          headers: { "content-type": "application/json" },
+        });
+      for (let i = 0; i < 3; i++) {
+        await forwardToUpstream(mockForwardContext({}), { model: "m", stream: false }, state);
+      }
+    } finally {
+      console.log = realConsoleLog;
+    }
+    // The reason is the hinge of `scripts/relay-episodes.py`
+    // (`trigger.startswith("forward-http-")`): the wait belongs on the
+    // fall-through line, never inside this reason.
+    const down = lines.find((l) => l.includes("DOWN after"));
+    expect(down).toBeDefined();
+    expect(down).toContain("DOWN after 3 failure(s) (forward-http-502) → AUTONOMOUS");
+    expect(state.alive).toBe(false);
+  });
+
   // ── #1239: the liveness probe's fast 529 ────────────────────────────────────
   // A seat's watchdog probes its SIDECAR; the relay copies the inbound headers
   // to the hub (forwardToUpstream builds them from the request), so the probe
