@@ -37,19 +37,24 @@ export class LocalCredentialProvider implements CredentialProvider {
     this.cachedKey = undefined;
   }
 
-  /** Resolve this provider's optional bearer token: env → config → op://. */
+  /** Resolve this provider's optional bearer token: env → config → op://.
+   *
+   *  A memoized absence covers the vault only (#2135): the environment and the
+   *  config are read again before it is answered, so a token that arrives there
+   *  later signs instead of being shadowed for the rest of the process. A found
+   *  token stays in the memo until `invalidate()`. */
   private async resolveKey(): Promise<string> {
-    if (this.cachedKey !== undefined) return this.cachedKey;
+    if (this.cachedKey) return this.cachedKey;
     const envVar = LOCAL_KEY_ENV[this.catalogName];
-    if (!envVar) {
-      this.cachedKey = "";
-      return "";
-    }
+    if (!envVar) return "";
     const local = process.env[envVar] || getApiKey(envVar);
     if (local) {
       this.cachedKey = local;
       return local;
     }
+    // The local steps were read just above and held nothing, so a memoized
+    // absence is complete as it stands: the vault answered empty once.
+    if (this.cachedKey === "") return "";
     if (hasOpSources()) {
       const resolved = await resolveOpKeyForEnvVars(new Set([envVar]), { onAuthFailure: "skip" });
       const v = resolved[envVar];

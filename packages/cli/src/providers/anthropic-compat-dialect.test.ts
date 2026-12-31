@@ -160,15 +160,10 @@ async function send(
   // the key is what lets a `kimi-coding` row reach the stub.
   const savedKey = process.env.KIMI_CODING_API_KEY;
   process.env.KIMI_CODING_API_KEY = "coding-plan-fixture";
-  // The credential memoizes its answer for the life of the process, an ABSENCE
-  // included (`""` in `ApiKeyCredentialProvider`), and answers from that memo
-  // before the environment is read again. A file that resolved `kimi-coding`
-  // while this key was absent — the proxy server's readiness sweep does —
-  // therefore leaves an empty memo behind for every file after it in the same
-  // `bun test` process, and the key set here never reaches the wire. Forget
-  // the memo on the way in, and on the way out so this fixture key outlives
-  // no `send()`.
-  credentials.invalidate("kimi-coding");
+  // No `invalidate()` on the way in (#2135): the credential answers a memoized
+  // ABSENCE only after reading the environment and the config again, so a file
+  // that resolved `kimi-coding` while this key was absent — the proxy server's
+  // readiness sweep does — leaves nothing that keeps this key off the wire.
   try {
     const app = new Hono();
     app.post("/v1/messages", (ctx) => handler.handle(ctx, request as never));
@@ -189,6 +184,10 @@ async function send(
     restore();
     if (savedKey === undefined) delete process.env.KIMI_CODING_API_KEY;
     else process.env.KIMI_CODING_API_KEY = savedKey;
+    // The way out still needs it: a FOUND key stays in the memo until
+    // `invalidate()` — the contract `authority.test.ts` pins — and this one is
+    // a fixture, which must outlive no `send()`. The pin at the end of this
+    // file holds this half.
     credentials.invalidate("kimi-coding");
   }
 }

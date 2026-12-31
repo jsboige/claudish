@@ -83,8 +83,11 @@ beforeEach(async () => {
   unknown = new Set(["claude-opus-5-6"]);
   // #1370 — the native credential authority is a singleton shared by every
   // file of the group's ONE process, and the provider memoizes its resolution
-  // per INSTANCE. Invalidated at the START too: an empty memo left by a
-  // predecessor would make this file's own key unreadable.
+  // per INSTANCE. Invalidated at the START too, for a FOUND key a predecessor
+  // left behind. An EMPTY memo no longer shadows this file's own key (#2135:
+  // an absence covers the vaults only) — measured 2026-12-31, the ordered
+  // pair [proxy-server-routing-error, this file] green without the call
+  // (43/0).
   credentials.invalidate("native-anthropic");
   globalThis.fetch = (async (input: any, init: any) => {
     const url = new URL(typeof input === "string" ? input : String(input?.url ?? input));

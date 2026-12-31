@@ -94,9 +94,12 @@ beforeEach(() => {
   }
   // #1370 — the native credential authority is a singleton shared by every
   // file of the group's ONE process, and the provider memoizes its resolution
-  // per INSTANCE. Invalidate at the START too: this file sets its own
-  // `ANTHROPIC_API_KEY` per test, and an empty memo left by a predecessor
-  // would make that key unreadable (the #1389 direction).
+  // per INSTANCE. Invalidate at the START too, for a FOUND key a predecessor
+  // left behind — a settled key answers until it is released. The EMPTY memo
+  // is no longer that predecessor's to leave (#2135: an absence covers the
+  // vaults only), so the `ANTHROPIC_API_KEY` this file sets per test is read
+  // with or without this call — measured 2026-12-31, the ordered pair
+  // [proxy-server-routing-error, this file] green without it (43/0).
   credentials.invalidate("native-anthropic");
   globalThis.fetch = (async (input: any, init: any) => {
     const url = typeof input === "string" ? input : String(input?.url ?? input?.href ?? "");

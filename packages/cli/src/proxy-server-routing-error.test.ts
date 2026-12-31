@@ -320,9 +320,13 @@ afterEach(async () => {
   restore();
   // #1370 — and RELEASED at the end: this file's own rows resolve with no
   // key, and the authority memoizes that as a stable EMPTY answer. Left
-  // behind, it made a later file's key unusable (B3's 403, shape=A — #1389).
-  // Released before the egress verdict on purpose: a red row must not leak
-  // the memo to the next file either.
+  // behind, it made a later file's key unusable (B3's 403, shape=A — #1389)
+  // — until #2135: an absence now covers the vaults only, and a later file's
+  // key is read with or without this release (measured 2026-12-31, the ordered
+  // pair [this file, proxy-server-billing-strip-route] green without it,
+  // 44/0). Kept for what a row may have FOUND — a settled key answers until
+  // it is released — and released before the egress verdict on purpose: a red
+  // row must not leak the memo to the next file either.
   credentials.invalidate("native-anthropic");
   // Named, not silent: a regression that routes a test to a real provider
   // endpoint has to say which URL it tried.
@@ -946,11 +950,13 @@ describe("S4-d lot A: a native request this host cannot serve stays fail-closed"
 // ---- #1370: the OTHER direction of the memoized native credential -------------
 
 // #1389 pinned the EMPTY memo (an earlier file's keyless resolution makes a
-// later file's key unusable — shape=A, a false 403). This is its mirror,
-// measured 2026-12-04 on the win32 `rest` order: an earlier file sets a key
-// after boot and never drops the memo, and eight files later (none of them
-// invalidates) the fail-closed row above inherits that KEY with no credential
-// anywhere in this file — not the 403, and the request leaves for
+// later file's key unusable — shape=A, a false 403). That half is closed by
+// #2135 (an absence covers the vaults only); its pin now lives in
+// proxy-server-billing-strip-route.test.ts, under the new contract. This is
+// the mirror, measured 2026-12-04 on the win32 `rest` order: an earlier file
+// sets a key after boot and never drops the memo, and eight files later (none
+// of them invalidates) the fail-closed row above inherits that KEY with no
+// credential anywhere in this file — not the 403, and the request leaves for
 // api.anthropic.com. The row below pins BOTH halves of the mirror: the
 // inherited state and its effect on this file's own request.
 describe("#1370 — the state an earlier file leaves behind: a memoized KEY native credential", () => {
