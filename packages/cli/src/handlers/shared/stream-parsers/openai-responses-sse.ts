@@ -22,6 +22,7 @@ import { isPolicyRefusal, logPolicyRefusal } from "./policy-refusal.js";
 import { sseDataPayload } from "./sse-line.js";
 import { toAnthropicUsage } from "./usage-cache-split.js";
 import { carriedSignature, codexReasoningReplayEnabled } from "../thinking-signature.js";
+import { logCodexReplayStrip } from "../codex-replay-strip.js";
 
 /**
  * Extract the token counts named by a context-overflow error.
@@ -112,6 +113,22 @@ function readCacheReadTokens(
   return Math.min(Math.max(raw, 0), promptTokens);
 }
 
+/**
+ * #2144 — the one stripped re-issue an in-stream policy refusal of a body
+ * that replayed reasoning is answered with. Same contract as `retryUpstream`
+ * (the caller re-issues the SAME upstream request, minus the `reasoning`
+ * items it replayed), plus what the countable line and the session memory
+ * need.
+ */
+export interface ResponsesReplayStrip {
+  /** Re-issues the request WITHOUT its replayed `reasoning` items. */
+  retryUpstreamWithoutReplay: () => Promise<Response | null>;
+  /** The ledger's `session8` of the request, for the countable line. */
+  session: string | null;
+  /** The stripped re-issue was accepted: the session is remembered. */
+  onServed: () => void;
+}
+
 export function createResponsesStreamHandler(
   c: Context,
   response: Response,
@@ -144,9 +161,17 @@ export function createResponsesStreamHandler(
      * with their `encrypted_content` (`countReplayedReasoningItems`, handed by
      * ComposedHandler from the body it sent). Printed as `replayed=` on the
      * REASONING marker, beside what the backend gave: the two together are the
-     * measurement read on the hub after deployment.
+     * measurement read on the hub after deployment. #2144: 0 once the attempt
+     * that serves carried none.
      */
     replayedReasoning?: number;
+    /**
+     * #2144 — the stripped re-issue, present only for a request that replayed
+     * reasoning items. A policy refusal of such a stream is answered by ONE
+     * re-issue without them — the identical body cannot pass, it was just
+     * refused — and only while nothing is client-visible.
+     */
+    replayStrip?: ResponsesReplayStrip;
   }
 ): Response {
   let reader = response.body?.getReader();
@@ -244,6 +269,45 @@ export function createResponsesStreamHandler(
     reasoning.carried.length = 0;
     reasoning.carriedSeen.clear();
   };
+  // #2144 — what the attempt that SERVES this stream replayed. 0 once a
+  // stripped re-issue took over: the marker must describe the body the
+  // backend saw, not the one it refused.
+  let servedReplayed = opts.replayedReasoning ?? 0;
+  // #2144 — the state of the ONE stripped re-issue a stream may have.
+  let replayStrippedTried = false;
+  /** the stream now reads the body that left without the replay */
+  let replayStrippedSwapped = false;
+  /** … and the backend refused that body too: nothing else is re-issued */
+  let replayStripRefused = false;
+  /**
+   * Verdict not yet written. A 200 only says the body was CARRIED; whether it
+   * was accepted is what the backend does with the new stream — it can open
+   * with `response.created` and refuse on the next frame. So the countable
+   * line and the session memory wait for the first event that is not mere
+   * lifecycle, for a refusal, or for the close of the stream.
+   */
+  let stripPendingDropped: number | null = null;
+  const settleStrip = (served: boolean): void => {
+    if (stripPendingDropped === null || !opts.replayStrip) return;
+    const dropped = stripPendingDropped;
+    stripPendingDropped = null;
+    if (!served) replayStripRefused = true;
+    logCodexReplayStrip({
+      session: opts.replayStrip.session,
+      dropped,
+      served: served ? 1 : 0,
+      where: "instream",
+      model: opts.modelName,
+      provider: opts.providerName ?? "-",
+    });
+    if (served) {
+      try {
+        opts.replayStrip.onServed();
+      } catch {
+        // A session that cannot be remembered is a request served as before.
+      }
+    }
+  };
   const emitReasoningMarker = (): void => {
     if (reasoning.emitted) return;
     reasoning.emitted = true;
@@ -256,7 +320,7 @@ export function createResponsesStreamHandler(
           reasoning.encrypted,
           reasoning.encChars,
           reasoning.summary,
-          opts.replayedReasoning ?? 0
+          servedReplayed
         )
       );
     } catch {
@@ -267,6 +331,9 @@ export function createResponsesStreamHandler(
   // api-error, interrupted, client-cancel — so the tally rides that hook and is
   // emitted exactly once per stream.
   const closeCapture = (extra?: Record<string, unknown>): void => {
+    // #2144 — a stream that closes on anything but a policy refusal was
+    // accepted: the refusal path writes its own verdict first.
+    settleStrip(true);
     cap.done(extra);
     emitReasoningMarker();
   };
@@ -329,8 +396,22 @@ export function createResponsesStreamHandler(
     // probabilistic: the identical prompt usually passes a plain retry
     // (2026-09-10 02:10Z: a single flag on the opus cascade's cx@gpt-5.6-sol
     // step killed the session turn). A genuinely malformed prompt burns the
-    // same two fast attempts (~4s) and then surfaces identically.
+    // same two fast attempts (~4s) and then surfaces identically. #2144: NOT
+    // for a body that replays encrypted reasoning — that refusal followed the
+    // replay on every shot of five hub sessions, so such a body is re-issued
+    // once WITHOUT it instead (see `retryWithoutReplay`).
     "invalid_prompt",
+  ]);
+  // #2144 — events that do not say a stripped body was ACCEPTED. The first
+  // three only say the response exists — a stream can open with them and
+  // refuse on the next frame — and the last two are the refusal itself, whose
+  // own verdict (`served=0`) the error branch writes.
+  const NO_VERDICT_EVENTS = new Set([
+    "response.created",
+    "response.in_progress",
+    "response.queued",
+    "error",
+    "response.failed",
   ]);
 
   // Track function calls being streamed
@@ -534,18 +615,35 @@ export function createResponsesStreamHandler(
         }
       };
 
+      // Nothing client-visible yet — the ONE condition under which a re-issue
+      // is safe: past it, a retry would duplicate what the client already
+      // holds (#65's guard, shared by both re-issues below).
+      const nothingClientVisible = (): boolean =>
+        nextBlockIndex === 0 &&
+        textBlockIndex === null &&
+        thinkingBlockIndex === null &&
+        functionCalls.size === 0;
+
+      // #2144 — once a stripped re-issue took over, the body that may still
+      // pass is the one that left without the replay: the original body was
+      // refused, and re-issuing it would put the replay back.
+      const retryFetcher = (): (() => Promise<Response | null>) | undefined =>
+        replayStrippedSwapped && opts.replayStrip
+          ? opts.replayStrip.retryUpstreamWithoutReplay
+          : opts.retryUpstream;
+
+      // #2144 — a stripped re-issue that was REFUSED is the last word on that
+      // body: the identical one was refused, the stripped one was refused
+      // too, and re-issuing either again buys nothing.
+      const identicalRetryAvailable = (): boolean =>
+        !!retryFetcher() && !replayStripRefused && nothingClientVisible();
+
       const retryBeforeVisibleContent = async (
         label: string,
         retryBackoff: readonly number[]
       ): Promise<boolean> => {
-        if (
-          !opts.retryUpstream ||
-          retryAttempts >= retryBackoff.length ||
-          nextBlockIndex !== 0 ||
-          textBlockIndex !== null ||
-          thinkingBlockIndex !== null ||
-          functionCalls.size !== 0
-        ) {
+        const fetcher = retryFetcher();
+        if (!fetcher || retryAttempts >= retryBackoff.length || !identicalRetryAvailable()) {
           return false;
         }
 
@@ -562,7 +660,7 @@ export function createResponsesStreamHandler(
 
         let retryResp: Response | null = null;
         try {
-          retryResp = await opts.retryUpstream();
+          retryResp = await fetcher();
         } catch (retryError) {
           log(
             `[ResponsesSSE] retry fetch failed (reqN=${reqN}): ${classifyStreamReadError(retryError).detail}`
@@ -579,6 +677,60 @@ export function createResponsesStreamHandler(
         buffer = "";
         decoder = new TextDecoder();
         resetReasoningTally();
+        return true;
+      };
+
+      // #2144 — ONE re-issue of the request WITHOUT its replayed `reasoning`
+      // items, for a policy refusal of a body that replayed some: the
+      // identical body cannot pass, it was just refused (on the hub, five
+      // sessions were refused on every shot, up to 32 h). No backoff — the
+      // refusal is about the body, not about the moment — one attempt only,
+      // and only while nothing is client-visible.
+      const retryWithoutReplay = async (): Promise<boolean> => {
+        if (!opts.replayStrip || replayStrippedTried || !nothingClientVisible()) return false;
+        replayStrippedTried = true;
+        retryAttempts++;
+        log(
+          `[ResponsesSSE] policy refusal of a body that replayed ${servedReplayed} reasoning item(s), before any client-visible block — one re-issue without them (reqN=${reqN})`,
+          true
+        );
+        let retryResp: Response | null = null;
+        try {
+          retryResp = await opts.replayStrip.retryUpstreamWithoutReplay();
+        } catch (retryError) {
+          log(
+            `[ResponsesSSE] stripped retry fetch failed (reqN=${reqN}): ${classifyStreamReadError(retryError).detail}`
+          );
+        }
+        const served = !!retryResp?.ok && !!retryResp.body;
+        if (!served) {
+          logCodexReplayStrip({
+            session: opts.replayStrip.session,
+            dropped: servedReplayed,
+            served: 0,
+            where: "instream",
+            model: opts.modelName,
+            provider: opts.providerName ?? "-",
+          });
+          replayStripRefused = true;
+          return false;
+        }
+
+        try {
+          await reader?.cancel();
+        } catch {
+          // old upstream body — best-effort release
+        }
+        reader = retryResp!.body!.getReader();
+        buffer = "";
+        decoder = new TextDecoder();
+        resetReasoningTally();
+        servedReplayed = 0;
+        replayStrippedSwapped = true;
+        // The verdict is the backend's answer on THIS stream, not the 200 that
+        // carried it: `settleStrip` writes it on the first event that is not
+        // mere lifecycle, on a refusal, or at the close.
+        stripPendingDropped = opts.replayedReasoning ?? 0;
         return true;
       };
 
@@ -674,6 +826,18 @@ export function createResponsesStreamHandler(
 
             try {
               const event = JSON.parse(data);
+
+              // #2144 — the backend's first answer on a stripped re-issue
+              // that is neither mere lifecycle nor a refusal says it
+              // accepted that body. This runs BEFORE the dispatch, so the two
+              // refusal types are excluded here by name.
+              if (
+                stripPendingDropped !== null &&
+                typeof event.type === "string" &&
+                !NO_VERDICT_EVENTS.has(event.type)
+              ) {
+                settleStrip(true);
+              }
 
               if (getLogLevel() === "debug" && event.type) {
                 log(`[ResponsesSSE] Event: ${event.type}`);
@@ -977,6 +1141,10 @@ export function createResponsesStreamHandler(
                 const err = event.error || event.response?.error || {};
                 const errMsg = err.message || event.message || "Unknown API error";
                 const errCode = err.code || event.code || "";
+                // #2144 — the stripped body was refused too: the verdict is
+                // written here, before any retry is considered, and it closes
+                // the re-issues of this stream.
+                if (isPolicyRefusal(errCode, errMsg)) settleStrip(false);
                 log(
                   `[ResponsesSSE] API error model=${opts.modelName} reqN=${reqN} code=${errCode} msg=${errMsg}`,
                   true
@@ -999,13 +1167,15 @@ export function createResponsesStreamHandler(
                 // detected refusal, before the retry decision — retries surface
                 // here too, so the count reflects upstream flags, not outcomes.
                 if (isPolicyRefusal(errCode, errMsg)) {
-                  const willRetry =
-                    !!opts.retryUpstream &&
-                    retryAttempts < retryBackoff.length &&
-                    nextBlockIndex === 0 &&
-                    textBlockIndex === null &&
-                    thinkingBlockIndex === null &&
-                    functionCalls.size === 0;
+                  // #2144 — the refusal of a body that replayed reasoning is
+                  // answered by the stripped re-issue, not by the identical
+                  // body: that one was just refused.
+                  const strippedRetryPossible =
+                    !!opts.replayStrip &&
+                    !replayStrippedTried &&
+                    servedReplayed > 0 &&
+                    nothingClientVisible();
+                  const willRetry = strippedRetryPossible || (identicalRetryAvailable() && retryAttempts < retryBackoff.length);
                   logPolicyRefusal({
                     lane: "responses",
                     model: opts.modelName,
@@ -1013,6 +1183,19 @@ export function createResponsesStreamHandler(
                     attempt: retryAttempts + 1,
                     action: willRetry ? "retry" : "surface",
                   });
+                }
+
+                // #2144 — the stripped re-issue REPLACES the identical-body
+                // retry for a policy refusal of a body that replayed items:
+                // it is the one re-issue that can pass. A body that replays
+                // nothing keeps #65 whole.
+                if (
+                  isPolicyRefusal(errCode, errMsg) &&
+                  servedReplayed > 0 &&
+                  opts.replayStrip &&
+                  (await retryWithoutReplay())
+                ) {
+                  continue readLoop;
                 }
 
                 if (

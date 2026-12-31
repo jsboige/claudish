@@ -192,14 +192,48 @@ export function countReplayedReasoningItems(payload: unknown): number {
   if (!Array.isArray(input)) return 0;
   let count = 0;
   for (const item of input) {
-    if (!item || typeof item !== "object") continue;
-    const candidate = item as { type?: unknown; encrypted_content?: unknown };
-    if (candidate.type !== "reasoning") continue;
-    if (typeof candidate.encrypted_content === "string" && candidate.encrypted_content.length > 0) {
-      count++;
-    }
+    if (isReplayedReasoningItem(item)) count++;
   }
   return count;
+}
+
+/**
+ * ONE predicate for the counter and the stripper: what one counts is exactly
+ * what the other removes.
+ */
+function isReplayedReasoningItem(item: unknown): boolean {
+  if (!item || typeof item !== "object") return false;
+  const candidate = item as { type?: unknown; encrypted_content?: unknown };
+  return (
+    candidate.type === "reasoning" &&
+    typeof candidate.encrypted_content === "string" &&
+    candidate.encrypted_content.length > 0
+  );
+}
+
+/**
+ * #2144 — the same Responses payload WITHOUT the `reasoning` items it replays
+ * with their `encrypted_content`: the body the hub measured as served (five
+ * sessions refused with the replay, three attempts out of three each, served
+ * without it, five out of five).
+ *
+ * A shallow copy on `input` — the caller's payload is never mutated, since it
+ * is the body its first attempt sent and what its error paths still describe.
+ * Nothing else moves: a reasoning item is removed whole, so none is left an
+ * orphan, and every item it preceded stays in place. `removed` is what
+ * `countReplayedReasoningItems` counted; at 0 the SAME payload comes back.
+ */
+export function stripReplayedReasoningItems(payload: unknown): {
+  payload: unknown;
+  removed: number;
+} {
+  const record = payload as { input?: unknown } | null | undefined;
+  const input = record?.input;
+  if (!Array.isArray(input)) return { payload, removed: 0 };
+  const kept = input.filter((item) => !isReplayedReasoningItem(item));
+  const removed = input.length - kept.length;
+  if (removed === 0) return { payload, removed: 0 };
+  return { payload: { ...record, input: kept }, removed };
 }
 
 export class CodexAPIFormat extends BaseAPIFormat {

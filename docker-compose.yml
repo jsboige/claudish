@@ -501,6 +501,12 @@ services:
       # wire on the cx@ lane (the parser hands no encrypted reasoning to the
       # client, the adapter replays none). Empty = replay ON. Read per request.
       - CLAUDISH_CODEX_REASONING_REPLAY=${CLAUDISH_CODEX_REASONING_REPLAY:-}
+      # #2144 — a policy refusal of a body that replays encrypted reasoning is
+      # answered by ONE re-issue WITHOUT the replayed `reasoning` items, and the
+      # session is remembered (in process memory) so its next requests leave
+      # without the replay. "0" restores #65's identical-body retry. Read per
+      # request. Empty = ON.
+      - CLAUDISH_CODEX_REPLAY_STRIP=${CLAUDISH_CODEX_REPLAY_STRIP:-}
       # Anthropic-compatible wire — "0" forwards Claude Code's `defer_loading`
       # flags untouched. Empty = flags dropped (every tool visible), because the
       # tool_reference blocks that would load a deferred tool are stripped on this

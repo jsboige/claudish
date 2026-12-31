@@ -1000,6 +1000,20 @@ The **summary** is NOT carried back to the backend. Where it goes is settled by 
 
 **Counted on the hub** over 08:00–09:00Z of 19/12 (revision `a0eac7aa`; one REASONING line per closed stream, the tally printed at close): **964 summary deltas over 404 closed streams, 285 of them carrying at least one** — `gpt-6-luna` 824 deltas over 155 streams (145 carriers), `gpt-6.1-terra` 140 over 249 (140 carriers). **Unchanged on purpose:** the summary's block is client-visible, so it closes the transparent-retry window exactly as the text block did — a retryable error landing after the first summary delta is NOT retried transparently. How often that happens on the hub is not measured. Pins: the `#1819` describe of `openai-responses-sse.test.ts` (block shape and order, every close path, the retry window and its control) and one round-trip pin in `thinking-signature-roundtrip.test.ts`.
 
+### #2144 — a refusal of a body that replays reasoning
+
+Since 2026-12-29 the Codex lane sometimes answers `invalid_prompt` ("your prompt was flagged as potentially violating our usage policy") to a request that replays encrypted reasoning — and never gets out: #65's recovery re-issues the IDENTICAL body, which cannot pass. On the hub, five sessions (`beb0d91f`, `3395ebf6`, `c7fe46e8`, `839ff0aa`, `0335d074`) were refused on every shot, up to 32 h; replayed WITHOUT their `reasoning` items the same five bodies were served, five out of five (issue #2144).
+
+So a policy refusal of a body that carried replayed items is answered by ONE re-issue WITHOUT them, and a session whose stripped re-issue was served is remembered: its next requests leave without the replay from the first attempt. A body that replays nothing keeps #65 whole (two identical retries, then the labeled terminal turn).
+
+- **Where**: the pre-stream class (an HTTP 4xx before any stream byte) in `composed-handler.ts`, the in-stream class (an SSE `error` frame) in `openai-responses-sse.ts`. Both re-issues go through the provider's gate (`gateRequest`), carry their own watchdog (`boundRetryUpstream`), and are issued only while nothing is client-visible.
+- **The memory**: per session (`metadata.user_id.session_id`), in the PROCESS memory, bounded to 256 sessions (the oldest leaves first) — `handlers/shared/codex-replay-strip.ts`. A recreate forgets it, and the first refused shot of a session then pays one stripped re-issue again. A request without a session id is never remembered: it pays the refusal and one re-issue on every shot.
+- **The countable line**: `[CodexReplayStrip] session=<session8> dropped=<n> served=<0|1|-> where=<prestream|instream|memory> model=… provider=…`. The re-issues are the lines to count by outcome (`where=prestream`, `where=instream`); `where=memory` says how many requests ran without the replay. `served` is the BACKEND's answer on the re-issued body — in-stream it is written when the new stream first says something that is not mere lifecycle, so a stream that opens with `response.created` and refuses on the next frame counts as `served=0`.
+- **Kill switch**: `CLAUDISH_CODEX_REPLAY_STRIP=0` (also `false`/`off`) returns the whole of #2144 to #65's behaviour. Read per request, like its neighbours.
+- **Not established** (the issue says so): which item triggers the flag, and whether one is enough. The stripped body keeps everything else — the assistant turn, its tool call, the tool result — and only the `reasoning` items carrying `encrypted_content` leave.
+
+Pins: `handlers/composed-handler-codex-replay-strip.test.ts` (the route, against a stub upstream that refuses while a `reasoning` item is present) and `handlers/shared/codex-replay-strip.test.ts` (the strip, the memory, the line).
+
 ### `CLAUDISH_CODEX_SESSION_AFFINITY` / `CLAUDISH_CODEX_PREFIX_AFFINITY`
 
 The ChatGPT backend reads a prompt from its cache only when the request returns to the target that holds it, and it chooses the target from the `session-id` header (#886). The proxy sends one stable id in three places: `session-id`, `thread-id` and `prompt_cache_key`.
