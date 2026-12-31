@@ -546,6 +546,23 @@ Describe 'New-EngineRelaunchRegistration (cmdlet surface)' {
         $p = New-ScheduledTaskPrincipal -UserId 'MACHINE\operator' -LogonType Interactive -RunLevel Highest
         $p.LogonType | Should -Be 'Interactive'
     }
+
+    It 'registers the task with Normal priority, no time limit and no battery condition (#1613)' {
+        # The scheduler's defaults are priority 7 (BelowNormal, inherited by the
+        # whole engine) and a 72 h limit (it would end the engine it relaunched).
+        # The assertion reads what is REGISTERED, not what the helper builds: a
+        # registration that forgets -Settings gets the defaults back.
+        InModuleScope claudish-engine {
+            $script:Registered = $null
+            Mock Register-ScheduledTask { $script:Registered = $Settings }
+            New-EngineRelaunchRegistration -TaskName 'T' -ExecutablePath 'C:\nowhere\x.exe' -UserId 'MACHINE\operator'
+            $script:Registered | Should -Not -BeNullOrEmpty
+            $script:Registered.Priority | Should -Be 5
+            $script:Registered.ExecutionTimeLimit | Should -Be 'PT0S'
+            $script:Registered.DisallowStartIfOnBatteries | Should -BeFalse
+            $script:Registered.StopIfGoingOnBatteries | Should -BeFalse
+        }
+    }
 }
 
 Describe 'Test-EngineRelaunchReady execute probe (#176)' {
