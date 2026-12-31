@@ -284,18 +284,20 @@ export function createResponsesStreamHandler(
    * was accepted is what the backend does with the new stream — it can open
    * with `response.created` and refuse on the next frame. So the countable
    * line and the session memory wait for the first event that is not mere
-   * lifecycle, for a refusal, or for the close of the stream.
+   * lifecycle, or for a refusal. A stream that closes before either — cut,
+   * foreign error, client gone — got NO verdict (`null`, printed `-`): it is
+   * neither counted as served nor remembered.
    */
   let stripPendingDropped: number | null = null;
-  const settleStrip = (served: boolean): void => {
+  const settleStrip = (served: boolean | null): void => {
     if (stripPendingDropped === null || !opts.replayStrip) return;
     const dropped = stripPendingDropped;
     stripPendingDropped = null;
-    if (!served) replayStripRefused = true;
+    if (served === false) replayStripRefused = true;
     logCodexReplayStrip({
       session: opts.replayStrip.session,
       dropped,
-      served: served ? 1 : 0,
+      served: served === null ? null : served ? 1 : 0,
       where: "instream",
       model: opts.modelName,
       provider: opts.providerName ?? "-",
@@ -331,9 +333,9 @@ export function createResponsesStreamHandler(
   // api-error, interrupted, client-cancel — so the tally rides that hook and is
   // emitted exactly once per stream.
   const closeCapture = (extra?: Record<string, unknown>): void => {
-    // #2144 — a stream that closes on anything but a policy refusal was
-    // accepted: the refusal path writes its own verdict first.
-    settleStrip(true);
+    // #2144 — still pending here = the backend never said whether it accepted
+    // the stripped body; both verdicts are written in the event loop.
+    settleStrip(null);
     cap.done(extra);
     emitReasoningMarker();
   };

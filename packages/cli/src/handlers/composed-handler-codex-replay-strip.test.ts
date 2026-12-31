@@ -475,6 +475,59 @@ describe("#2144 — an in-stream refusal of a body that replays reasoning", () =
     expect(stripLines(next.lines).some((l) => l.includes("where=memory"))).toBe(false);
   });
 
+  // A stripped re-issue whose stream closes before the backend accepted or
+  // refused it says nothing about the replay: `served=1` there would count an
+  // answer nobody got, and remember the session on no evidence.
+  const noVerdict: Array<[string, () => Response]> = [
+    ["ends", () => sseResponse([{ type: "response.created", response: { id: "resp_1" } }])],
+    [
+      "errors on something else",
+      () =>
+        sseResponse([
+          { type: "response.created", response: { id: "resp_1" } },
+          { type: "error", code: "context_length_exceeded", message: "Input is too long." },
+        ]),
+    ],
+    [
+      "is cut",
+      () => {
+        let sent = false;
+        const stream = new ReadableStream({
+          pull(controller) {
+            if (sent) return controller.error(new Error("socket died"));
+            sent = true;
+            controller.enqueue(
+              new TextEncoder().encode(
+                sseBody([{ type: "response.created", response: { id: "resp_1" } }])
+              )
+            );
+          },
+        });
+        return new Response(stream, {
+          headers: new Headers({ "content-type": "text/event-stream" }),
+        });
+      },
+    ],
+  ];
+  for (const [how, reissued] of noVerdict) {
+    test(`a re-issue whose stream ${how} before any verdict counts as served=-, and the session is not remembered`, async () => {
+      const upstream = (body: Record<string, any>): Response =>
+        countReplayedReasoningItems(body) > 0 ? refusesInStreamWhileReplay(body) : reissued();
+      const seen = await send(upstream, REPLAYING_HISTORY, { sessionId: SESSION_C });
+      expect(countReplayedReasoningItems(seen.bodies[1])).toBe(0);
+      const events = frames(seen.output);
+      expect(events[events.length - 1]).toBe("message_stop");
+      const strip = stripLines(seen.lines);
+      expect(strip).toHaveLength(1);
+      expect(strip[0]).toContain("served=- where=instream");
+
+      const next = await send(refusesInStreamWhileReplay, REPLAYING_HISTORY, {
+        sessionId: SESSION_C,
+      });
+      expect(countReplayedReasoningItems(next.bodies[0])).toBe(1);
+    });
+  }
+
   test("nothing is re-issued once the client holds a visible block", async () => {
     const seen = await send(
       () =>
