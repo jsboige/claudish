@@ -200,6 +200,7 @@ const realConsoleLog = console.log.bind(console);
 
 const MARKERS = [
   "[Failover]",
+  "[Nominal]",
   "[Overload]",
   "[ConcurrencyRefusal]",
   "[ProxyAuth]",
@@ -958,6 +959,18 @@ describe("#1839 — x-claudish-no-failover: 1 is served by its nominal or refuse
     expect(getActiveFailovers()).toHaveLength(0);
     expect(stateLines()).toEqual([]);
     expect(getSessionDwellPinForTests("sonnet", "nf-n15")).toBeFalsy();
+    // #2140: the countable marker must not announce the fleet nominal for a
+    // request that renounced it — its refusal stands, and the line says so.
+    const skipLines = markerLog.filter((l) =>
+      l.includes("SKIP machine override ghost-ep@fake-ghost")
+    );
+    expect(skipLines.length).toBeGreaterThanOrEqual(1);
+    expect(
+      skipLines.every((l) =>
+        l.endsWith("— the request renounced substitution, its refusal stands (#1839)")
+      )
+    ).toBe(true);
+    expect(skipLines.some((l) => l.includes("fleet nominal serves"))).toBe(false);
 
     // Control: the same request without the header is the base's N10 — the
     // fleet nominal answers in the override's place.
