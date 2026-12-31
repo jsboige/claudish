@@ -236,7 +236,7 @@ class Reading(Base):
 
     def test_flags(self):
         base = {'condensations': 3, 'condensations_total': 6, 'floor_birth': 75000, 'trigger': 200000, 'gain': 1.25,
-                'per_request': 4999, 'loop': None}
+                'per_request': 4999, 'loop': None, 'mute': None}
         self.assertEqual(s.flags(base), ['session pleine'])
         for change in ({'condensations': 2}, {'condensations_total': 5}, {'gain': 1.24}):
             self.assertEqual(s.flags({**base, **change}), [], change)
@@ -314,6 +314,77 @@ class Reading(Base):
 
 
 PAID = {'provider': 'deepseek', 'model_served': 'deepseek-flash'}
+
+
+class Mute(Base):
+    """#2144: a session whose answers are all refused while its cron keeps firing."""
+
+    def read(self, lines, **kw):
+        # each call is a ledger of its own: a file rewritten to nearly the same length is not read again
+        self.db.execute('DELETE FROM req')
+        self.db.execute('DELETE FROM ledger')
+        return super().read(lines, **kw)
+
+    def refused(self, *minutes, **kw):
+        return [line(m, 0, status='broken', stop_reason='end_turn', out=0, **{'in': None, 'cache_read': None,
+                                                                             'cache_create': None}, **kw) for m in minutes]
+
+    def served(self, *minutes, **kw):
+        return [line(m, 130000, status='ok', **kw) for m in minutes]
+
+    def test_a_session_refused_at_each_firing_is_mute_since_the_first_refusal(self):
+        one = self.only(self.served(171, 170) + self.refused(169, 120, 60))
+        since = NOW.timestamp() - 169 * 60
+        self.assertEqual(one['mute'], {'attempts': 3, 'since': since, 'served': since - 60})
+        self.assertEqual(one['flags'], ['muette'])
+
+    def test_one_refusal_is_not_a_mute_session(self):
+        self.assertIsNone(self.only(self.served(100) + self.refused(60))['mute'])
+
+    def test_a_burst_of_retries_is_not_a_mute_session(self):
+        self.assertIsNone(self.only(self.served(100) + self.refused(60, 59, 58, 50.1))['mute'])
+        self.assertIsNotNone(self.only(self.served(100) + self.refused(60, 59, 58, 50))['mute'])
+
+    def test_a_served_answer_ends_it(self):
+        self.assertIsNone(self.only(self.served(170) + self.refused(120, 60) + self.served(30))['mute'])
+
+    def test_a_cancelled_request_neither_counts_nor_ends_it(self):
+        gone = lambda m: line(m, 0, status='client_cancel')
+        self.assertIsNone(self.only(self.served(170) + self.refused(120) + [gone(60)])['mute'])
+        self.assertEqual(self.only(self.served(170) + self.refused(120) + [gone(90)] + self.refused(60))['mute']['attempts'], 2)
+
+    def test_a_served_sub_agent_does_not_hide_a_mute_session(self):
+        lines = self.served(170) + self.refused(120, 60) + self.served(30, subagent=True, role='haiku')
+        self.assertEqual(self.only(lines)['mute']['attempts'], 2)
+
+    def test_a_lane_that_fires_every_five_hours_is_read_beyond_the_window(self):
+        one = self.only(self.served(661) + self.refused(660, 360, 40), hours=3)
+        self.assertEqual(one['mute']['attempts'], 3)
+
+    def test_a_line_without_a_status_says_nothing(self):
+        self.assertIsNone(self.only([line(m, 130000) for m in (120, 60)])['mute'])
+
+    def test_a_session_refused_from_its_first_request_is_mute(self):
+        one = self.only(self.refused(120, 60))
+        self.assertEqual((one['mute']['attempts'], one['mute']['served']), (2, None))
+        self.assertIn('dernière réponse servie : aucune dans le registre lu', s.render(self.read(self.refused(120, 60))))
+
+    def test_every_status_but_ok_is_an_unserved_answer(self):
+        lines = self.served(170) + [line(120, 0, status='upstream_error'), line(60, 0, status='refused_local')]
+        self.assertEqual(self.only(lines)['mute']['attempts'], 2)
+
+    def test_it_is_said_first_and_without_any_condensation(self):
+        data = self.read(self.served(170) + self.refused(120, 60))
+        text = s.render(data)
+        self.assertIn('**MUETTE m1:CoursIA `aaaaaaaa` : 2 requêtes sans réponse servie depuis', text)
+        self.assertLess(text.index('MUETTE'), text.index('| lane |'))
+        self.assertNotIn('MUETTE', s.render(data, lane='another'))
+
+    def test_the_watch_is_told_while_the_session_still_tries(self):
+        data = self.read(self.served(170) + self.refused(120, 59))
+        self.assertEqual([a.split(' :')[0] for a in s.alerts(data, [])], ['MUETTE m1:CoursIA `aaaaaaaa`'])
+        self.assertEqual(s.alerts(data, [], {'aaaaaaaa'}), [])
+        self.assertEqual(s.alerts(self.read(self.served(170) + self.refused(120, 61)), []), [])
 
 
 def cancelled(minutes_ago, session='aaaaaaaa', machine='m1', **kw):
@@ -431,7 +502,7 @@ class Watch(Base):
         def looping(last=0, ended=0, known=(), flags=('boucle',), loop=True):
             one = {'session': 'aaaaaaaa', 'lane': 'm1:x', 'last': 10000 - last, 'flags': list(flags), 'condensations': 30,
                    'rate_h': 9, 'floor_birth': 80000, 'floor_now': 90000, 'gain': 1.1,
-                   'loop': {'intervals': 3, 'last': 10000 - ended} if loop else None}
+                   'loop': {'intervals': 3, 'last': 10000 - ended} if loop else None, 'mute': None}
             said = s.alerts({'sessions': [one], 'generated': 10000, 'hours': 3}, [], known)
             self.assertTrue(all(x.endswith('cause : —.') for x in said))
             return len(said)

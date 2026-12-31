@@ -5,8 +5,8 @@ Run it at any time: it first reads the ledger lines written since the previous r
 table. A scheduled run every ten minutes keeps that first step short and leaves `current.md` and
 `current.json` behind. One line per session that condensed in the window; `--lane` shows each
 condensation of one lane. Then what DeepSeek cost, per consumer (#1930). `--watch` stays up and
-returns when a seat that is not in `--known` starts to condense in a loop or to burn DeepSeek.
-No capture is opened."""
+returns when a seat that is not in `--known` starts to condense in a loop, to burn DeepSeek, or stops
+being answered (#2144). No capture is opened."""
 import argparse
 import collections
 import contextlib
@@ -43,6 +43,10 @@ BURN_USD_H = 2.0
 # Why a session condenses, hence what repairs it (#1946). FULL: a new session would obtain a quarter more context
 # between two condensations. GULP: tokens read per request. HEAVY: share of the trigger already taken at birth.
 FULL_GAIN, GULP_TOKENS, HEAVY_BIRTH = 1.25, 5000, .4
+# A session is mute when its last main requests, this many at least and this far apart, all came back without a served
+# answer (#2144). On nine days of the hub: 586 sessions, seven such runs, among them the five sessions the provider
+# refused at every firing for up to 32 hours while their crons kept going.
+MUTE_RUN, MUTE_SPAN_S = 2, 600
 # The store is only a cache of the ledger: another version is dropped and read again.
 # v3 (#2103): the row keeps the line's status and whether its input was MEASURED -- a line
 # cancelled before the provider's usage frame states a null input, weighs 0, and is counted apart.
@@ -169,11 +173,27 @@ def lane_of(machine, session, folders, cache, seats):
     return board.seat_for({'machine': machine, 'session8': session, 'workspace': first}, cache)
 
 
+def mute_since(rows):
+    """{'attempts', 'since', 'served'} when a session gets no answer any more, else None. `rows` are its main requests in
+    order, as (time, status). A request the client cancelled, or a line that carries no status, says nothing about the
+    answer: it is passed over."""
+    run, served = [], None
+    for t, status in rows:
+        if status == 'ok':
+            run, served = [], t
+        elif status not in (None, 'client_cancel'):
+            run.append(t)
+    if len(run) < MUTE_RUN or run[-1] - run[0] < MUTE_SPAN_S:
+        return None
+    return {'attempts': len(run), 'since': run[0], 'served': served}
+
+
 def flags(s):
-    """`boucle`: nearly no work between condensations. The three others are causes, each with its own repair: a new
-    session (`session pleine`), sub-agents (`grosses lectures`), fewer tools and instructions (`plancher lourd`).
+    """`muette`: no answer any more (#2144). `boucle`: nearly no work between condensations. The three others are causes,
+    each with its own repair: a new session (`session pleine`), sub-agents (`grosses lectures`), fewer tools and
+    instructions (`plancher lourd`).
     How often a session condenses is no reading: a lane that works a lot condenses a lot (#1946)."""
-    out = ['boucle'] if s['loop'] else []
+    out = (['muette'] if s['mute'] else []) + (['boucle'] if s['loop'] else [])
     if s['condensations'] < 3:
         return out
     # six condensations at least, so that the first three and the recent ones are not the same
@@ -223,16 +243,18 @@ def spend(db, since, until, cache, seats, known=()):
 
 
 def read_session(db, machine, session, since, until):
-    """(figures of the session, its folders in order of first use), or None without a priced main request."""
-    rows = db.execute('SELECT t, role, sub, ctx, provider, payg, workspace, folder, usd FROM req '
+    """(figures of the session, its folders in order of first use), or None without a main request to read: one whose size is
+    known, unless the session never got an answer at all."""
+    rows = db.execute('SELECT t, role, sub, ctx, provider, payg, workspace, folder, usd, status FROM req '
                       'WHERE machine IS ? AND session=? AND t<=? ORDER BY t', (machine, session, until)).fetchall()
     folders = folders_of(row[6:8] for row in rows)
     found = board.condensations([{'_time': r[0], 'role': r[1], 'subagent': r[2], 'in': r[3], 'provider': r[4]} for r in rows])
     window = [r for r in rows if r[0] >= since]
     main_rows = [r for r in window if not r[2]]
-    if not found or not main_rows:
+    mute = mute_since([(r[0], r[9]) for r in rows if not r[2]])
+    if not main_rows or not (found or mute):
         return None
-    _, series, drops = found
+    _, series, drops = found or (None, [], [])
     recent = [d for d in drops if d[0] >= since]
     # the intervals that end in the window; the first condensation of a session ends none
     work = board.work_between(series, drops)[-len(recent):] if recent else []
@@ -253,9 +275,11 @@ def read_session(db, machine, session, since, until):
         'gain': round((trigger - birth) / (trigger - floor), 2) if recent else None,
         'per_request': round((trigger - floor) / max(typical, 1)) if work else None,
         'loop': {'intervals': loop[1] - loop[0] + 1, 'last': ends[loop[1]][0]} if loop else None,
-        'context': series[-1][1], 'payers': [[p, round(100 * n / len(main_rows))] for p, n in payers.most_common(3)],
+        'context': series[-1][1] if series else 0,
+        'payers': [[p, round(100 * n / len(main_rows))] for p, n in payers.most_common(3)],
         'payg_tokens': sum(r[5] for r in window), 'usd': sum(r[8] for r in window), 'last': main_rows[-1][0],
-        'timeline': [[d[0], d[1], d[2]] for d in recent]}
+        'timeline': [[d[0], d[1], d[2]] for d in recent],
+        'mute': mute}
     result['flags'] = flags(result)
     return result, folders
 
@@ -332,6 +356,13 @@ def of_lane(items, lane, key='lane'):
     return [i for i in items if lane.lower() in i[key].lower()]
 
 
+def mute_line(s):
+    """What is known of a session that gets no answer any more: since when, and after how many tries."""
+    return 'MUETTE %s `%s` : %d requêtes sans réponse servie depuis %s, dernière réponse servie : %s.' % (
+        s['lane'], s['session'], s['mute']['attempts'], clock(s['mute']['since'], True),
+        clock(s['mute']['served'], True) if s['mute']['served'] else 'aucune dans le registre lu')
+
+
 def render(data, minimum=2, lane=None):
     now = data['generated']
     lines = ['# Condensations par session — %s, fenêtre %g h' % (clock(now, True), data['hours']), '']
@@ -341,6 +372,9 @@ def render(data, minimum=2, lane=None):
         lines += ['**Dernière requête du registre : %s. Ce qui suit n’est pas à jour.**' % clock(data['newest'], True), '']
     if data['missing_days']:
         lines += ['**Registre absent pour : %s. La fenêtre est incomplète.**' % ', '.join(data['missing_days']), '']
+    for s in of_lane(data['sessions'], lane) if lane else data['sessions']:
+        if s['mute']:
+            lines += ['**%s**' % mute_line(s), '']
     chosen = (of_lane(data['sessions'], lane) if lane
               else [s for s in data['sessions'] if s['condensations'] >= minimum])
     head = ['lane', 'session', 'née', 'cond.', 'total', '/h active', 'plancher k', 'req. par résumé', 'gain', 'contexte k', 'qui paie',
@@ -377,6 +411,8 @@ def render(data, minimum=2, lane=None):
     lines.append('Plancher = contexte qui reste après une condensation, à la naissance puis dans la fenêtre. '
                  'Req. par résumé = requêtes de travail entre deux condensations. Gain = ce qu’une session neuve '
                  'obtiendrait de plus entre deux condensations (×1 : rien).')
+    lines.append('« muette » : ses dernières requêtes, au moins %d sur %d minutes ou plus, sont toutes revenues sans '
+                 'réponse servie. Lire le motif dans le journal du hub.' % (MUTE_RUN, MUTE_SPAN_S // 60))
     lines.append('« boucle » : au moins %d fois de suite moins de %d requêtes entre deux condensations, à arrêter. '
                  '« session pleine » : une passation aide. « grosses lectures » : sous-agents et sorties dans des fichiers. '
                  '« plancher lourd » : moins d’outils et d’instructions. Une passation ne change rien aux deux derniers. '
@@ -386,13 +422,16 @@ def render(data, minimum=2, lane=None):
 
 
 def alerts(data, hour, known=()):
-    """One line per seat that loops now, and per consumer that burned DeepSeek over the last hour (`hour`)."""
+    """One line per seat that gets no answer any more or loops now, and per consumer that burned DeepSeek over the
+    last hour (`hour`)."""
     out = []
     for s in data['sessions']:
         if s['session'] in known or s['lane'] in known or data['generated'] - s['last'] > 3600:
             continue
         if any(f.startswith('remplacée') for f in s['flags']):
             continue
+        if s['mute']:
+            out.append(mute_line(s))
         if s['loop'] and data['generated'] - s['loop']['last'] <= 3600:
             causes = [f for f in s['flags'] if f != 'boucle']
             out.append('BOUCLE %s `%s` : %d fois de suite moins de %d requêtes entre deux condensations, jusqu’à %s, '
@@ -467,7 +506,7 @@ def main(argv=None):
     p.add_argument('--lane', help='only the lanes whose machine:workspace contains this text, with each condensation')
     p.add_argument('--json', action='store_true')
     p.add_argument('--watch', type=float, metavar='HOURS',
-                   help='stay up to HOURS; exit 0 on the first new loop or burn, 3 when there was none')
+                   help='stay up to HOURS; exit 0 on the first new mute seat, loop or burn, 3 when there was none')
     p.add_argument('--known', default='', help='sessions, lanes or keys already dealt with, comma separated (--watch)')
     p.add_argument('--ledger', type=Path, default=board.LEDGER)
     p.add_argument('--out-dir', type=Path, default=OUT)
