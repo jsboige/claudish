@@ -70,9 +70,10 @@ export interface CodexReplayStripLine {
   /** How many `reasoning` items left the body. */
   dropped: number;
   /**
-   * 1 = the re-issued body was served; 0 = refused again or not issued. A
-   * `memory` line is written before its request leaves, so it carries none
-   * (printed `-`): what it served is the request's own `[ttft]` line.
+   * 1 = the re-issued body was served; 0 = refused again or not issued. Null
+   * (printed `-`) = no verdict: an `instream` re-issue whose stream closed
+   * before the backend accepted or refused it, and every `memory` line, written
+   * before its request leaves (what that one served is its own `[ttft]` line).
    */
   served: 0 | 1 | null;
   /**
