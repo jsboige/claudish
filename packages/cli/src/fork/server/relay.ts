@@ -749,11 +749,23 @@ function markFail(state: RelayState, reason: string): void {
  * machine, a native target is rerouted to the budget model. Silent degradation of
  * that kind is the one thing a relay must never do.
  * Not called from the prober — heartbeat failures would spam one line per 10s tick.
+ *
+ * #1673 — `waitedMs` is the forward's own wait, appended as a trailing suffix.
+ * This line is the request's FIRST one (the relay branch returns before
+ * `logRequest`, and `reqN` is taken after it), so without the wait it carries
+ * the instant the failure came back and nothing about when the forward began:
+ * the seat could not state the start of its own request, and the front's log
+ * could not be joined to it. The connect and header-timeout fall-throughs
+ * already carry their wait inside `reason`; the heartbeat's is on its own
+ * line. The pinned prefix (`… served LOCALLY [n/3 before AUTONOMOUS]`) is
+ * unchanged byte for byte — every reader keys on it — and the suffix is
+ * omitted, never guessed, when no wait was measured.
  */
-function logFallthrough(state: RelayState, reason: string): void {
+function logFallthrough(state: RelayState, reason: string, waitedMs?: number): void {
+  const wait = waitedMs === undefined ? "" : ` — headers after ${waitedMs}ms`;
   log(
     `[Relay] forward failed (${reason}) → this request served LOCALLY ` +
-      `[${state.consecutiveFail}/${FAIL_THRESHOLD} before AUTONOMOUS]`,
+      `[${state.consecutiveFail}/${FAIL_THRESHOLD} before AUTONOMOUS]${wait}`,
     true
   );
 }
@@ -1309,7 +1321,11 @@ export async function forwardToUpstream(
     // (500/502/504 and an UNMARKED 503 keep this behavior — those CAN be the
     // hub's own failure.)
     markFail(state, `forward-http-${res.status}`);
-    logFallthrough(state, `hub HTTP ${res.status}`);
+    // #1673 — the wait this forward spent before the hub's status line came
+    // back. It is the LAST attempt's wait (a connect retry's pause is not
+    // part of it), the same `headers` a `[ttft]` line reports: the request's
+    // start is this line's time minus that number.
+    logFallthrough(state, `hub HTTP ${res.status}`, Math.round(headersAtMs - fetchStartedAt));
     return null;
   }
 
