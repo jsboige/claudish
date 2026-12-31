@@ -29,14 +29,16 @@
  *      nothing more).
  *   3. `network`: `proxy.url` has no token segment, `/health` carries
  *      `instanceId`.
- *   4. wiring: `standalone-proxy.ts` passes `callerAuth: "network"`; no other
- *      production launcher mentions `callerAuth`.
+ *   4. wiring: `standalone-proxy.ts` passes `callerAuth: "network"` in its
+ *      call (comments do not count), and no other production source does.
  *   5. `network` without any proxy key on a non-loopback bind: the behaviour
  *      is kept (the request is served) and one startup WARNING says so.
+ *   6. default with a proxy key in the environment: the caller token is enough,
+ *      the fork's proxy-key middleware is not registered.
  */
 
 import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, request as httpRequest } from "node:http";
 import { homedir } from "node:os";
 import { join } from "node:path";
@@ -198,6 +200,14 @@ function rawPost(
   });
 }
 
+/** A source without its comment lines: a comment quoting an option is not a use of it. */
+function codeLines(file: string): string {
+  return readFileSync(file, "utf-8")
+    .split(/\r?\n/)
+    .filter((line) => !/^\s*(\/\/|\/\*|\*)/.test(line))
+    .join("\n");
+}
+
 describe("callerAuth mode (#641 / #2153)", () => {
   test("1 — default (no option): tokenless /v1/messages refused 403, hub untouched; url carries a token; /health is upstream's exact body", async () => {
     const proxy = await spin({});
@@ -262,24 +272,22 @@ describe("callerAuth mode (#641 / #2153)", () => {
     expect(typeof body.status).toBe("string");
   });
 
-  test("4 — wiring: standalone-proxy.ts passes callerAuth network and no other production launcher mentions callerAuth", () => {
+  test("4 — wiring: standalone-proxy.ts passes callerAuth network to createProxyServer, and it is the only production source that does", () => {
     const srcDir = fileURLToPath(new URL("./", import.meta.url));
-    const standalone = readFileSync(join(srcDir, "fork/server/standalone-proxy.ts"), "utf-8");
-    expect(standalone).toContain('callerAuth: "network"');
+    const standalone = codeLines(join(srcDir, "fork/server/standalone-proxy.ts"));
+    // Read in the CALL, on code lines only: the launcher's comment quotes the
+    // option too, and alone it kept this pin green with the option removed —
+    // the whole fleet refused, and nothing red.
+    expect(standalone).toMatch(/createProxyServer\([\s\S]*?callerAuth: "network"[\s\S]*?\);/);
 
-    // Every other production caller of createProxyServer (test-support helpers
-    // under providers/test-helpers and recovery-contract are test harnesses).
-    const others = [
-      "cli.ts",
-      "index.ts",
-      "mcp-server.ts",
-      "serve-command.ts",
-      "tui/probe-proxy.ts",
-    ];
-    for (const rel of others) {
-      const text = readFileSync(join(srcDir, rel), "utf-8");
-      expect(text).not.toContain("callerAuth");
-    }
+    // Every production source, not a list of launchers: a new one is covered
+    // the day it is written.
+    const passing = readdirSync(srcDir, { recursive: true, encoding: "utf-8" })
+      .map((rel) => rel.replace(/\\/g, "/"))
+      .filter((rel) => rel.endsWith(".ts") && !rel.endsWith(".test.ts"))
+      .filter((rel) => !/(^|\/)(test-support|test-helpers|recovery-contract)\//.test(rel))
+      .filter((rel) => codeLines(join(srcDir, rel)).includes('callerAuth: "network"'));
+    expect(passing).toEqual(["fork/server/standalone-proxy.ts"]);
   });
 
   test("5 — network, no proxy key, non-loopback bind: served as main does, and one startup WARNING says so", async () => {
@@ -307,5 +315,25 @@ describe("callerAuth mode (#641 / #2153)", () => {
     } finally {
       spy.mockRestore();
     }
+  });
+
+  test("6 — default with a proxy key in the environment: the local session that holds the caller token is served without that key", async () => {
+    // A session started on a fleet machine inherits CLAUDISH_PROXY_KEY. Upstream's
+    // contract asks the caller token alone; the fork's proxy-key middleware left
+    // on in this mode would answer 401 to the session's own requests.
+    process.env.CLAUDISH_PROXY_KEY = PROXY_KEY;
+    const proxy = await spin({});
+    const res = await fetch(`${proxy.url}/v1/messages`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "anthropic-version": "2023-06-01" },
+      body: JSON.stringify({
+        model: "gpt-4o",
+        max_tokens: 16,
+        messages: [{ role: "user", content: "hi" }],
+      }),
+    });
+    expect(res.status).toBe(200);
+    expect(await res.text()).toContain("relayed");
+    expect(seen.length).toBe(1);
   });
 });
