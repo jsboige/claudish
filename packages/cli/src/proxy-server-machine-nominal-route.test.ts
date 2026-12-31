@@ -37,7 +37,10 @@
  *     `attemptBucket` ⇒ N4d / N4c red;
  *   - `maxAttempts` not grown for an override machine ⇒ N4e red;
  *   - the 2a swap resolving a cascade step in the fleet phase ⇒ N4 red (the
- *     route's resolution pins the session the loop never pinned).
+ *     route's resolution pins the session the loop never pinned);
+ *   - the `[Nominal] SKIP` line always carrying today's wording (#2140) ⇒ N15
+ *     red (the opted-out request counts a substitution that did not happen);
+ *     always carrying the opted-out wording ⇒ N10 red.
  */
 
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
@@ -667,7 +670,13 @@ describe("#1490 — boundaries", () => {
     expect(text).toContain("the fleet `sonnet` nominal");
     expect(text).toContain("ghost-ep@fake-ghost");
     // The countable marker, and no wall anywhere (a routing gap is not a meter).
-    expect(linesWith("SKIP machine override ghost-ep@fake-ghost").length).toBeGreaterThanOrEqual(1);
+    // #2140: without the header the fleet nominal DID serve — today's wording,
+    // byte for byte: this line counts a real substitution.
+    const skipLines = linesWith("SKIP machine override ghost-ep@fake-ghost");
+    expect(skipLines.length).toBeGreaterThanOrEqual(1);
+    expect(
+      skipLines.every((l) => l.endsWith("— the fleet nominal serves, announced (#1490)"))
+    ).toBe(true);
     expect(linesWith("ARMED")).toEqual([]);
     // The stream banner fires with no wall: it is a substitution all the same.
     const s = await postMessage("m-own", { session: "sess-n10", stream: true });
@@ -694,9 +703,19 @@ describe("#1490 — boundaries", () => {
     expect(calls.nm).toBe(0);
     expect(calls.s0).toBe(0);
     expect(linesWith("ARMED")).toEqual([]);
+    // #2140: the countable marker must not announce the fleet nominal for a
+    // request that renounced it — its refusal stands, and the line says so.
+    const skipLines = linesWith("SKIP machine override ghost-ep@fake-ghost");
+    expect(skipLines.length).toBeGreaterThanOrEqual(1);
+    expect(
+      skipLines.every((l) =>
+        l.endsWith("— the request renounced substitution, its refusal stands (#1839)")
+      )
+    ).toBe(true);
+    expect(skipLines.some((l) => l.includes("fleet nominal serves"))).toBe(false);
 
     // Control: the same request without the header is N10 — the fleet nominal
-    // answers in the override's place.
+    // answers in the override's place, and the marker reads as before.
     const control = await postMessage("m-own", { session: "sess-n15-control" });
     expect(control.status).toBe(200);
     expect(calls.nm).toBe(1);
