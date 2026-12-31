@@ -939,6 +939,8 @@ describe("forwardToUpstream — failover hysteresis (FAIL path)", () => {
     }) as typeof console.log;
     const HOLD_MS = 60;
     const state = deadState();
+    const startedAt = performance.now();
+    let callMs = 0;
     try {
       fetchImpl = async () => {
         await new Promise((r) => setTimeout(r, HOLD_MS));
@@ -948,6 +950,7 @@ describe("forwardToUpstream — failover hysteresis (FAIL path)", () => {
         });
       };
       await forwardToUpstream(mockForwardContext({}), { model: "m", stream: false }, state);
+      callMs = performance.now() - startedAt;
     } finally {
       console.log = realConsoleLog;
     }
@@ -961,6 +964,9 @@ describe("forwardToUpstream — failover hysteresis (FAIL path)", () => {
     const wait = / — headers after (\d+)ms$/.exec(line!);
     expect(wait).not.toBeNull();
     expect(Number(wait![1])).toBeGreaterThanOrEqual(HOLD_MS - 10);
+    // Nor longer than the whole call: a clock reading in place of a difference
+    // is an age, always above the hold.
+    expect(Number(wait![1])).toBeLessThanOrEqual(Math.ceil(callMs));
     // The fall-through is unchanged otherwise: the request was not served, and
     // the failure still feeds the hysteresis.
     expect(state.consecutiveFail).toBe(1);
