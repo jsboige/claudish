@@ -36,7 +36,7 @@
  */
 
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { createProxyServer } from "./proxy-server.js";
@@ -152,8 +152,9 @@ afterAll(async () => {
   }
   if (configBackup !== null) writeFileSync(REAL_CONFIG_PATH, configBackup, "utf-8");
   else if (configExisted === false && existsSync(REAL_CONFIG_PATH)) {
-    // A config that did not exist before must not exist after.
-    writeFileSync(REAL_CONFIG_PATH, "", "utf-8");
+    // A config that did not exist before must not exist after. An empty file is
+    // not an absent one: every later loadConfig() of the process would warn.
+    rmSync(REAL_CONFIG_PATH, { force: true });
   }
 });
 
