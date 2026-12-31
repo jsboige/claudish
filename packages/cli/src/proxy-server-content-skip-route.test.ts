@@ -79,12 +79,28 @@
  * Same harness contract as proxy-server-walk-hold-route.test.ts (an ephemeral
  * port, a fetch stub, the sandboxed home's config.json backed up and
  * restored).
+ *
+ * #2119 review pins (C12–C14, added 2026-12-30/31 on the reviewer's ask "pin
+ * the three guards"): C12 = the skipped step's serving note never rides the
+ * successor's request (`CLAUDISH_FAILOVER_REQUEST_NOTE=1`); C13 = a client
+ * that left before its content-refusal turn was answered gets the marked 200
+ * and no `[ContentRefusal]` line; C14 = the reachable exhaustion shape (the
+ * last step reached on the final iteration → labeled turn). Measured on this
+ * base 2026-12-31T00:25:47Z (bun 1.3.14, control 14/14, POST-CONTROL 14/14,
+ * every restore SHA-256 OK): p1 (`attempt + 1 < maxAttempts` → `true`) ⇒ NO
+ * pin red — an equivalent mutant on this base (the clause is implied by
+ * `stepIndex < rule.steps.length - 1`, proof at the C14 describe); p2 (the
+ * content-skip note restore dropped) ⇒ C12 red only (the serving-note route
+ * neighbour, 9 tests, stayed green); p3 (the client-gone guard of the
+ * content-refusal branch dropped) ⇒ C13 red only. Main's same three mutants
+ * are reported in the #2119 pull request.
  */
 
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { type Context, Hono } from "hono";
 import {
   getSessionDwellPinForTests,
   isFailoverActive,
@@ -92,7 +108,9 @@ import {
   resetFailoverForTests,
   setRoleNominalResolver,
 } from "./fork/failover.js";
+import { ComposedHandler } from "./handlers/composed-handler.js";
 import { resetOverflowCapsForTests } from "./handlers/shared/context-overflow.js";
+import type { ProviderTransport } from "./providers/transport/types.js";
 import { createProxyServer } from "./proxy-server.js";
 import { sandboxedHomePath } from "./test-support/sandboxed-home-path.js";
 import type { ProxyServer } from "./types.js";
@@ -182,8 +200,11 @@ const savedEnv: Record<string, string | undefined> = {};
 let activeProxy: ProxyServer | null = null;
 const realFetch = globalThis.fetch;
 let calls: Record<string, number> = {};
-/** Countable markers — `[Failover]` (console.log AND stderr), `[ContentRefusal]`
- *  and `[PolicyRefusal]` (console.log). */
+/** The request bodies each endpoint RECEIVED, per tag, in order (#2119 pin 2:
+ *  what a successor's request carried). Parsed when the body is a JSON string. */
+let upstreamBodies: Record<string, any[]> = {};
+/** Countable markers — `[Failover]` (console.log AND stderr), `[ContentRefusal]`,
+ *  `[PolicyRefusal]`, `[ClientGone]` (console.log). */
 let markerLog: string[] = [];
 const realStderrWrite = process.stderr.write.bind(process.stderr);
 const realConsoleLog = console.log.bind(console);
@@ -192,6 +213,7 @@ const MARKERS = [
   "[Failover]",
   "[ContentRefusal]",
   "[PolicyRefusal]",
+  "[ClientGone]",
   "[StepBusy]",
   "[MediaCap]",
   "[ContextGuard]",
@@ -344,6 +366,7 @@ async function readSse(r: Response): Promise<{ raw: string; text: string; events
 
 beforeEach(() => {
   calls = {};
+  upstreamBodies = {};
   markerLog = [];
   upstreamAnswer = {};
   resetOverflowCapsForTests();
@@ -396,6 +419,14 @@ beforeEach(() => {
       .split("/")[0]
       .slice(0, 4); // nm / s0 / s1 / s2 / h0 / h1 / h2 / hn
     calls[tag] = (calls[tag] ?? 0) + 1;
+    if (!upstreamBodies[tag]) upstreamBodies[tag] = [];
+    try {
+      upstreamBodies[tag].push(
+        typeof init?.body === "string" ? JSON.parse(init.body) : (init?.body ?? {})
+      );
+    } catch {
+      upstreamBodies[tag].push({ unparsed: true });
+    }
     const answer = upstreamAnswer[tag];
     if (answer) return answer();
     return okSse(`ok-from-${tag}`, `fake-${tag}`);
@@ -840,5 +871,227 @@ describe("#1828 — a content-moderation refusal skips a non-last step for THIS 
     );
     expect(refusalDwell.length).toBeGreaterThanOrEqual(1); // the haiku yield is real
     expect(refusalDwell.every((l) => l.includes("[Failover] DWELL haiku "))).toBe(true);
+  }, 30_000);
+});
+
+// ---- #2119 review pins (2026-12-30, jsboige) --------------------------------------
+//
+// The reviewer of the v15 port asked to pin the three guards the code already
+// carries ("right by reading; nothing holds them yet"). Each pin below names
+// the guard it holds and the mutant it must kill:
+//  - C12 (#2119-2): `CLAUDISH_FAILOVER_REQUEST_NOTE=1` and a content skip — the
+//    successor's request must not carry the skipped step's serving note
+//    (`if (servingNote) body.system = systemBeforeNote` in the content-skip
+//    advance, proxy-server.ts). The skip answers a 200 labeled turn, so the
+//    attempt's own `!response.ok` restore never fired; without this line the
+//    note stacks. Mutant: the restore dropped ⇒ C12 red.
+//  - C13 (#2119-3): a client that left before the content-refusal turn was
+//    answered gets no labeled turn and no `[ContentRefusal]` line
+//    (`if (clientGone?.aborted) return this.answerClientGone(...)` in the
+//    handler's content-refusal branch, composed-handler.ts). Mutant: the guard
+//    dropped ⇒ C13 red.
+//  - C14 (#2119-1): the reachable exhaustion shape — the nominal's 402 spends
+//    the first slot, a non-last step's content skip spends the second, and the
+//    last step is reached ON the final iteration: the labeled turn still is
+//    the answer (HTTP 200, one refusal round-trip, no `SKIP sonnet[last]`).
+//    The literal "exhausted one iteration before the last step" cannot occur
+//    on this base: the `attempt + 1 < maxAttempts` clause is implied by
+//    `stepIndex < rule.steps.length - 1` — a visit to the LAST step always
+//    returns (never skips/marks/continues), so at most N-1 step slots are spent
+//    before any non-last step's skip, and the nominal-class slots are bounded
+//    by `1 + (machineNominal ? 1 : 0)`, the same terms `maxAttempts` adds.
+//    Delegation hops and the grace retry refund their slot (`attempt--`), and a
+//    ROLE-JUMP restarts the budget (`attempt = -1`) on the new rule. The
+//    reviewer's mutant (`attempt + 1 < maxAttempts` → `true`) is therefore an
+//    equivalent mutant on this base — measured, no pin goes red — and C14
+//    pins the outcome the guard would protect in the closest reachable state.
+
+const occurrences = (hay: string, needle: string): number => hay.split(needle).length - 1;
+/** The last request body an endpoint received, as a flat string. */
+const lastBodyText = (which: string): string => JSON.stringify(upstreamBodies[which]?.at(-1) ?? {});
+
+const NOTE_PREFIX = "You are serving this session as";
+const sleepMs = (ms: number) => new Promise((r) => setTimeout(r, ms));
+function withTimeout<T>(p: Promise<T>, ms: number, what: string): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error(`timeout after ${ms} ms — ${what}`)), ms);
+    p.then(
+      (v) => {
+        clearTimeout(timer);
+        resolve(v);
+      },
+      (e) => {
+        clearTimeout(timer);
+        reject(e);
+      }
+    );
+  });
+}
+async function waitFor(ok: () => boolean, ms: number, what: string): Promise<void> {
+  const deadline = Date.now() + ms;
+  while (!ok()) {
+    if (Date.now() > deadline) throw new Error(`timeout after ${ms} ms — ${what}`);
+    await sleepMs(10);
+  }
+}
+
+describe("#2119 — the three content-skip guards, pinned (review 2026-12-30)", () => {
+  test("C12: REQUEST_NOTE=1 + content skip — the successor's request carries its OWN serving note only, never the skipped step's", async () => {
+    await spin();
+    resetCascade(cascadeEnv(THREE_STEP));
+    process.env.CLAUDISH_FAILOVER_REQUEST_NOTE = "1";
+    upstreamAnswer.nm = () => quotaWall402();
+    markStepFailed("sonnet", 0, "c12: step 0 benched");
+    upstreamAnswer.s1 = () => contentRefusal400();
+
+    const r1 = await postMessage({
+      session: "sess-c12",
+      content: "a wording the provider refuses",
+    });
+    expect(r1.status).toBe(200);
+    expect(await responseText(r1)).toContain("ok-from-s2");
+    expect(calls.nm).toBe(1);
+    expect(calls.s1).toBe(1);
+    expect(calls.s2).toBe(1);
+    expect(markerLog.some((l) => l.includes("[Failover] SKIP sonnet[1] reason=content"))).toBe(
+      true
+    );
+
+    // The skipped step's own request DID carry its note — the positive control
+    // that the opt-in is on and this pin is not vacuous.
+    const s1Body = lastBodyText("s1");
+    expect(occurrences(s1Body, NOTE_PREFIX)).toBe(1);
+    expect(s1Body).toContain("as s1-ep@fake-s1 (`s1-ep@fake-s1`)");
+    expect(s1Body).toContain("the 2nd fallback for the Sonnet role");
+
+    // The successor's request: ONE note — its own. The skipped step's 200
+    // labeled turn never ran the attempt's `!response.ok` restore, so this is
+    // the content-skip advance's own `body.system = systemBeforeNote`.
+    const s2Body = lastBodyText("s2");
+    expect(occurrences(s2Body, NOTE_PREFIX)).toBe(1);
+    expect(s2Body).toContain("as s2-ep@fake-s2 (`s2-ep@fake-s2`)");
+    expect(s2Body).toContain("the 3rd fallback for the Sonnet role");
+    expect(s2Body).not.toContain("the 2nd fallback for the Sonnet role");
+  }, 30_000);
+
+  test("C13: a client that left before the content-refusal turn was answered — the marked 200, no labeled turn, no [ContentRefusal] line", async () => {
+    // Handler-level (the client-gone suite's shape): the refusal ARRIVES after
+    // the client aborted — the response was already in hand when the departure
+    // was observed. A fetch stub that honoured the abort signal would reject
+    // instead and never reach the classifier, so this stub resolves the 400 on
+    // a promise the test releases after the abort.
+    const UPSTREAM = "http://upstream.test/v1/chat/completions";
+    const ac = new AbortController();
+    let upstreamCalls = 0;
+    let release!: (r: Response) => void;
+    const gate = new Promise<Response>((resolve) => {
+      release = resolve;
+    });
+    const prior = globalThis.fetch;
+    globalThis.fetch = (async (input: any) => {
+      const url = typeof input === "string" ? input : String(input?.url ?? "");
+      if (!url.startsWith(UPSTREAM)) {
+        return new Response("{}", { status: 503, headers: { "content-type": "application/json" } });
+      }
+      upstreamCalls += 1;
+      return gate;
+    }) as typeof fetch;
+    let pending: Promise<Response>;
+    try {
+      const transport = {
+        name: "test-provider",
+        displayName: "Test",
+        streamFormat: "openai-sse",
+        getEndpoint: () => UPSTREAM,
+        getHeaders: () => ({}),
+      } as unknown as ProviderTransport;
+      const payload = {
+        model: "test-model",
+        max_tokens: 64,
+        stream: false,
+        messages: [{ role: "user", content: "hello" }],
+      };
+      const handler = new ComposedHandler(transport, "test-model", "test-model", 8462, {});
+      const app = new Hono();
+      app.post("/v1/messages", (c: Context) => handler.handle(c, payload));
+      pending = Promise.resolve(
+        app.request("/v1/messages", {
+          method: "POST",
+          body: JSON.stringify(payload),
+          headers: { "content-type": "application/json" },
+          signal: ac.signal,
+        })
+      );
+      await waitFor(() => upstreamCalls >= 1, 5000, "the handler never reached the upstream");
+      ac.abort("client gone");
+      release(contentRefusal400());
+      const res = await withTimeout(pending, 5000, "the handler never answered the aborted call");
+
+      // The client-gone answer: the marked 200 turn, never the labeled one.
+      expect(res.status).toBe(200);
+      expect(res.headers.get("x-claudish-client-gone")).toBe("1");
+      expect(res.headers.get("x-claudish-served-model")).toBeNull();
+      expect(res.headers.get("x-claudish-step-skip")).toBeNull();
+      const body: any = await res.json();
+      expect(body?.type).toBe("message");
+      expect(body?.content).toEqual([]);
+      expect(body?.stop_reason).toBe("end_turn");
+      expect(JSON.stringify(body)).not.toContain(NOTICE);
+      // Nobody to answer: no refusal line, no labeled-turn marker, and the one
+      // upstream round-trip is the only one issued.
+      expect(refusalLines()).toEqual([]);
+      expect(markerLog.some((l) => l.includes("[Failover] SKIP"))).toBe(false);
+      expect(
+        markerLog.some(
+          (l) =>
+            l.includes("[ClientGone]") &&
+            l.includes("left before the content-refusal turn was answered")
+        )
+      ).toBe(true);
+      expect(upstreamCalls).toBe(1);
+    } finally {
+      globalThis.fetch = prior;
+    }
+  }, 20_000);
+
+  test("C14: the nominal's 402 spends the first slot, a non-last skip the second — the LAST step is reached on the final iteration and its refusal is the labeled turn", async () => {
+    await spin();
+    resetCascade(cascadeEnv(TWO_STEP));
+    upstreamAnswer.nm = () => quotaWall402();
+    upstreamAnswer.s0 = () => contentRefusal400();
+    upstreamAnswer.s1 = () => contentRefusal400();
+
+    const r1 = await postMessage({
+      session: "sess-c14",
+      content: "a wording the provider refuses",
+    });
+    expect(r1.status).toBe(200);
+    expect(r1.headers.get("x-claudish-step-skip")).toBe(SKIP_HEADER_VALUE);
+    expect(r1.headers.get("x-claudish-served-model")).toBeNull();
+    const body: any = await r1.json();
+    const text = (body?.content ?? [])
+      .filter((b: any) => b?.type === "text")
+      .map((b: any) => b.text)
+      .join("");
+    expect(text).toContain(NOTICE);
+    expect(text).not.toContain("inappropriate");
+
+    // Every slot accounted for: nominal (402 → arm), step 0 (skip), step 1
+    // (last: the labeled turn). The last step was never skipped, never retried.
+    expect(calls.nm).toBe(1);
+    expect(calls.s0).toBe(1);
+    expect(calls.s1).toBe(1);
+    expect(markerLog.some((l) => l.includes("[Failover] SKIP sonnet[0] reason=content"))).toBe(
+      true
+    );
+    expect(markerLog.some((l) => l.includes("[Failover] SKIP sonnet[1]"))).toBe(false);
+    // One refusal line per refusing attempt: the skipped step's and the last
+    // step's — the turn the client got is the second one's.
+    expect(refusalLines()).toHaveLength(2);
+    expect(refusalLines()[0]).toContain("model=fake-s0");
+    expect(refusalLines()[1]).toContain("model=fake-s1");
+    for (const m of STATE_MARKERS) {
+      expect(markerLog.some((l) => l.includes(m))).toBe(false);
+    }
   }, 30_000);
 });

@@ -3620,8 +3620,15 @@ export async function createProxyServer(
           !override
         ) {
           machineNominalUnroutable = true;
+          // #2140: the marker is written to be counted — it must count the
+          // substitution the request actually gets. An opted-out request
+          // (`x-claudish-no-failover: 1`) is NOT served by the fleet nominal:
+          // `servingFleetNominal` is false for it and its refusal stands.
+          const nominalOutcome = noFailover
+            ? "the request renounced substitution, its refusal stands (#1839)"
+            : "the fleet nominal serves, announced (#1490)";
           log(
-            `[Nominal] SKIP machine override ${machineNominal.target} for ${role}@${machineHeader ?? "?"} — unroutable on this host: ${err.message} — the fleet nominal serves, announced (#1490)`,
+            `[Nominal] SKIP machine override ${machineNominal.target} for ${role}@${machineHeader ?? "?"} — unroutable on this host: ${err.message} — ${nominalOutcome}`,
             true // forceConsole — operational event, countable marker
           );
           continue;
