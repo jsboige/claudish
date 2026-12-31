@@ -160,6 +160,7 @@ import { NativeHandler } from "./handlers/native-handler.js";
 import { admissionFreezeState } from "./handlers/shared/admission-freeze.js";
 import { wrapAnthropicError } from "./handlers/shared/anthropic-error.js";
 import {
+  API_SPEC_LOGIN_ONLY_SIGNING,
   LOGIN_ONLY_SIGNING,
   type NativeSigning,
   buildForwardRequest,
@@ -1341,6 +1342,21 @@ export async function createProxyServer(
     };
 
   /**
+   * Fork (#2153) — what a request that names the Claude API itself
+   * (`anthropic@<id>`, #1855) adds to its resolution on a launch whose rule is
+   * `login-only`: the MCP server's proxies, the probe proxies, `serve` without
+   * the API-billing opt-in, a launch that runs Claude on its login. That rule,
+   * marked, so the refusal names the Claude API: the bare name's text advises
+   * `anthropic@<id>`, the very spelling such a launch refuses too. Nothing on
+   * any other launch — the request keeps the launch's rule unmarked, and
+   * `count_tokens` reads its own keyless rule first (#282).
+   */
+  const apiSpecSigningOn = (
+    launch: NativeSigning | undefined
+  ): Pick<RequestResolution, "signing"> =>
+    launch?.kind === "login-only" ? { signing: API_SPEC_LOGIN_ONLY_SIGNING } : {};
+
+  /**
    * Fork (#282/#296 on the counting path): the `inbound` rule with no fallback
    * key. `count_tokens` is keyless-exempt (`/v1/*`), so with proxy keys
    * configured a request that arrived with no credential of its own is never
@@ -1800,6 +1816,9 @@ export async function createProxyServer(
       }
       // Defined: the split only stripped what follows the id.
       out.nativeModel = explicitNativeModel(target) as string;
+      // The signing is the launch's rule, marked where that rule is
+      // `login-only` (`apiSpecSigningOn`).
+      Object.assign(out, apiSpecSigningOn(options.nativeSigning));
       return nativeHandler;
     }
 
