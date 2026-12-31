@@ -125,6 +125,7 @@ afterEach(async () => {
 
 async function spin(): Promise<void> {
   activeProxy = await createProxyServer(0, undefined, undefined, false, undefined, undefined, {
+    callerAuth: "network",
     quiet: true,
   });
 }

@@ -273,6 +273,7 @@ async function spin(
   // spin, so a SECOND role's rule (A6) is wired exactly like the fleet's.
   Object.assign(process.env, env);
   activeProxy = await createProxyServer(0, undefined, undefined, false, undefined, modelMap, {
+    callerAuth: "network",
     quiet: true,
   });
   // The module reads failover state per request — re-initialising after
@@ -463,6 +464,7 @@ describe("#651 (K30 v14) — a derived window acts at admission; one boot probe 
     // The stub's default branch counts the drv/ndr tags from the URL prefix,
     // exactly like nm/s0/s1 above — no extra plumbing for the chat legs.
     activeProxy = await createProxyServer(0, undefined, undefined, false, undefined, undefined, {
+      callerAuth: "network",
       quiet: true,
     });
     // No cascade armed: a bare provider@model nominal IS its own census path.

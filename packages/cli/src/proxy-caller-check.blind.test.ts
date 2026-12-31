@@ -505,13 +505,13 @@ if (process.env[childFlag] !== "1") {
       ]);
     });
 
-    test("runPromptViaProxy still signs an explicit anthropic@ spec with the API key", async () => {
+    // Fork (#1855): `anthropic@<id>` names the native lane, signed by the launch's
+    // own rule. These two launches sign with a Claude login only, so the explicit
+    // spec is refused like the bare name; upstream signs it with the API key.
+    test("fork #1855: runPromptViaProxy refuses an explicit anthropic@ spec without a login", async () => {
       const before = upstreamCalls.length;
-      const result = await runPrompt(apiModel, "hi");
-      expect(result.content).toBe("stub reply");
-      expect(upstreamCalls.slice(before).map((call) => call.headers.get("x-api-key"))).toEqual([
-        key,
-      ]);
+      await expect(runPrompt(apiModel, "hi")).rejects.toThrow(/401.*authentication_error/);
+      expect(upstreamCalls.length).toBe(before);
     });
 
     test("ensureProbeProxy refuses a bare name without upstream traffic", async () => {
@@ -526,14 +526,15 @@ if (process.env[childFlag] !== "1") {
       noCorsHeaders(response.headers);
     });
 
-    test("ensureProbeProxy still signs an explicit anthropic@ spec with the API key", async () => {
+    test("fork #1855: ensureProbeProxy refuses an explicit anthropic@ spec without a login", async () => {
       const before = upstreamCalls.length;
       const response = await post(probeUrl, messagesPath, {}, apiModel);
-      const body = await response.text();
-      expect(response.status, body).toBe(200);
-      expect(upstreamCalls.slice(before).map((call) => call.headers.get("x-api-key"))).toEqual([
-        key,
-      ]);
+      expect(response.status).toBe(401);
+      expect(await response.json()).toMatchObject({
+        type: "error",
+        error: { type: "authentication_error" },
+      });
+      expect(upstreamCalls.length).toBe(before);
     });
   });
 }

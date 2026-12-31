@@ -186,6 +186,7 @@ afterEach(async () => {
 describe("#660 r1 — learned caps boot order through createProxyServer", () => {
   test("a restored cap for a DERIVED endpoint is purged; a non-derived one survives, in memory and on disk", async () => {
     activeProxy = await createProxyServer(0, undefined, undefined, false, undefined, undefined, {
+      callerAuth: "network",
       quiet: true,
     });
 

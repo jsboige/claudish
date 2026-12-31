@@ -268,7 +268,7 @@ async function spin(nominal: string | undefined): Promise<void> {
     false,
     undefined,
     nominal ? { sonnet: nominal } : undefined,
-    { quiet: true }
+    { callerAuth: "network", quiet: true }
   );
 }
 

@@ -355,7 +355,7 @@ async function spin(modelMap?: Record<string, string>): Promise<void> {
     false,
     undefined,
     modelMap ?? { sonnet: SONNET_NOMINAL },
-    { quiet: true }
+    { callerAuth: "network", quiet: true }
   );
 }
 

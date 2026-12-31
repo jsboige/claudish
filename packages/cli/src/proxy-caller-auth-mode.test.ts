@@ -35,6 +35,9 @@
  *      is kept (the request is served) and one startup WARNING says so.
  *   6. default with a proxy key in the environment: the caller token is enough,
  *      the fork's proxy-key middleware is not registered.
+ *   7. the fork's route suites (`proxy-server-*.test.ts`) state the mode in
+ *      every `createProxyServer` call: without it a fleet route is tested on
+ *      upstream's contract, red or, worse, green for the wrong server.
  */
 
 import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
@@ -339,5 +342,22 @@ describe("callerAuth mode (#641 / #2153)", () => {
     expect(res.status).toBe(200);
     expect(await res.text()).toContain("relayed");
     expect(seen.length).toBe(1);
+  });
+
+  test("7 — every fork route suite states callerAuth in each createProxyServer call", () => {
+    // The fleet-facing server runs in "network"; the default drops the fork's key
+    // middleware. Two suites (#412, #1427) went red on the 15.8.0 refresh for the
+    // missing option, and twelve others stayed green on the wrong contract.
+    const srcDir = fileURLToPath(new URL("./", import.meta.url));
+    const suites = readdirSync(srcDir).filter((name) => /^proxy-server-.+\.test\.ts$/.test(name));
+    let calls = 0;
+    const silent: string[] = [];
+    for (const name of suites) {
+      const perCall = codeLines(join(srcDir, name)).split("createProxyServer(").slice(1);
+      calls += perCall.length;
+      if (perCall.some((after) => !after.includes("callerAuth:"))) silent.push(name);
+    }
+    expect(calls).toBeGreaterThan(50);
+    expect(silent).toEqual([]);
   });
 });

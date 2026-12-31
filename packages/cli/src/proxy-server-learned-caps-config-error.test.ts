@@ -218,6 +218,7 @@ if (process.env[childKey] !== "1") {
   describe("#991 follow-up — learned caps survive a config-read failure", () => {
     test("the restore runs outside the config try: a throwing loadConfig skips endpoints, not caps", async () => {
       activeProxy = await createProxyServer(0, undefined, undefined, false, undefined, undefined, {
+        callerAuth: "network",
         quiet: true,
       });
 

@@ -225,7 +225,7 @@ async function spinHub(): Promise<void> {
     false,
     undefined,
     undefined,
-    { quiet: true }
+    { callerAuth: "network", quiet: true }
   );
 }
 
