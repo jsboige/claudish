@@ -261,6 +261,14 @@ the cut point stays per session AND conversation (#1914).
 would select nothing on the very lane the trial proposes, and a machine-only scope would take
 every workspace of that machine. The session id is present, exact, and already read here.
 
+**Tried on the hub, no gain measured — not extended (#1955, report of 01/01/2027).** `0.1:8` on ONE
+session, 25/12 01:00Z to 27/12 13:42Z, against its own 48 h before: condensations per 100 answered
+main-thread requests **1.45 before, 1.44 after**; cache-read share of the GLM answers 94.2 % then
+95.0 %; turns ended without a tool call 1.6 % then 2.3 % (8 and 18 events: too few to call it a
+change). Each step read in the log kept for 26/12 removed 0.5 % to about 9 % of its request. Not
+measured: Qwen, any other session, a larger share. The code stays, off by default; a new trial needs
+a reasoning share well above the 14–22 % measured in #1877.
+
 **Before switching it on** (#1877's own condition, carried by #1955): the hub's env is fixed at
 create (#310), so arming is a drained recreate announced on `global` first. Then one non-student
 session, 24 h against its own 24 h before: compactions per 100 main-thread requests
