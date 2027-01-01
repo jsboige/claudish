@@ -21,11 +21,20 @@ mock.module("./all-models-cache.js", () => ({
   readAllModelsCache: (path?: string) =>
     coldCatalog ? null : allModelsCacheExports.readAllModelsCache(path),
 }));
+// These captures are the WIRE's own answers. Since #641 D4 an unset
+// `CLAUDISH_QWEN_THINKING` turns a Qwen model's reasoning off (an operator's
+// switch, read at step 5w: it would rewrite capture 10). The operator's forms
+// on this very connection are pinned in
+// handlers/composed-handler-operator-thinking.test.ts.
+const ORIGINAL_QWEN_THINKING = process.env.CLAUDISH_QWEN_THINKING;
 beforeEach(() => {
+  process.env.CLAUDISH_QWEN_THINKING = "passthrough";
   coldCatalog = false;
   ensureRegistry.mockClear();
 });
 afterAll(() => {
+  if (ORIGINAL_QWEN_THINKING === undefined) delete process.env.CLAUDISH_QWEN_THINKING;
+  else process.env.CLAUDISH_QWEN_THINKING = ORIGINAL_QWEN_THINKING;
   mock.module("./catalog-client.js", () => catalogClientExports);
   mock.module("./all-models-cache.js", () => allModelsCacheExports);
 });

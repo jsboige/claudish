@@ -416,6 +416,19 @@ function stubbedQwenPrep(modelId: string, stub: any, originalRequest: any): any 
 }
 
 describe("Qwen enable_thinking + thinking_budget", () => {
+  // This table is what `CLAUDISH_QWEN_THINKING=passthrough` sends. Since the
+  // switch was ported (#641 D4) an unset variable DISABLES Qwen's reasoning
+  // whatever the effort; the switch's own forms are pinned in
+  // qwen-model-dialect.test.ts.
+  const originalPolicy = process.env.CLAUDISH_QWEN_THINKING;
+  beforeEach(() => {
+    process.env.CLAUDISH_QWEN_THINKING = "passthrough";
+  });
+  afterEach(() => {
+    if (originalPolicy === undefined) delete process.env.CLAUDISH_QWEN_THINKING;
+    else process.env.CLAUDISH_QWEN_THINKING = originalPolicy;
+  });
+
   test("none/minimal → enable_thinking false", () => {
     expect(qwenPrep("qwen3-max", { output_config: { effort: "none" } }).enable_thinking).toBe(
       false
@@ -569,6 +582,18 @@ describe("GLM thinking toggle (hybrid 4.5/4.6)", () => {
     expect(glmThinking("glm-4.6", { output_config: { effort: "none" } })).toEqual({
       type: "disabled",
     });
+  });
+
+  test("a client's explicit thinking:{type:'disabled'} reads as none, with an effort or without", () => {
+    // #641 D4: the effort no longer overrides the client's ask.
+    for (const request of [
+      { thinking: { type: "disabled" } },
+      { thinking: { type: "disabled" }, output_config: { effort: "high" } },
+    ]) {
+      expect(glmThinking("glm-4.6", request), JSON.stringify(request)).toEqual({
+        type: "disabled",
+      });
+    }
   });
 
   test("glm-4.5 family: minimal → disabled, high → enabled", () => {

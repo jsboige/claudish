@@ -728,8 +728,11 @@ export abstract class BaseAPIFormat implements APIFormat, ModelDialect {
   /**
    * Remove `output_config.effort` from a payload that expresses depth another
    * way, dropping the container when it is left empty.
+   *
+   * Protected since #641 D4: a dialect that takes over this wire for an
+   * operator policy (QwenModelDialect) needs the one implementation.
    */
-  private stripAnthropicEffortField(request: any): void {
+  protected stripAnthropicEffortField(request: any): void {
     if (!request?.output_config || typeof request.output_config !== "object") return;
     if (request.output_config.effort === undefined) return;
     delete request.output_config.effort;

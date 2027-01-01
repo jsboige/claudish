@@ -33,12 +33,22 @@ interface GeneratedPayload {
   thinking_budget?: number;
 }
 
+// These payloads are what `CLAUDISH_QWEN_THINKING=passthrough` sends. Since
+// the switch was ported (#641 D4) an unset variable DISABLES a Qwen model's
+// reasoning whatever the effort; the switch's own forms are pinned in
+// qwen-model-dialect.test.ts (local models) and in the operator tests
+// (providers/operator-thinking.test.ts, a Qwen model on a catalog connection).
+const originalQwenThinking = process.env.CLAUDISH_QWEN_THINKING;
+
 beforeEach(() => {
+  process.env.CLAUDISH_QWEN_THINKING = "passthrough";
   tempDir = mkdtempSync(join(tmpdir(), "claudish-catalog-payload-"));
   cachePath = join(tempDir, "all-models.json");
 });
 
 afterEach(() => {
+  if (originalQwenThinking === undefined) delete process.env.CLAUDISH_QWEN_THINKING;
+  else process.env.CLAUDISH_QWEN_THINKING = originalQwenThinking;
   rmSync(tempDir, { recursive: true, force: true });
   tempDir = "";
   cachePath = "";
