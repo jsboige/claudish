@@ -309,7 +309,12 @@ async function startListener(
   answerDelayMs: number,
   shape: Shape
 ): Promise<{ port: number; stop: () => void }> {
+  // `env` is spelled out, never inherited (scripts/spawn-env.test.ts): a child
+  // spawned with no `env` option is handed the ORIGINAL environment, the test
+  // preload's deletions undone. The listener needs nothing beyond what this
+  // process has.
   const proc = Bun.spawn(["bun", "run", LISTENER, String(BUDGET_S), String(answerDelayMs), shape], {
+    env: { ...process.env },
     stdin: "pipe",
     stdout: "pipe",
     stderr: "pipe",
