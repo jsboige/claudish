@@ -318,11 +318,12 @@ def harness_paths(root, n):
 # the function at a time, its pins run against it -- on Linux, and on Windows
 # with the modified source on disk.) The two survivors test `limit > 1` where
 # the function tests `limit > 0`: one on the step, one on the sample. They part
-# from the function only at
-# limit == 1, where the step is len(paths) and paths[::step] already holds one
-# path: a step of 1, cut to one path, and a sample left uncut read the same
-# request. Checked by exhaustion -- every path count from 0 to 200 against
-# every limit from -3 to 201 (82 410 pairs): no difference in the paths read.
+# from the function only at limit == 1, where the step is len(paths) and
+# paths[::step] already holds one path: a step of 1, cut to one path, and a
+# sample left uncut read the same request. Checked by exhaustion -- every path
+# count from 0 to 200 against every limit from -3 to 201 (41 205 pairs, each
+# read against both survivors: 82 410 comparisons): no difference in the paths
+# read.
 
 def test_build_harness_limit_zero_or_less_samples_every_path():
     with tempfile.TemporaryDirectory() as tmp:
