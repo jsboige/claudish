@@ -1426,11 +1426,11 @@ def test_size_unknown_counts_apart_the_lines_whose_input_was_never_measured():
     the failed attempts -- counted here too, it would be read twice."""
     def line(status, inp, cread=None, ccre=None):
         return {"status": status, "in": inp, "cache_read": cread, "cache_create": ccre}
-    rows = [line("client_cancel", None), line("client_cancel", None),
+    rows = [line("upstream_error", None),   # no usage frame: a failed attempt
+            line("client_cancel", None), line("client_cancel", None),
             line(None, None),                # no status at all
             line("ok", 0),                   # 0 is a figure: measured
-            line("ok", None, 0),             # one figure among three: measured
-            line("upstream_error", None)]    # no usage frame: a failed attempt
+            line("ok", None, 0)]             # one figure among three: measured
     got = lc.size_unknown_by_status(rows)
     check("size unknown: the unmeasured lines are counted, by status",
           got == {"client_cancel": 2, "(sans statut)": 1}, got)
