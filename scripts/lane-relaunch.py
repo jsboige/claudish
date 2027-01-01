@@ -47,9 +47,19 @@ died without a handover is refused too: that one is the user's call.
 It never answers a consent question in the user's place. Two are theirs, once
 each: trusting the folder, and accepting that a session nobody watches acts
 without asking (`claude --dangerously-skip-permissions`, typed once in a
-terminal of the machine). The tool prints the gesture and stops. The MCP
-servers a project declares in its own `.mcp.json` need such an approval as
-well: they are left out, and named.
+terminal of the machine). The tool prints the gesture and stops. Each MCP
+server of a project's own `.mcp.json` needs the user's answer as well. While
+one has none, the session starts with the machine's servers only, and the
+unanswered ones are named.
+
+THE SERVERS IT LOADS (measured 01/01/2027, client 2.1.358, one real launch)
+---------------------------------------------------------------------------
+Once every server of the project has the user's answer, the session loads what
+a window opened in that folder would load: the project's approved servers and
+the machine's. Each server is a process per session. `--without a,b` leaves
+some out of this one session, whichever file declares them; `deniedMcpServers`
+in the lane's `.claude/settings.local.json` does it for every session of the
+folder. Nothing is written in either case.
 
 STARTED IS NOT ARMED
 --------------------
@@ -89,7 +99,7 @@ OPENS_WITH_HANDOVER = re.compile(r"[\s*#]*(?:Claude Code @ [\w.:-]+[\s*]*[—–
 # NESTED and the extension's history hides it.
 INHERITED = re.compile(r"^(CLAUDE|ANTHROPIC_|VSCODE_|ELECTRON_|MCP_|AI_AGENT)", re.I)
 # Given to the one session started here, never written in a settings file.
-IN_PLACE = '{"worktree": {"bgIsolation": "none"}}'
+IN_PLACE = {"worktree": {"bgIsolation": "none"}}
 PROMPT = (
     "Relance de la lane {lane} par le siege du hub claudish, sur mandat du user du 30/12/2026 "
     "(« tu as relance une nouvelle session par derriere [...] que je puisse bien repasser tes nouvelles "
@@ -155,13 +165,16 @@ def background_sessions():
 
 
 def read_config(path):
-    """Two facts of ~/.claude.json, nothing else: it also holds credentials."""
+    """Two facts of ~/.claude.json, nothing else: it also holds credentials.
+    The trusted folders, each with the servers its `/mcp` panel switched off,
+    and the machine's servers."""
     try:
         data = json.loads(Path(path).read_text(encoding="utf-8"))
     except (OSError, ValueError) as exc:
         raise Refused("%s unreadable: %s" % (path, type(exc).__name__))
-    trusted = [folder for folder, entry in (data.get("projects") or {}).items()
-               if isinstance(entry, dict) and entry.get("hasTrustDialogAccepted")]
+    trusted = {folder: set(entry.get("disabledMcpServers") or [])
+               for folder, entry in (data.get("projects") or {}).items()
+               if isinstance(entry, dict) and entry.get("hasTrustDialogAccepted")}
     return trusted, sorted(data.get("mcpServers") or {})
 
 
@@ -171,6 +184,38 @@ def project_servers(workspace):
     except (OSError, ValueError):
         return []
     return sorted(data.get("mcpServers") or {})
+
+
+def local_settings(workspace):
+    """What this clone's settings.local.json says of the servers: (answered,
+    refused, denied). No file, no answer. An unreadable file stops the launch:
+    the client would start without the lane's choices and say nothing."""
+    path = Path(workspace) / ".claude" / "settings.local.json"
+    if not path.exists():
+        return set(), set(), set()
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        approved = set(project_servers(workspace) if data.get("enableAllProjectMcpServers") is True
+                       else data.get("enabledMcpjsonServers") or [])
+        refused = set(data.get("disabledMcpjsonServers") or [])
+        denied = {row["serverName"] for row in data.get("deniedMcpServers") or [] if "serverName" in row}
+    except (OSError, ValueError, AttributeError, TypeError) as exc:
+        raise Refused("%s unreadable: %s" % (path, type(exc).__name__))
+    return approved | refused, refused, denied
+
+
+def server_plan(workspace, servers, without, switched_off):
+    """(loaded, off, unanswered) of the session to start; `servers` are the
+    machine's. A name nobody declares is refused: denying it does nothing."""
+    answered, refused, denied = local_settings(workspace)
+    project = set(project_servers(workspace))
+    unknown = without - project - set(servers)
+    if unknown:
+        raise Refused("--without names no server of this lane: " + ", ".join(sorted(unknown)))
+    unanswered = project - answered
+    declared = set(servers) if unanswered else set(servers) | (project - refused)
+    off = (denied | without | switched_off) & (declared | project)
+    return sorted(declared - off), sorted(off), sorted(unanswered)
 
 
 def seat_report(workspace, hours):
@@ -266,9 +311,14 @@ def relaunch(args):
     reasons, old = judge(report["sessions"], handovers, live, now, args.quiet, args.hours)
     if folder is None:
         reasons.append("the folder is not trusted by the client: run `claude` in it once and accept")
-    left_out = [name for name in project_servers(args.workspace) if name not in servers]
-    if left_out:
-        print("not loaded (declared by the project, never approved for this client): " + ", ".join(left_out))
+    without = {name.strip() for name in args.without.split(",") if name.strip()}
+    loaded, off, unanswered = server_plan(args.workspace, servers, without, trusted.get(folder, set()))
+    print("MCP servers loaded: " + (", ".join(loaded) or "none"))
+    if off:
+        print("MCP servers left out on purpose: " + ", ".join(off))
+    if unanswered:
+        print("the user never answered for: %s. Until then no server of the project's own .mcp.json is loaded: "
+              "run `claude` in the folder once and answer" % ", ".join(unanswered))
     if reasons:
         print("REFUSED %s" % args.lane)
         for reason in reasons:
@@ -280,8 +330,12 @@ def relaunch(args):
         print("READY %s: session %s handed over at %s; --apply starts « %s »"
               % (args.lane, old[0][:8], old[1].strftime("%d/%m %H:%MZ"), name))
         return 0
-    command = ["--bg", "-n", name, "--permission-mode", "bypassPermissions", "--settings", IN_PLACE,
-               "--strict-mcp-config", "--mcp-config=%s" % config]
+    settings = dict(IN_PLACE)
+    if without:
+        settings["deniedMcpServers"] = [{"serverName": server} for server in sorted(without)]
+    command = ["--bg", "-n", name, "--permission-mode", "bypassPermissions", "--settings", json.dumps(settings)]
+    if unanswered:
+        command += ["--strict-mcp-config", "--mcp-config=%s" % config]
     if args.model:
         command += ["--model", args.model]
     code, out, err = run_client(command + [prompt], cwd=folder.replace("/", os.sep))
@@ -328,6 +382,7 @@ def main(argv=None):
     parser.add_argument("--lane", help="machine:workspace, used in the session's name")
     parser.add_argument("--workspace", help="the lane's clone")
     parser.add_argument("--model", help="the lane's model; default: the client's settings")
+    parser.add_argument("--without", default="", metavar="A,B", help="MCP servers this one session does not load")
     parser.add_argument("--hours", type=float, default=96.0, help="how far back a session is read")
     parser.add_argument("--quiet", type=float, default=5.0, help="minutes without a write before a relaunch")
     parser.add_argument("--apply", action="store_true", help="start the session (default: dry run)")

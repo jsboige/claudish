@@ -121,13 +121,18 @@ def test_the_environment_of_the_caller_is_dropped():
     assert kept == {"PATH": "p", "USERPROFILE": "u"}, kept
 
 
-def with_lane(root, sessions, client, trusted=True, argv=()):
-    """Run main() on a fake home; `client` answers instead of Claude Code."""
+def with_lane(root, sessions, client, trusted=True, argv=(), local=None, switched_off=()):
+    """Run main() on a fake home; `client` answers instead of Claude Code.
+    `local` is the text of the clone's settings.local.json."""
     clone = root / "clone"
-    clone.mkdir(exist_ok=True)
+    (clone / ".claude").mkdir(parents=True, exist_ok=True)
+    answers_file = clone / ".claude" / "settings.local.json"
+    answers_file.unlink(missing_ok=True)
+    if local is not None:
+        answers_file.write_text(local, encoding="utf-8")
     (clone / ".mcp.json").write_text('{"mcpServers": {"known": {}, "stranger": {}}}', encoding="utf-8")
     (root / ".claude.json").write_text(json.dumps({
-        "projects": {str(clone): {"hasTrustDialogAccepted": trusted}},
+        "projects": {str(clone): {"hasTrustDialogAccepted": trusted, "disabledMcpServers": list(switched_off)}},
         "mcpServers": {"known": {"env": {"K": "SECRET-VALUE"}}}}), encoding="utf-8")
     folder = root / ".claude/projects/lane"
     folder.mkdir(parents=True, exist_ok=True)
@@ -178,6 +183,86 @@ def test_apply_starts_one_named_session_in_the_trusted_folder(tmp_path):
     # Without it the first Write moves the transcript to a worktree's history.
     assert json.loads(args[args.index("--settings") + 1]) == {"worktree": {"bgIsolation": "none"}}
     assert "stranger" in out and "SECRET-VALUE" not in out
+
+
+def servers_of(out):
+    """The two printed lists: (loaded, left out)."""
+    def read(head):
+        line = next((row for row in out.splitlines() if row.startswith(head)), None)
+        return line and line[len(head):].split(", ")
+    return read("MCP servers loaded: "), read("MCP servers left out on purpose: ")
+
+
+def launch(root, *argv, **kw):
+    code, out, started, _clone = with_lane(root, [session()], answers(), argv=["--apply", *argv], **kw)
+    args = started[0][0] if started else None
+    return code, out, args, args and json.loads(args[args.index("--settings") + 1])
+
+
+def test_a_project_server_without_an_answer_keeps_the_machine_s_servers_only(tmp_path):
+    for local in (None, "{}", '{"enabledMcpjsonServers": ["known"]}'):
+        code, out, args, _settings = launch(tmp_path, local=local)
+        assert code == 0 and "--strict-mcp-config" in args, (local, out)
+        assert servers_of(out) == (["known"], None), (local, out)
+        assert "never answered for: " in out and "stranger" in out, (local, out)
+
+
+def test_once_all_are_answered_the_project_s_servers_load(tmp_path):
+    # The lane myia-po-2025:CoursIA lives on its notebook server: a strict list would drop it.
+    for local in ('{"enabledMcpjsonServers": ["known", "stranger"]}', '{"enableAllProjectMcpServers": true}'):
+        code, out, args, settings = launch(tmp_path, local=local)
+        assert code == 0 and not [a for a in args if "mcp-config" in a], (local, args)
+        assert servers_of(out) == (["known", "stranger"], None) and "never answered" not in out, (local, out)
+        assert "deniedMcpServers" not in settings, settings
+
+
+def test_a_server_the_user_refused_is_an_answer(tmp_path):
+    code, out, args, _settings = launch(
+        tmp_path, local='{"enabledMcpjsonServers": ["known"], "disabledMcpjsonServers": ["stranger"]}')
+    assert code == 0 and "--strict-mcp-config" not in args and "never answered" not in out, out
+    assert servers_of(out) == (["known"], None), out
+
+
+def test_a_refused_server_the_machine_also_declares_stays_connected(tmp_path):
+    # The client's own rule, measured 01/01: `disabledMcpjsonServers` drops the .mcp.json
+    # copy only; the machine's copy of the same name stays connected.
+    local = '{"enabledMcpjsonServers": ["stranger"], "disabledMcpjsonServers": ["known"]}'
+    code, out, _args, _settings = launch(tmp_path, local=local)
+    assert code == 0 and servers_of(out) == (["known", "stranger"], None), out
+
+
+def test_only_a_true_answer_accepts_every_server(tmp_path):
+    # The client reads a boolean there: the text "false" accepts nothing.
+    code, out, _args, _settings = launch(tmp_path, local='{"enableAllProjectMcpServers": "false"}')
+    assert code == 0 and servers_of(out)[0] == ["known"], out
+
+
+def test_the_lane_s_own_choices_are_read_and_not_repeated(tmp_path):
+    both = '"enabledMcpjsonServers": ["known", "stranger"]'
+    code, out, _args, settings = launch(tmp_path, local='{%s, "deniedMcpServers": [{"serverName": "known"}, '
+                                                        '{"serverUrl": "https://x/*"}]}' % both)
+    assert code == 0 and servers_of(out) == (["stranger"], ["known"]), out
+    assert "deniedMcpServers" not in settings, settings
+    code, out, _args, _settings = launch(tmp_path, local="{%s}" % both, switched_off=["stranger", "gone"])
+    assert code == 0 and servers_of(out) == (["known"], ["stranger"]), out
+
+
+def test_without_leaves_servers_out_of_this_session_only(tmp_path):
+    local = '{"enabledMcpjsonServers": ["known", "stranger"]}'
+    code, out, _args, settings = launch(tmp_path, "--without", "stranger, known", local=local)
+    assert code == 0 and servers_of(out) == (["none"], ["known", "stranger"]), out
+    assert settings == {"worktree": {"bgIsolation": "none"},
+                        "deniedMcpServers": [{"serverName": "known"}, {"serverName": "stranger"}]}, settings
+    _code, _out, _args, settings = launch(tmp_path, local=local)
+    assert "deniedMcpServers" not in settings, settings
+
+
+def test_a_choice_that_cannot_be_read_starts_nothing(tmp_path):
+    code, out, args, _settings = launch(tmp_path, "--without", "strangr")
+    assert code == 2 and "strangr" in out and args is None, out
+    for local in ("{not json", "[]", '{"deniedMcpServers": [1]}'):
+        code, out, args, _settings = launch(tmp_path, local=local)
+        assert code == 2 and "settings.local.json unreadable" in out and args is None, (local, out)
 
 
 def test_apply_on_a_refused_lane_starts_nothing(tmp_path):
