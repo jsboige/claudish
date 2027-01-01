@@ -22,6 +22,7 @@ import { firstEventExpiryMs } from "../first-event-watchdog.js";
 import { createResponseCapture } from "../response-capture.js";
 import type { UsageCacheDetail } from "../token-tracker.js";
 import { ttftMarkerLine } from "../traffic-markers.js";
+import { passthroughFrame, reconcileFrame } from "./frame-coherence.js";
 import { messageStartUsage } from "./message-start-usage.js";
 import {
   POLICY_RETRY_BACKOFF_MS,
@@ -31,6 +32,22 @@ import {
 } from "./policy-refusal.js";
 import { sseDataPayload } from "./sse-line.js";
 import { type UpstreamReaderSlot, cancelEndsUpstreamWork } from "./upstream-cancel.js";
+
+/**
+ * Kill switch for the frame-coherence repair (#772), re-read per stream (the
+ * caller resolves it once per request). The repair rewrites client-visible
+ * frames on the hottest path of every anthropic-wire lane, so it must be
+ * removable without a deploy — `=0` relays every frame exactly as the upstream
+ * sent it. Absent/empty = enabled.
+ *
+ * Ported to this base with the repair itself (#641): the module was here, but
+ * nothing called it — the parser wrote the upstream's `event:` line verbatim
+ * (flushPendingEvent), so an incoherent pair reached the client as it did
+ * before #772.
+ */
+function frameCoherenceEnabled(): boolean {
+  return process.env.CLAUDISH_FRAME_COHERENCE !== "0";
+}
 
 /**
  * Backoff ladder for the pre-visible transparent re-forward (#170).
@@ -170,6 +187,9 @@ export function createAnthropicPassthroughStream(
    * `event:` lines and the stray blank separators of dropped frames.
    */
   let pendingEventLine: string | null = null;
+  // #772 — the repair's kill switch, resolved ONCE per stream (= per request):
+  // `CLAUDISH_FRAME_COHERENCE=0` relays every frame untouched.
+  const coherenceEnabled = frameCoherenceEnabled();
 
   // ── terminal-event bookkeeping ────────────────────────────────────────────
   // Scoped here rather than inside start()'s try block, because the catch has to
@@ -264,11 +284,33 @@ export function createAnthropicPassthroughStream(
     pendingEventLine = null;
   };
 
-  /** Enqueue a parsed data line, preceded by its held `event:` line. */
+  /**
+   * Enqueue a parsed data line, preceded by its held `event:` line.
+   *
+   * Frame coherence (#772): the held `event:` line and the frame's JSON `type`
+   * are reconciled BEFORE either is forwarded. The Anthropic client SDK reads a
+   * frame as a PAIR and dies — or silently loses the answer — when the two
+   * disagree; the proxy is the last hop before the client, so an incoherent
+   * pair it relays is a dead turn. A frame that is already coherent is
+   * forwarded byte-for-byte, and `CLAUDISH_FRAME_COHERENCE=0` relays every
+   * frame exactly as the upstream sent it (the kill switch, resolved per
+   * stream).
+   */
   const enqueueData = (controller: any, data: any, line: string): void => {
     if (isClosed) return;
+    const frame = coherenceEnabled
+      ? reconcileFrame(pendingEventLine, line)
+      : passthroughFrame(pendingEventLine, line);
+    if (frame.changed) {
+      log(
+        `[AnthropicSSE] Frame coherence repair (${frame.reason}): event="${frame.eventName ?? "-"}" json_type="${frame.jsonType ?? "-"}" (model=${opts.modelName})`
+      );
+    }
+    // The repaired/synthesized event line takes the held slot; the flush below
+    // emits it BEFORE the data line, in order, as before.
+    pendingEventLine = frame.eventLine;
     flushPendingEvent(controller);
-    controller.enqueue(encoder.encode(`${line}\n`));
+    controller.enqueue(encoder.encode(`${frame.dataLine}\n`));
     forwardedAnyData = true;
     // #1098 — only `ping` is forwarded-but-not-content. An absent type (an
     // unparseable pass-through, a synthetic line) stays "content" — the
