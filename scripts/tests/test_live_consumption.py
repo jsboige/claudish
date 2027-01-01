@@ -1479,6 +1479,49 @@ def test_the_ledger_counts_a_request_only_on_a_line_that_states_both_halves():
                   (stats.get("ledger_rows"), len(rows)))
 
 
+def test_an_empty_cwd_is_not_a_workspace():
+    """A ledger line whose `cwd_tail` is EMPTY states no workspace: the line
+    falls through to the session lookup, and to the `?` bucket when the
+    session resolves nothing. It is never attributed to an empty workspace:
+    the bucket a lane is counted in must not depend on an empty string.
+
+    Three rows in one window: the first row's session names a capture that
+    states a workspace (the line lands in THAT workspace), the second row
+    states no session at all (the line lands in `?`, and is counted as
+    unresolved), the third states a real `cwd_tail` (the control, unchanged).
+    """
+    with tempfile.TemporaryDirectory() as d:
+        write_capture(d, 1, 8, "2026-10-04T21-10-00-000Z", "12345678abcd",
+                      "D:\\dev\\Coursia")
+        write_ledger(d, [
+            # coverage line: the ledger's first, before the window
+            ledger_row("2026-10-04T20:50:00.000Z", cwd_tail="coursia",
+                       session8="ffffffff", inp=1, out=1),
+            # an EMPTY cwd_tail, resolved by the capture of its session
+            ledger_row("2026-10-04T21:10:00.000Z", cwd_tail="",
+                       session8="12345678", inp=20, out=9, req_n=8),
+            # an EMPTY cwd_tail and no session: nothing resolves it
+            ledger_row("2026-10-04T21:12:00.000Z", cwd_tail="",
+                       session8=None, inp=5, out=2, req_n=9),
+            # the control: a stated workspace
+            ledger_row("2026-10-04T21:14:00.000Z", cwd_tail="vllm",
+                       session8="abcdefab", inp=3, out=1, req_n=10),
+        ])
+        rows, _, stats = lc.collect(d, hours=WINDOW_HOURS, now=NOW)
+        per = lc.rollup(rows)
+        check("empty cwd: the line whose session resolves lands in THAT workspace",
+              per.get("myia-po-2025:coursia:12345678", {}).get("n") == 1
+              and "myia-po-2025::12345678" not in per, sorted(per))
+        check("empty cwd: the line that resolves nothing lands in `?`",
+              per.get("myia-po-2025:?:unattributed", {}).get("n") == 1
+              and "myia-po-2025::unattributed" not in per, sorted(per))
+        check("empty cwd: the unresolved line is counted apart",
+              stats.get("workspace_unresolved") == 1,
+              stats.get("workspace_unresolved"))
+        check("empty cwd: the control -- a stated workspace is unchanged",
+              per.get("myia-po-2025:vllm:abcdefab", {}).get("n") == 1, sorted(per))
+
+
 if __name__ == "__main__":
     _TESTS = (test_usage_is_one_coherent_block, test_user_id_session_only,
               test_billing_three_states, test_pick_request_prefers_the_preceding_one,
@@ -1511,7 +1554,8 @@ if __name__ == "__main__":
               test_parse_ledger_line_reads_nothing_from_what_is_not_a_dated_object,
               test_session_of_raw_reads_the_session_a_capture_states,
               test_size_unknown_counts_apart_the_lines_whose_input_was_never_measured,
-              test_the_ledger_counts_a_request_only_on_a_line_that_states_both_halves)
+              test_the_ledger_counts_a_request_only_on_a_line_that_states_both_halves,
+              test_an_empty_cwd_is_not_a_workspace)
     for fn in _TESTS:
         print(f"== {fn.__name__}")
         fn()
