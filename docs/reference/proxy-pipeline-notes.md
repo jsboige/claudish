@@ -267,7 +267,7 @@ main-thread requests **1.45 before, 1.44 after**; cache-read share of the GLM an
 95.0 %; turns ended without a tool call 1.6 % then 2.3 % (8 and 18 events: too few to call it a
 change). Each step read in the log kept for 26/12 removed 0.5 % to about 9 % of its request. Not
 measured: Qwen, any other session, a larger share. The code stays, off by default; a new trial needs
-a reasoning share well above the 14–22 % below which this one showed nothing.
+a reasoning share well above the 14–22 % measured in #1877.
 
 **Before switching it on** (#1877's own condition, carried by #1955): the hub's env is fixed at
 create (#310), so arming is a drained recreate announced on `global` first. Then one non-student
