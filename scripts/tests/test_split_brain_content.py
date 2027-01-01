@@ -405,6 +405,32 @@ def test_build_harness_threshold_is_a_share_of_the_requests_read():
               got == ({segs[0]}, 4), "got %r" % (got,))
 
 
+def test_block_hash_reads_the_block_not_a_prefix_of_it():
+    # `test_cache_control_not_hashed` asks the hash one thing: the same block
+    # with and without cache_control. It cannot see what the hash COVERS. A
+    # hash of the first thirty characters answers it just as well, and most
+    # tool results open with the same thirty. Two long tool results that
+    # differ only at their end are two turns: hashed alike, a chain would read
+    # each as the one before it. The text is hashed as it stands, accents
+    # included -- two blocks that differ by an accent are two blocks.
+    a = {"type": "tool_result", "tool_use_id": "t1", "content": "x" * 80}
+    b = dict(a, content="x" * 79 + "y")
+    check("hash: positive control -- the blocks differ only past their thirtieth character",
+          str(a)[:30] == str(b)[:30] and a != b)
+    check("hash: two blocks that differ past the thirtieth character hash apart",
+          sbc._block_hash(a) != sbc._block_hash(b),
+          "%s / %s" % (sbc._block_hash(a), sbc._block_hash(b)))
+    u = {"type": "text", "text": "é"}
+    v = {"type": "text", "text": "è"}
+    check("hash: two blocks that differ by an accent hash apart",
+          sbc._block_hash(u) != sbc._block_hash(v),
+          "%s / %s" % (sbc._block_hash(u), sbc._block_hash(v)))
+    h = sbc._block_hash(a)
+    check("hash: a block read again keeps its hash", sbc._block_hash(dict(a)) == h, h)
+    check("hash: ten lowercase hexadecimal characters",
+          len(h) == 10 and all(c in "0123456789abcdef" for c in h), h)
+
+
 if __name__ == "__main__":
     for fn in [test_chain_append_only, test_chain_disjoint_opens_second,
                test_chain_min_core_floor, test_concurrent_overlap_vs_sequential,
@@ -418,7 +444,8 @@ if __name__ == "__main__":
                test_build_harness_limit_caps_the_paths_read_spread_over_the_list,
                test_build_harness_skips_what_cannot_be_read_and_goes_on,
                test_build_harness_threshold_bounds_the_share_of_requests_carrying_a_segment,
-               test_build_harness_threshold_is_a_share_of_the_requests_read]:
+               test_build_harness_threshold_is_a_share_of_the_requests_read,
+               test_block_hash_reads_the_block_not_a_prefix_of_it]:
         print("## %s" % fn.__name__)
         fn()
     print()
