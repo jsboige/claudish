@@ -3574,6 +3574,27 @@ describe("#619 — dwell pin yields to a recovered EARLIER cascade step", () => 
     expect(resolveFailoverTargetForSession("sonnet", "sess-A").stepIndex).toBe(0);
   });
 
+  it("a recovery stamped at the pin's own instant is not news (#625 — the guard reads `<=`, not `<`)", () => {
+    // #625's boundary: the stamp must POST-DATE the pin, and the guard reads
+    // `stamp <= pinnedAt` — a stamp that lands in the pin's OWN millisecond is
+    // not newer than the pin. A `<` read would treat it as fresh evidence and
+    // un-pin the session on the very instant the pin was born.
+    expect(armFailover("sonnet", "wall")).toBe(true);
+    markStepFailed("sonnet", 0, "bench"); // count=1, bench 10 min — a record to recover from
+    clock += 10 * 60 * 1000 + 1; // the bench elapsed: step 0 is probeable again
+    expect(armFailover("sonnet", "still walled")).toBe(true); // the arm's TTL lapsed with the bench
+    resetStepSuccess("sonnet", 0); // the recovery lands HERE — the same millisecond as the pin below
+    // This request skips step 0 (#431), so the walk lands on step 1 and the pin
+    // is born in that same millisecond — the stamp's own instant.
+    expect(
+      resolveFailoverTargetForSession("sonnet", "sess-EQ", undefined, new Set([0])).stepIndex
+    ).toBe(1);
+    const pinnedAt = getSessionDwellPinForTests("sonnet", "sess-EQ")?.pinnedAt;
+    expect(pinnedAt).toBe(clock); // the pin's instant IS the stamp's instant
+    clock += 3 * 60 * 1000; // past the 2-min grace — the stamp is old enough to count, if it were newer
+    expect(resolveFailoverTargetForSession("sonnet", "sess-EQ").stepIndex).toBe(1); // held: not newer than the pin
+  });
+
   it("a step that recovered and was MARKED again does not un-pin anyone — the mark voids the stamp", () => {
     rebindPastBenchedStep0("sess-A");
     clock += 3 * 60 * 1000; // 3 min — past the grace
@@ -3594,27 +3615,25 @@ describe("#619 — dwell pin yields to a recovered EARLIER cascade step", () => 
     // mark-side voiding cannot cover it, so the yield's own stepTtlBinds read
     // is what holds. Against the "yield ignoring stepTtlBinds" mutation this
     // test emits the forbidden yield line.
+    // The recovery is stamped AFTER the pin (#625): `recoveredStepForPin`
+    // reads `stamp <= pinnedAt` before the TTL, so a stamp that shares the
+    // pin's millisecond returns before the line this test is about, and the
+    // body stays green with that TTL read gone (measured 01/01 on this
+    // module, which is `main`'s here).
     markStepFailed("sonnet", 0, "bench"); // record — the success below is a *recovery*
-    resetStepSuccess("sonnet", 0); // → stamp live from t0
-    getFailoverRule("sonnet")!.steps[0].resetAt = new Date(clock + 60 * 60 * 1000); // operator closes step 0 for 1 h
     expect(armFailover("sonnet", "wall")).toBe(true);
-    expect(resolveFailoverTargetForSession("sonnet", "sess-A").stepIndex).toBe(1); // walk skips the CLOSED step → pin at 1
-    const writes: string[] = [];
-    const realWrite = process.stderr.write.bind(process.stderr) as (c: string) => boolean;
-    (process.stderr as unknown as { write: (c: unknown) => boolean }).write = (chunk: unknown) => {
-      const s = String(chunk);
-      writes.push(s);
-      return realWrite(s);
-    };
-    try {
+    expect(resolveFailoverTargetForSession("sonnet", "sess-A").stepIndex).toBe(1); // walk skips the BENCHED step → pin at 1
+    clock += 60_000;
+    resetStepSuccess("sonnet", 0); // → stamp live, one minute after the pin
+    getFailoverRule("sonnet")!.steps[0].resetAt = new Date(clock + 60 * 60 * 1000); // operator closes step 0 for 1 h
+    expect(resolveFailoverTargetForSession("sonnet", "fresh-probe").stepIndex).toBe(1); // walk skips the CLOSED step
+    const writes = captureStderr(() => {
       clock += 3 * 60 * 1000; // stamp 3 min old — past the grace, but the step is CLOSED
       expect(resolveFailoverTargetForSession("sonnet", "sess-A").stepIndex).toBe(1);
       clock += 3 * 60 * 1000;
       expect(resolveFailoverTargetForSession("sonnet", "sess-A").stepIndex).toBe(1);
-    } finally {
-      (process.stderr as unknown as { write: typeof realWrite }).write = realWrite;
-    }
-    expect(writes.filter((w) => w.includes("DWELL sonnet") && w.includes("yielded — step 0")).length).toBe(0);
+    });
+    expect(writes.filter((w) => w.includes("DWELL sonnet") && w.includes("yielded")).length).toBe(0);
   });
 
   it("nominal recovery still outranks a recovered earlier step (#294 unchanged)", () => {
@@ -3640,8 +3659,20 @@ describe("#619 — dwell pin yields to a recovered EARLIER cascade step", () => 
     clock += 3 * 60 * 1000 + 1_000; // nominal grace elapsed
     resetStepSuccess("sonnet", 0); // NOW step 0 serves too — record cleared, stamp fresh but instantly aged below
     clock += 3 * 60 * 1000 + 2_000; // step stamp (3 min) and nominal stamp (6 min) both past the grace
-    const r = resolveFailoverTargetForSession("sonnet", "sess-A");
-    expect(r.stepIndex).toBe(-1); // the nominal, never a cascade step
+    let stepIndex = -99;
+    const writes = captureStderr(() => {
+      stepIndex = resolveFailoverTargetForSession("sonnet", "sess-A").stepIndex;
+    });
+    expect(stepIndex).toBe(-1); // the nominal, never a cascade step
+    // The wall's TTL has elapsed by then, so the walk lands on the nominal
+    // after EITHER yield: the index alone cannot tell which plane un-pinned
+    // the session, and a body that asserts only the index stays green under a
+    // reordering (measured 01/01 on this module, which is `main`'s here). The
+    // LINE can — the nominal plane says "nominal recovered", the step plane
+    // says "step 0 … recovered".
+    const yields = writes.filter((w) => w.includes("DWELL sonnet") && w.includes("yielded"));
+    expect(yields.length).toBe(1);
+    expect(yields[0]).toContain("yielded — nominal recovered");
   });
 
   it("a recovered step THIS request skipped (#431) is not a yield target", () => {
@@ -3650,8 +3681,16 @@ describe("#619 — dwell pin yields to a recovered EARLIER cascade step", () => 
     // Step 0 recovered, but THIS conversation's request already skipped it
     // (context overflow): yielding would re-resolve straight back to step 1
     // — pure churn. The pin holds.
+    const pinnedAt = getSessionDwellPinForTests("sonnet", "sess-A")?.pinnedAt;
+    expect(pinnedAt).toBeDefined(); // the session is pinned before the resolve
     const r = resolveFailoverTargetForSession("sonnet", "sess-A", undefined, new Set([0]));
     expect(r.stepIndex).toBe(1);
+    // The index cannot tell "held" from "yielded, then re-pinned at the same
+    // step": the walk re-applies the skip, so a yield to step 0 lands back on
+    // step 1 and the index reads 1 either way (measured 01/01 on this module,
+    // which is `main`'s here). The pin's INSTANT can — a yield deletes the pin
+    // and the re-resolve re-pins it at `now`, so the instant moves.
+    expect(getSessionDwellPinForTests("sonnet", "sess-A")?.pinnedAt).toBe(pinnedAt);
   });
 
   // ── #1826 — a disarm-probe gap erases the evidence ──────────────────────────
