@@ -452,9 +452,10 @@ services:
       # and surfaces the provider's own 400 instead of a labeled local refusal).
       # Empty = census ON. Read-per-request.
       - CLAUDISH_CONTEXT_ADMISSION=${CLAUDISH_CONTEXT_ADMISSION:-}
-      # #772 — frame-coherence kill switch: NOT PORTED to v15 (the repair itself
-      # is not wired on this base — handlers/shared/stream-parsers/frame-coherence.ts
-      # has no call site yet), so the knob is not declared here.
+      # #772 — frame-coherence kill switch: "0" relays every SSE frame exactly as
+      # the upstream sent it (no event/type repair). Empty = repair ON. Read once
+      # per stream, i.e. per request. Ported to v15 with the repair itself (#641).
+      - CLAUDISH_FRAME_COHERENCE=${CLAUDISH_FRAME_COHERENCE:-}
       # #886 — Codex session-affinity kill switch: "0" restores the pre-#886
       # wire on the cx@ lane (a fresh x-session-id per request, no session-id
       # header, no prompt_cache_key). Empty = affinity ON. Read per request.

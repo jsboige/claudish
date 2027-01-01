@@ -90,6 +90,9 @@ import { collectRoutedBareNames, createProxyAuthMiddleware } from "./fork/middle
 // WeakMap, fed in Bun.serve's fetch wrapper below.
 import { logRequest } from "./fork/middleware/request-logger.js";
 import { createHostnameConfig } from "./fork/server/hostname-binding.js";
+// #641 (v15 port) — the idle budget the listener is given. The value and
+// the floor it must clear live in fork/server/idle-timeout.ts.
+import { SERVER_IDLE_TIMEOUT_S } from "./fork/server/idle-timeout.js";
 import {
   HOPS_HEADER,
   type RelayState,
@@ -6447,7 +6450,9 @@ export async function createProxyServer(
     // keeps the loopback default.
     hostname: options.hostname ?? "127.0.0.1",
     // Streamed provider responses can outlive the default idle timeout.
-    idleTimeout: 255,
+    // #641 (v15 port) — the budget is named and pinned (idle-timeout.ts):
+    // it must outlive the front's own 110 s idle window.
+    idleTimeout: SERVER_IDLE_TIMEOUT_S,
   });
 
   // Bun types `port` as optional (a unix-socket server has none); for a TCP
