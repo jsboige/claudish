@@ -31,14 +31,22 @@
  * The issue's own bench puts it at 11.6 s on 1.4.5 and 12.0 s on 1.4.0 and
  * 1.3.14. `main` serves through a Node HTTP server and has no such limit.
  *
- * So the two inference routes have the budget lifted for the duration of the
- * request (`serveWithIdleLift`), and put back once the answer is over. The
- * second half is not optional: the `0` outlives the request on the connection
- * (the issue's bench on 1.4.5: same connection, answer at 30.0 s, still open
- * 30 s later with a budget of 10 s), so a connection left at `0` is never
- * closed by the server — only by the client or by the front. With both, a
- * connection is closed 255.8 s after its last answer at this budget (bun
- * 1.4.5; 256.2 s on 1.3.13): above the front's 110 s, so no race with it.
+ * So the two inference routes have the budget lifted while their STREAM is on
+ * the wire (`serveWithIdleLift`), and put back once the answer is over. The
+ * lift starts only once the handler has returned a stream, never before: the
+ * third line of the table must stay a cut. A request body that never
+ * completes is bounded by the budget, as on `main` (300 s there, a `408`:
+ * the review of PR #2177, 01/01). Lifted before the handler runs, the budget
+ * was off during the upload too, and a body that never completed was never
+ * closed — that review measured it still open at 45 s with a 10 s budget. Its
+ * request stayed in `pendingRequests`, so a drain never saw a true zero.
+ *
+ * The second half is not optional: the `0` outlives the request on the
+ * connection (the issue's bench on 1.4.5: same connection, answer at 30.0 s,
+ * still open 30 s later with a budget of 10 s), so a connection left at `0`
+ * is never closed by the server — only by the client or by the front. With
+ * both, a connection is closed 255.8 s after its last answer at this budget
+ * (bun 1.4.5; 256.2 s on 1.3.13): above the front's 110 s, so no race with it.
  */
 
 /** The front's idle window (110 s) plus the margin a probe needs to win. */
@@ -160,10 +168,19 @@ function restoreWhenDone(response: Response, restore: () => void): Response {
  *
  * `serve` is called exactly once, in every case. A request that is not
  * lifted is returned untouched — the same promise `serve` returned, so the
- * serving path of every other route is the one it had. A lifted request has
- * its connection's budget set to `0` BEFORE `serve` runs (Bun calls `fetch`
- * as soon as the headers are in, so a body still uploading is covered too),
- * and gets `budgetS` back when its answer is over.
+ * serving path of every other route is the one it had.
+ *
+ * The lift starts when `serve` has answered with a body, and not before. Bun
+ * calls `fetch` as soon as the headers are in, so lifting there would also
+ * cover the upload: a request body that never completes would keep its
+ * connection for ever. While the body travels the budget stays on, and the
+ * server closes the request at it — a bound a drain can count on
+ * (`pendingRequests` returns to zero). A complete request is not at risk
+ * while the handler works: the runtime does not cut a response that has not
+ * started. So only a stream is lifted, and only once it is the handler's
+ * answer; it gets `budgetS` back when that answer is over. A handler that
+ * throws, and an answer without a body, touch no budget at all: there is
+ * nothing of theirs to restore.
  */
 export function serveWithIdleLift(
   req: Request,
@@ -172,20 +189,11 @@ export function serveWithIdleLift(
   serve: () => Response | Promise<Response>
 ): Response | Promise<Response> {
   if (!isIdleLiftedRequest(req)) return serve();
-  const restore = () => setIdleBudget(server, req, budgetS);
-  setIdleBudget(server, req, 0);
   return Promise.resolve()
     .then(serve)
-    .then(
-      (response) => {
-        if (response instanceof Response && response.body)
-          return restoreWhenDone(response, restore);
-        restore();
-        return response;
-      },
-      (error) => {
-        restore();
-        throw error;
-      }
-    );
+    .then((response) => {
+      if (!(response instanceof Response) || !response.body) return response;
+      setIdleBudget(server, req, 0);
+      return restoreWhenDone(response, () => setIdleBudget(server, req, budgetS));
+    });
 }

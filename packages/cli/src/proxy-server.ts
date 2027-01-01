@@ -6447,9 +6447,11 @@ export async function createProxyServer(
       // stream that sends no byte for the budget is cut at the socket, before
       // any of our own deadlines (first useful event 300 s, relay header
       // 360 s, buffered forward 900 s — #1209) can produce the labelled turn.
-      // The two inference routes get the budget lifted for the request and
-      // put back once the answer is over (the measurements are in
-      // idle-timeout.ts). Every other route is returned as it was: the same
+      // The two inference routes get the budget lifted once their answer is on
+      // the wire, and put back once that answer is over (the measurements are
+      // in idle-timeout.ts). Not before: a request body still uploading keeps
+      // the budget, so one that never completes is closed by the server — a
+      // drain counts on it. Every other route is returned as it was: the same
       // promise, no wrapper.
       return serveWithIdleLift(req, srv, SERVER_IDLE_TIMEOUT_S, () => app.fetch(req, srv));
     },

@@ -29,10 +29,14 @@
  *     body).
  *   - `body` — the handler waits for the request body, which the client sends
  *     late: CUT at 12.0 s. The receive side, cut before the answer exists.
+ *     This line is the same WITH the lift, on purpose: the lift starts only
+ *     once the handler has returned a stream, so an upload stays bounded by
+ *     the budget and a drain can count on `pendingRequests` reaching zero.
  *
  * The listener serves them ALL, through the production wrapper
  * `serveWithIdleLift` — the same call the proxy's `fetch(req, srv)` makes —
- * with the budget the test chose instead of the 255 s one.
+ * with the budget the test chose instead of the 255 s one. So the first three
+ * shapes are answered past the budget, and the last is still cut at it.
  *
  *   bun run idle-timeout-listener.ts <budgetSeconds> <answerDelayMs> <shape>
  *   shape: buffered | stream | latefirst | body
@@ -68,7 +72,10 @@ const server = Bun.serve({
         });
       }
       if (shape === "body") {
-        // The answer cannot be produced before the request body is in.
+        // The answer cannot be produced before the request body is in. The
+        // handler is still working here, so no budget has been lifted: a body
+        // that completes inside the budget is answered, one that does not is
+        // closed by the server.
         const body = await req.text();
         await Bun.sleep(answerDelayMs);
         return new Response(JSON.stringify({ type: "message", ok: true, body }), {

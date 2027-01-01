@@ -8,9 +8,9 @@
  *      body), and the server actually reads the constant: a constant nobody
  *      passes is not a budget.
  *   2. THE LIFT, ON A FAKE SERVER (#2170) — the budget is taken off a request
- *      on an inference route BEFORE it is served, and put back exactly once
- *      its answer is over, on every way an answer can end. Every other route
- *      gets the promise it always got.
+ *      on an inference route once its handler has ANSWERED with a body, never
+ *      before, and put back exactly once that answer is over, on every way an
+ *      answer can end. Every other route gets the promise it always got.
  *   3. THE LIFT, ON THE REAL RUNTIME — `Bun.serve` in a child process
  *      (`test-support/idle-timeout-listener.ts`), a raw socket as the client.
  *
@@ -31,7 +31,14 @@
  *   the body of the     anything                        CUT at 12.0 s — the receive
  *   request never arrives                               side, before any answer
  *
- * With the lift, every line of that table is delivered.
+ * With the lift, the first three lines are delivered. The last one STAYS a
+ * cut, on purpose: the lift starts only once the handler has returned its
+ * answer, so the budget still bounds an upload. Bun calls `fetch` as soon as
+ * the headers are in; lifted there, the budget would be off while the body
+ * travels too, and a body that never completed would never be closed — the
+ * review of PR #2177 measured one still open at 45 s with this budget. Its
+ * request then stays in `pendingRequests`, and a drain waits for a true zero.
+ * `main` bounds the same upload at 300 s (a `408`); this branch at the budget.
  *
  *   lift without the restore, then idle                 NEVER closed by the server
  *   lift and restore, then idle                         closed 9.4 s to 12 s after
@@ -41,8 +48,10 @@
  *                                                       256.2 s (1.3.13), against
  *                                                       the front's 110 s
  *
- * The three cuts are the defect, and each has a pin below that is RED without
- * the lift. The delivered line is issue #2170's own acceptance shape — the
+ * The first two cuts are the defect, and each has a pin below that is RED
+ * without the lift. The third is the bound a drain counts on, and its pin is
+ * RED with a lift that starts before the handler runs (the first head of PR
+ * #2177). The delivered line is issue #2170's own acceptance shape — the
  * path a `stream:false` answer takes — and it is kept as a CHARACTERISATION:
  * green with and without the lift, because the runtime does not cut a
  * response that has not started.
@@ -127,15 +136,34 @@ describe("#2170 which requests get the lift", () => {
 });
 
 describe("#2170 the lift, on a recording server", () => {
-  test("the budget is taken off BEFORE the request is served, and put back when the answer is over", async () => {
+  test("the budget is taken off only once the handler has answered with a body, and put back when the answer is over", async () => {
     const { server, marks } = recordingServer();
     const response = await serveWithIdleLift(post("/v1/messages"), server, 255, () => {
       marks.push("served");
       return new Response("done");
     });
-    expect(marks).toEqual(["timeout(0)", "served"]);
+    // Nothing before the handler answers: while a request body travels the
+    // budget stays on, or an upload that never completes is never closed.
+    expect(marks).toEqual(["served", "timeout(0)"]);
     expect(await response.text()).toBe("done");
-    expect(marks).toEqual(["timeout(0)", "served", "timeout(255)"]);
+    expect(marks).toEqual(["served", "timeout(0)", "timeout(255)"]);
+  });
+
+  test("while the handler is still working — a request body still uploading — no budget is touched", async () => {
+    const { server, budgets, mark } = recordingServer();
+    let release: () => void = () => undefined;
+    const pending = serveWithIdleLift(post("/v1/messages"), server, 255, () => {
+      mark("served");
+      return new Promise<Response>((resolve) => {
+        release = () => resolve(new Response("done"));
+      });
+    });
+    // Past the microtask that calls the handler; its answer is still awaited.
+    await new Promise<void>((resolve) => setTimeout(resolve, 20));
+    expect(budgets).toEqual([]);
+    release();
+    expect(await (await pending).text()).toBe("done");
+    expect(budgets).toEqual([0, 255]);
   });
 
   test("a request that is not lifted gets the very promise it always got, and no budget is touched", async () => {
@@ -249,21 +277,23 @@ describe("#2170 the lift, on a recording server", () => {
     expect(budgets).toEqual([0, 255]);
   });
 
-  test("a handler that throws gets the budget back, and its error is not swallowed", async () => {
+  test("a handler that throws touches no budget, and its error is not swallowed", async () => {
     const { server, budgets } = recordingServer();
     await expect(
       serveWithIdleLift(post("/v1/messages"), server, 255, () => {
         throw new Error("the handler failed");
       })
     ).rejects.toThrow("the handler failed");
-    expect(budgets).toEqual([0, 255]);
+    // Nothing was lifted, so there is nothing to put back — and no `0` left on
+    // the connection, which the server would then never close.
+    expect(budgets).toEqual([]);
   });
 
-  test("an answer without a body is returned as the same object", async () => {
+  test("an answer without a body is returned as the same object, and no budget is touched", async () => {
     const { server, budgets } = recordingServer();
     const noBody = new Response(null, { status: 204 });
     expect(await serveWithIdleLift(post("/v1/messages"), server, 255, () => noBody)).toBe(noBody);
-    expect(budgets).toEqual([0, 255]);
+    expect(budgets).toEqual([]);
   });
 
   test("a server whose timeout() throws never turns a served request into an error", async () => {
@@ -291,11 +321,17 @@ describe("#2170 the lift, on a recording server", () => {
 // ---------------------------------------------------------------------------
 // The real runtime. With a budget of 10 s the cut lands at 12.0 s (measured;
 // #2170's body speaks of a 4 s timer tick), so every answer below is due at
-// 15 s — past it, where a lifted request must still be answered.
+// 15 s — past it, where a lifted request must still be answered. The two
+// upload lines are the exception: an upload is bounded by the budget, so one
+// is cut at it and the other completes inside it.
 // ---------------------------------------------------------------------------
 
 const BUDGET_S = 10;
 const PAST_THE_TICK_MS = (BUDGET_S + 5) * 1000;
+/** By when the server must have closed an upload that does not complete: twice the budget, 8 s past the measured cut. */
+const CUT_BY_MS = BUDGET_S * 2 * 1000;
+/** When the body of an upload that never completes is due: long after any cut. */
+const BODY_NEVER_MS = BUDGET_S * 4 * 1000;
 const BUFFERED_MARKER = '"ok":true';
 const STREAM_MARKER = "data: two";
 const LATE_FIRST_MARKER = "data: late";
@@ -385,6 +421,10 @@ interface Reading {
  *   - `now`  — the body goes out with the headers (a complete request);
  *   - `late` — the headers go out at once, the body `bodyDelayMs` later: a
  *     request still uploading.
+ *
+ * `expectServerClose` is for a request the server MUST cut (an upload that
+ * does not complete): the server's close is then the answer, and the reading
+ * resolves on it, with `answers` and `closedAtMs` for the caller to judge.
  */
 function keepAliveRead(
   port: number,
@@ -396,6 +436,7 @@ function keepAliveRead(
     eofWaitMs: number;
     bodyMode?: "now" | "late";
     bodyDelayMs?: number;
+    expectServerClose?: boolean;
   }
 ): Promise<Reading> {
   const {
@@ -406,6 +447,7 @@ function keepAliveRead(
     eofWaitMs,
     bodyMode = "now",
     bodyDelayMs = 0,
+    expectServerClose = false,
   } = options;
   return new Promise((resolve, reject) => {
     const t0 = Date.now();
@@ -417,12 +459,15 @@ function keepAliveRead(
     let closedAtMs: number | null = null;
     let settled = false;
     let eofTimer: ReturnType<typeof setTimeout> | undefined;
+    let bodyTimer: ReturnType<typeof setTimeout> | undefined;
     // Armed first, so that it is a `const`; `finish` below is what disarms it.
     const deadline = setTimeout(
       () =>
         finish(
           new Error(
-            `no ${marker} within ${deadlineMs} ms; received ${JSON.stringify(text.slice(0, 300))}`
+            expectServerClose
+              ? `the server did not close the connection within ${deadlineMs} ms (an upload it should have cut); received ${JSON.stringify(text.slice(0, 300))}`
+              : `no ${marker} within ${deadlineMs} ms; received ${JSON.stringify(text.slice(0, 300))}`
           )
         ),
       deadlineMs
@@ -432,6 +477,7 @@ function keepAliveRead(
       settled = true;
       clearTimeout(deadline);
       clearTimeout(eofTimer);
+      clearTimeout(bodyTimer);
       socket.destroy();
       if (error) reject(error);
       else resolve({ text, headAtMs, answers, lastAnswerAtMs, closedAtMs });
@@ -440,13 +486,13 @@ function keepAliveRead(
       if (settled) return;
       socket.write(REQUEST_HEAD);
       if (bodyMode === "late")
-        setTimeout(() => !settled && socket.write(REQUEST_BODY), bodyDelayMs);
+        bodyTimer = setTimeout(() => !settled && socket.write(REQUEST_BODY), bodyDelayMs);
       else socket.write(REQUEST_BODY);
     };
     const onGone = () => {
       closedAtMs ??= Date.now() - t0;
       finish(
-        answers >= count
+        answers >= count || expectServerClose
           ? undefined
           : new Error(
               `the server closed the connection at ${closedAtMs} ms, after ${answers} of ${count} answers; received ${JSON.stringify(text.slice(0, 300))}`
@@ -524,9 +570,42 @@ describe("#2170 the lift on the real runtime (Bun.serve in a child process, budg
   );
 
   test.concurrent(
-    "a request whose body is still arriving past the budget is answered once it is in",
+    "a request whose body never completes is closed by the server at the budget — the lift does not cover an upload",
     async () => {
       const listener = await startListener(0, "body");
+      try {
+        const reading = await keepAliveRead(listener.port, {
+          marker: BUFFERED_MARKER,
+          count: 1,
+          gapMs: 0,
+          deadlineMs: CUT_BY_MS,
+          eofWaitMs: 0,
+          bodyMode: "late",
+          bodyDelayMs: BODY_NEVER_MS,
+          expectServerClose: true,
+        });
+        // No answer exists to deliver: the handler is still waiting for a body
+        // that is not coming.
+        expect(reading.answers).toBe(0);
+        // Not before the budget, and well before the body is due. Measured at
+        // 12.0 s on bun 1.4.5 and 1.3.13 (a 10 s budget, and a timer tick of up
+        // to 4 s). With a lift that starts before the handler runs — the first
+        // head of PR #2177 — the connection was still open at 45 s.
+        expect(reading.closedAtMs).toBeGreaterThanOrEqual(BUDGET_S * 1000);
+        expect(reading.closedAtMs).toBeLessThan(CUT_BY_MS);
+      } finally {
+        listener.stop();
+      }
+    },
+    BODY_NEVER_MS + 30_000
+  );
+
+  test.concurrent(
+    "a request whose body arrives late, but inside the budget, is answered once it is in",
+    async () => {
+      const listener = await startListener(0, "body");
+      // Half the budget: the upload is slow, not stuck.
+      const bodyDelayMs = (BUDGET_S / 2) * 1000;
       try {
         const reading = await keepAliveRead(listener.port, {
           marker: BUFFERED_MARKER,
@@ -535,12 +614,9 @@ describe("#2170 the lift on the real runtime (Bun.serve in a child process, budg
           deadlineMs: PAST_THE_TICK_MS + 10_000,
           eofWaitMs: 0,
           bodyMode: "late",
-          bodyDelayMs: PAST_THE_TICK_MS,
+          bodyDelayMs,
         });
-        // Bun calls `fetch` when the headers are in, so the lift is already on
-        // while the body travels: without it the runtime closes the connection
-        // at 12.0 s with this budget, before any answer exists.
-        expect(reading.headAtMs).toBeGreaterThanOrEqual(PAST_THE_TICK_MS);
+        expect(reading.headAtMs).toBeGreaterThanOrEqual(bodyDelayMs);
         expect(reading.answers).toBe(1);
         expect(reading.text).toContain('"body":"{}"');
       } finally {
