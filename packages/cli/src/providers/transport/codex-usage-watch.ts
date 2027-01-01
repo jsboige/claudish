@@ -63,7 +63,7 @@ export interface CodexUsageReading {
   weeklyUsedPercent: number | null;
   /** `x-codex-<slot>-reset-at` of the same slot — epoch SECONDS, as the header gives it. */
   weeklyResetAt: number | null;
-  /** `x-codex-credits-balance` — the purchased credits left. */
+  /** `x-codex-credits-balance` — the credits left, granted or bought. */
   creditsBalance: number | null;
   /** `x-codex-credits-has-credits`. */
   creditsHasCredits: boolean | null;
