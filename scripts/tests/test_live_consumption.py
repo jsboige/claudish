@@ -1393,6 +1393,92 @@ def test_parse_ledger_line_reads_nothing_from_what_is_not_a_dated_object():
               lc.parse_ledger_line(line) is None, lc.parse_ledger_line(line))
 
 
+def test_session_of_raw_reads_the_session_a_capture_states():
+    """The capture envelope's `user_id` is a JSON STRING: the regex reads it,
+    and only a string that parses as JSON states a session -- anything else
+    states none, never a guess. The id is cut to 12 characters (#1841): the
+    rollup key takes the first 8 on both paths."""
+    def envelope(user_id):
+        return json.dumps({"machine": "myia-po-2025",
+                           "body": {"metadata": {"user_id": user_id}}})
+    full = "abcdefabcdef0123"
+    got = lc.session_of_raw(envelope(uid_with(full)))
+    check("session_of_raw: the 12 characters of the session id, cut from a longer one",
+          got == full[:12], got)
+    check("session_of_raw: positive control -- a session is read", got is not None)
+    for label, raw in (("a capture without user_id",
+                        json.dumps({"machine": "m", "body": {"metadata": {}}})),
+                       ("a user_id that is not JSON", envelope("not json")),
+                       ("a user_id that is not an object", envelope("[1, 2]")),
+                       ("a user_id without session_id",
+                        envelope(json.dumps({"device_id": "d"}))),
+                       ("a session_id that is not a string",
+                        envelope(json.dumps({"session_id": 12})))):
+        got = lc.session_of_raw(raw)
+        check("session_of_raw: %s states no session" % label, got is None, got)
+
+
+def test_size_unknown_counts_apart_the_lines_whose_input_was_never_measured():
+    """#2103: the lines whose input was never MEASURED, by status. Three null
+    counters state a size nobody knows: the line weighs 0 and is counted
+    apart, so that a reader does not price it as a context. A line that states
+    0 IS measured. A line that never reached a stream parser is already among
+    the failed attempts -- counted here too, it would be read twice."""
+    def line(status, inp, cread=None, ccre=None):
+        return {"status": status, "in": inp, "cache_read": cread, "cache_create": ccre}
+    rows = [line("upstream_error", None),   # no usage frame: a failed attempt
+            line("client_cancel", None), line("client_cancel", None),
+            line(None, None),                # no status at all
+            line("ok", 0),                   # 0 is a figure: measured
+            line("ok", None, 0)]             # one figure among three: measured
+    got = lc.size_unknown_by_status(rows)
+    check("size unknown: the unmeasured lines are counted, by status",
+          got == {"client_cancel": 2, "(sans statut)": 1}, got)
+    check("size unknown: positive control -- three lines counted, none left out",
+          sum(got.values()) == 3, got)
+    check("size unknown: a line that states a figure is measured, never unknown",
+          "ok" not in got, got)
+    check("size unknown: a line with no capture is not counted a second time",
+          "upstream_error" not in got and
+          lc.size_unknown_by_status([line("refused_local", None)]) == {}, got)
+    check("size unknown: no line -> an empty count",
+          lc.size_unknown_by_status([]) == {}, lc.size_unknown_by_status([]))
+
+
+def test_the_ledger_counts_a_request_only_on_a_line_that_states_both_halves():
+    """`ledger_requests` is the number of distinct `(instance, req_n)` pairs,
+    so that a reader can choose between attempts and requests. A line that
+    states one half -- no instance, or no request number -- is a row of the
+    window, never a request: a request is identified by its pair, and half a
+    pair names none."""
+    def ledger(**halves):
+        rows = [
+            # coverage line: the ledger's first, before the window
+            ledger_row("2026-10-04T20:50:00.000Z", cwd_tail="coursia",
+                       session8="ffffffff", inp=1, out=1, req_n=1),
+            # request 7: the line that makes the window hold one request
+            ledger_row("2026-10-04T21:05:00.000Z", cwd_tail="claudish",
+                       session8="abcdefab", inp=10, out=5, req_n=7),
+            # request 8: one half is missing on the line
+            ledger_row("2026-10-04T21:06:00.000Z", cwd_tail="claudish",
+                       session8="abcdefab", inp=20, out=6, req_n=8),
+        ]
+        rows[2].update(halves)
+        return rows
+    for label, halves in (("an empty string", {"instance": ""}), ("absent", {"instance": None}),
+                          ("a number", {"instance": 7}), ("a list", {"instance": ["a"]}),
+                          ("a request number that is absent", {"req_n": None}),
+                          ("a request number that is a string", {"req_n": "8"})):
+        with tempfile.TemporaryDirectory() as d:
+            write_ledger(d, ledger(**halves))
+            rows, _, stats = lc.collect(d, hours=WINDOW_HOURS, now=NOW)
+            check("requests: the line whose %s is not a request -- one request in the window"
+                  % label, stats.get("ledger_requests") == 1, stats.get("ledger_requests"))
+            check("requests: positive control -- the line is still a row of the window",
+                  stats.get("ledger_rows") == 2 and len(rows) == 2,
+                  (stats.get("ledger_rows"), len(rows)))
+
+
 if __name__ == "__main__":
     _TESTS = (test_usage_is_one_coherent_block, test_user_id_session_only,
               test_billing_three_states, test_pick_request_prefers_the_preceding_one,
@@ -1422,7 +1508,10 @@ if __name__ == "__main__":
               test_ledger_ts_reads_an_aware_utc_timestamp_from_every_zone_spelling,
               test_ledger_ts_reads_nothing_from_what_states_no_aware_timestamp,
               test_parse_ledger_line_bounds_the_window_on_ts_req_then_ts,
-              test_parse_ledger_line_reads_nothing_from_what_is_not_a_dated_object)
+              test_parse_ledger_line_reads_nothing_from_what_is_not_a_dated_object,
+              test_session_of_raw_reads_the_session_a_capture_states,
+              test_size_unknown_counts_apart_the_lines_whose_input_was_never_measured,
+              test_the_ledger_counts_a_request_only_on_a_line_that_states_both_halves)
     for fn in _TESTS:
         print(f"== {fn.__name__}")
         fn()
