@@ -291,6 +291,120 @@ def test_end_to_end_max_samples_zero_reads_all():
               fork_line[0] if fork_line else "line absent")
 
 
+# ------------------------------------------------------ build_harness unit pins
+# The corpus above exercises `build_harness` through the child process. The pins
+# below give the function paths of its own. Every request carries the preamble
+# (HARNESS: a share of 100%), its own turn (a share that shrinks as the sample
+# grows) and, on the even requests, `shared` (a share between the two). The
+# expected sets are read from the requests through `user_segments`, which the
+# pins above already hold: what is pinned here is WHICH requests are read and
+# WHERE the share threshold falls.
+
+def harness_paths(root, n):
+    """`n` request captures of SID_FORK: request i carries HARNESS, `turn i`,
+    and `shared` when i is even."""
+    paths = []
+    for i in range(n):
+        segs = ["turn %d" % i] + (["shared"] if i % 2 == 0 else [])
+        p = os.path.join(root, "req-%02d.json" % i)
+        with open(p, "w", encoding="utf-8") as fh:
+            json.dump(req_json(SID_FORK, "%sT10:%02d:00Z" % (DATE, i), segs), fh)
+        paths.append(p)
+    return paths
+
+
+# build_harness: 19 of 21 modified versions detected
+# (The figure is read as in test_live_consumption.py: one modified version of
+# the function at a time, its pins run against it -- on Linux, and on Windows
+# with the modified source on disk.) The two survivors test `limit > 1` where
+# the function tests `limit > 0`: one on the step, one on the sample. They part
+# from the function only at limit == 1, where the step is len(paths) and
+# paths[::step] already holds one path: a step of 1, cut to one path, and a
+# sample left uncut read the same request. Checked by exhaustion -- every path
+# count from 0 to 200 against every limit from -3 to 201 (41 205 pairs, each
+# read against both survivors: 82 410 comparisons): no difference in the paths
+# read.
+
+def test_build_harness_limit_zero_or_less_samples_every_path():
+    with tempfile.TemporaryDirectory() as tmp:
+        paths = harness_paths(tmp, 5)
+        preamble = {sbc.user_segments(paths[0])[0]}
+        for limit in (0, -1):
+            got = sbc.build_harness(paths, limit, 1.0)
+            check("build_harness: limit %d reads every path (the --max-samples 0 escape hatch)"
+                  % limit, got == (preamble, 5), "got %r" % (got,))
+
+
+def test_build_harness_empty_paths_read_nothing():
+    got = sbc.build_harness([], 10, 0.5)
+    check("build_harness: no path -> an empty harness and a count of 0",
+          got == (set(), 0), "got %r" % (got,))
+
+
+def test_build_harness_limit_caps_the_paths_read_spread_over_the_list():
+    with tempfile.TemporaryDirectory() as tmp:
+        paths = harness_paths(tmp, 10)
+        # step = 10 // 4 = 2: requests 0, 2, 4 and 6 -- even ones, so `shared`
+        # rides each of the four
+        segs = sbc.user_segments(paths[0])
+        got = sbc.build_harness(paths, 4, 1.0)
+        check("build_harness: ten paths, limit 4 -> four requests read, two apart",
+              got == ({segs[0], segs[2]}, 4), "got %r" % (got,))
+    with tempfile.TemporaryDirectory() as tmp:
+        paths = harness_paths(tmp, 5)
+        # step = max(1, 5 // 4) = 1: the first four, one apart -- `shared` is in
+        # two of them, below a share of 100%
+        got = sbc.build_harness(paths, 4, 1.0)
+        check("build_harness: five paths, limit 4 -> the first four, one apart",
+              got == ({sbc.user_segments(paths[0])[0]}, 4), "got %r" % (got,))
+
+
+def test_build_harness_skips_what_cannot_be_read_and_goes_on():
+    with tempfile.TemporaryDirectory() as tmp:
+        good = harness_paths(tmp, 1)[0]
+        bad = os.path.join(tmp, "req-bad.json")
+        with open(bad, "wb") as fh:
+            fh.write(b"{not json")
+        missing = os.path.join(tmp, "req-gone.json")
+        alone = set(sbc.user_segments(good))  # one request read: every segment at 100%
+        for label, paths in (("[bad, good]", [bad, good]),
+                             ("[missing, good]", [missing, good]),
+                             ("[bad, missing, good]", [bad, missing, good])):
+            got = sbc.build_harness(paths, 0, 1.0)
+            check("build_harness: %s -> the request is read, the others skipped" % label,
+                  got == (alone, 1), "got %r" % (got,))
+        got = sbc.build_harness([bad, missing], 0, 1.0)
+        check("build_harness: nothing readable -> an empty harness and a count of 0",
+              got == (set(), 0), "got %r" % (got,))
+
+
+def test_build_harness_threshold_bounds_the_share_of_requests_carrying_a_segment():
+    with tempfile.TemporaryDirectory() as tmp:
+        paths = harness_paths(tmp, 5)       # `shared` rides three of the five requests
+        segs = sbc.user_segments(paths[0])  # the preamble, `turn 0`, `shared`
+        got = sbc.build_harness(paths, 0, 0.75)
+        check("build_harness: three requests in five are below a 75% share -- the preamble alone",
+              got == ({segs[0]}, 5), "got %r" % (got,))
+        got = sbc.build_harness(paths, 0, 0.5)
+        check("build_harness: at a 50% share `shared` is harness; a segment of ONE request is not",
+              got == ({segs[0], segs[2]}, 5), "got %r" % (got,))
+
+
+def test_build_harness_threshold_is_a_share_of_the_requests_read():
+    with tempfile.TemporaryDirectory() as tmp:
+        paths = harness_paths(tmp, 4)       # `shared` rides the first two requests
+        segs = sbc.user_segments(paths[0])
+        # limit 3 -> step 1 -> requests 0, 1 and 2 are read: `shared` is in two
+        # of the THREE read, though in two of the four given
+        got = sbc.build_harness(paths, 3, 0.6)
+        check("build_harness: the share counts the requests READ (2 of 3), "
+              "not those given (2 of 4)",
+              got == ({segs[0], segs[2]}, 3), "got %r" % (got,))
+        got = sbc.build_harness(paths, 0, 0.6)
+        check("build_harness: given all four requests, two in four is below the same threshold",
+              got == ({segs[0]}, 4), "got %r" % (got,))
+
+
 if __name__ == "__main__":
     for fn in [test_chain_append_only, test_chain_disjoint_opens_second,
                test_chain_min_core_floor, test_concurrent_overlap_vs_sequential,
@@ -298,7 +412,13 @@ if __name__ == "__main__":
                test_cache_control_not_hashed,
                test_child_encoding_contract,
                test_end_to_end_fork_fires_and_sequential_stays_clean,
-               test_end_to_end_max_samples_zero_reads_all]:
+               test_end_to_end_max_samples_zero_reads_all,
+               test_build_harness_limit_zero_or_less_samples_every_path,
+               test_build_harness_empty_paths_read_nothing,
+               test_build_harness_limit_caps_the_paths_read_spread_over_the_list,
+               test_build_harness_skips_what_cannot_be_read_and_goes_on,
+               test_build_harness_threshold_bounds_the_share_of_requests_carrying_a_segment,
+               test_build_harness_threshold_is_a_share_of_the_requests_read]:
         print("## %s" % fn.__name__)
         fn()
     print()

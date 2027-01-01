@@ -19,12 +19,13 @@ Run standalone:  python scripts/tests/test_live_consumption.py
 Or under pytest: pytest scripts/tests/test_live_consumption.py
 """
 
+import contextlib
 import importlib.util
 import json
 import os
 import sys
 import tempfile
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
 _SPEC = importlib.util.spec_from_file_location(
@@ -1141,6 +1142,257 @@ def test_compare_refuses_a_window_the_ledger_does_not_cover():
               reason)
 
 
+# --- unit pins of the ledger and lookup helpers ----------------------------------
+# The pins above reach these helpers THROUGH `collect`, `compare_paths` and
+# `rollup`; the ones below pin each helper alone. Each helper was broken in every
+# small way a generator makes -- a comparison flipped, a `continue` turned into
+# `break`, a `return` cut, a key or a constant moved. The figure above a helper's
+# pins is the share of those modified versions that its pins turn red, one
+# version at a time in place of the function. It was read twice, with the same
+# result: the new pins alone on Linux, the whole file on Windows with the
+# modified source on disk (Python 3.13 both times). A modified version that
+# survives is named, with the reason.
+
+
+def at(hour, minute=0, second=0):
+    """An aware UTC instant on 2026-10-04, this file's fixture day."""
+    return datetime(2026, 10, 4, hour, minute, second, tzinfo=timezone.utc)
+
+
+def usage_rows():
+    """Ledger lines for the unit pins of the usage helpers: the shapes the
+    counter rules must tell apart."""
+    return {"empty": {},
+            "all_zero": {"in": 0, "out": 0, "cache_read": 0, "cache_create": 0},
+            "all_present": {"in": 3, "out": 4, "cache_read": 5, "cache_create": 6},
+            "nulls": {"in": None, "out": None, "cache_read": None, "cache_create": None},
+            "mixed": {"in": None, "out": 10, "cache_read": 20, "cache_create": None}}
+
+
+@contextlib.contextmanager
+def pinned_listing(names):
+    """For its duration `os.listdir` answers `names`, in this order, whatever the
+    file system's own order is (sorted on NTFS, not on Linux): the module shares
+    this process's `os`. Restored on every exit."""
+    listdir = os.listdir
+    os.listdir = lambda path: list(names)
+    try:
+        yield
+    finally:
+        os.listdir = listdir
+
+
+# ledger_usage: 17 of 17 modified versions detected
+
+def test_ledger_usage_reads_the_four_counters_under_the_rollup_s_keys():
+    rows = usage_rows()
+    check("ledger_usage: the four counters, each under the rollup's own key",
+          lc.ledger_usage(rows["all_present"]) == {"input_tokens": 3, "output_tokens": 4,
+                                                   "cache_read_input_tokens": 5,
+                                                   "cache_creation_input_tokens": 6},
+          lc.ledger_usage(rows["all_present"]))
+    check("ledger_usage: a counter that states 0 is a figure -- it reads 0",
+          lc.ledger_usage(rows["all_zero"]) == ZEROS, lc.ledger_usage(rows["all_zero"]))
+
+
+def test_ledger_usage_a_null_counter_reads_zero_never_a_guess():
+    rows = usage_rows()
+    check("ledger_usage: a null counter reads 0",
+          lc.ledger_usage(rows["nulls"]) == ZEROS, lc.ledger_usage(rows["nulls"]))
+    check("ledger_usage: a line without a usage block reads four zeros",
+          lc.ledger_usage(rows["empty"]) == ZEROS, lc.ledger_usage(rows["empty"]))
+    check("ledger_usage: a null counter reads 0 beside the counters that carry a figure",
+          lc.ledger_usage(rows["mixed"]) == {"input_tokens": 0, "output_tokens": 10,
+                                             "cache_read_input_tokens": 20,
+                                             "cache_creation_input_tokens": 0},
+          lc.ledger_usage(rows["mixed"]))
+
+
+# ledger_detail: 13 of 13 modified versions detected
+
+def test_ledger_detail_one_record_per_line_join_facts_time_and_counters():
+    ok = {"instance": "writer-a", "req_n": 7, "attempt": 1, "status": "ok",
+          "in": 3, "out": 4, "cache_read": 5, "cache_create": 6}
+    failed = {"instance": "writer-a", "req_n": 8, "attempt": 2, "status": "upstream_error",
+              "in": None, "out": None, "cache_read": None, "cache_create": None}
+    # #2103: the usage never came from the provider -- the input counters are
+    # null, and the output alone carries a figure
+    unmeasured = {"instance": "writer-b", "req_n": 9, "attempt": 1, "status": "cancelled",
+                  "in": None, "out": 5, "cache_read": None, "cache_create": None}
+    got = lc.ledger_detail([(at(21, 9, 18), ok), (at(21, 9, 40), failed), (at(21, 10), unmeasured)])
+    check("ledger_detail: one record per line, in the lines' order",
+          [r["ts"] for r in got] == [at(21, 9, 18), at(21, 9, 40), at(21, 10)], got)
+    check("ledger_detail: the join pair is the line's instance and its request number",
+          [r["join"] for r in got] == [("writer-a", 7), ("writer-a", 8), ("writer-b", 9)], got)
+    check("ledger_detail: a line's record carries its facts, its four counters, its measurement",
+          got[0] == {"join": ("writer-a", 7), "attempt": 1, "status": "ok",
+                     "ts": at(21, 9, 18), "measured": True,
+                     "usage": {"input_tokens": 3, "output_tokens": 4,
+                               "cache_read_input_tokens": 5, "cache_creation_input_tokens": 6}},
+          got[0])
+    check("ledger_detail: a line that states no usage weighs four zeros, and is no measurement",
+          got[1]["usage"] == ZEROS and got[1]["measured"] is False, got[1])
+    check("ledger_detail: #2103 -- three null input counters state no measurement, output kept",
+          got[2]["usage"] == {"input_tokens": 0, "output_tokens": 5,
+                              "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0}
+          and got[2]["measured"] is False, got[2])
+
+
+def test_ledger_detail_a_line_without_a_string_instance_has_no_join():
+    facts = {"attempt": 1, "status": "ok", "in": 1}
+    lines = [{"instance": None, "req_n": 7, **facts},           # no instance stated
+             {"instance": 9, "req_n": 7, **facts},              # an instance that is not a string
+             {"instance": "", "req_n": 7, **facts},             # an empty instance
+             {"instance": "writer-a", "req_n": "7", **facts},   # a number that is not an integer
+             {"instance": "writer-a", "req_n": None, **facts},  # no request number stated
+             {"req_n": 7, **facts},                             # no instance key
+             {"instance": "writer-a", **facts}]                 # no request number key
+    got = lc.ledger_detail([(at(21), line) for line in lines])
+    check("ledger_detail: no join without a non-empty string instance AND an integer "
+          "request number",
+          [r["join"] for r in got] == [None] * len(lines), [r["join"] for r in got])
+    check("ledger_detail: a line without a join still carries its facts",
+          got[0] == {"join": None, "attempt": 1, "status": "ok", "ts": at(21), "measured": True,
+                     "usage": {"input_tokens": 1, "output_tokens": 0,
+                               "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0}},
+          got[0])
+
+
+# _side: 16 of 16 modified versions detected
+
+def test_side_names_the_side_of_the_join_and_keeps_the_rest():
+    usage = {"input_tokens": 3, "output_tokens": 4, "cache_read_input_tokens": 5,
+             "cache_creation_input_tokens": 6}
+    rec = {"join": ("writer-a", 7), "attempt": 1, "status": "ok", "ts": at(21, 9, 18),
+           "usage": usage, "measured": True}
+    reason = "a `ok` line that reached a stream parser"
+    check("_side: the join's two halves under the report's names, the facts and the "
+          "usage kept, the reason added",
+          lc._side(rec, reason) == {"instance": "writer-a", "req_n": 7, "attempt": 1,
+                                    "status": "ok", "reason": reason, "usage": usage},
+          lc._side(rec, reason))
+    side = lc._side(dict(rec, join=None), reason)
+    check("_side: a record without a join names neither an instance nor a request number",
+          side["instance"] is None and side["req_n"] is None, side)
+
+
+# ledger_files: 10 of 10 modified versions detected
+
+def test_ledger_files_lists_the_window_s_days_both_ends_included():
+    # listed out of day order on purpose: the result is sorted by DAY
+    listed = ["usage-2024-01-03.ndjson", "usage-2024-02-01.ndjson", "other.ndjson",
+              "usage-2024-01-01.ndjson", "usage-2024-01-01.txt", "usage-2024-01-02.ndjson"]
+    jan = ["usage-2024-01-%02d.ndjson" % day for day in (1, 2, 3)]
+    with tempfile.TemporaryDirectory() as d:
+        ledger_dir = os.path.join(d, "usage-ledger")
+        os.mkdir(ledger_dir)
+        for name in listed:
+            with open(os.path.join(ledger_dir, name), "w", encoding="utf-8") as f:
+                f.write("")
+        with pinned_listing(listed):
+            january = lc.ledger_files(ledger_dir, date(2024, 1, 1), date(2024, 1, 3))
+        check("ledger_files: the window's days, both ends included, sorted by day -- "
+              "and nothing else",
+              january == [os.path.join(ledger_dir, n) for n in jan], january)
+        with pinned_listing(listed):
+            later = lc.ledger_files(ledger_dir, date(2024, 1, 2), date(2024, 1, 31))
+        check("ledger_files: a day outside the window is left out, on either side",
+              later == [os.path.join(ledger_dir, n) for n in jan[1:]], later)
+    with tempfile.TemporaryDirectory() as d:
+        check("ledger_files: a directory without a ledger file, or an absent one, reads "
+              "an empty list",
+              lc.ledger_files(d, date(2024, 1, 1), date(2024, 1, 3)) == []
+              and lc.ledger_files(os.path.join(d, "nowhere"), date(2024, 1, 1),
+                                  date(2024, 1, 3)) == [],
+              "an empty directory and an absent one must both read []")
+
+
+# index_requests: 11 of 11 modified versions detected
+
+def test_index_requests_lists_the_request_captures_of_the_directory_by_number():
+    # Request 7 carries three captures, from two processes, listed out of time
+    # order: the function sorts each request number's captures by time. A case
+    # with ONE capture per number never reads that sort -- the drop of
+    # `cands.sort()` survived the two cases this file already had. The skipped
+    # entries come first and between the requests. The listing is pinned: a
+    # directory's own order is its file system's (sorted on NTFS, not on
+    # Linux), and a case that leaves it to chance measures the file system.
+    t7_early = "req-11-0007-2026-10-04T20-00-00-direct.json"
+    t7_mid = "req-11-0007-2026-10-04T21-09-18-direct.json"
+    t7_late = "req-22-0007-2026-10-04T21-30-00-direct.json"
+    t125 = "req-11-0125-2026-10-04T23-14-15-direct.json"
+    listed = ["notes.txt",                                    # not JSON
+              "health-2026-10-04T21-00-00.json",               # JSON, but no request name
+              t7_mid,
+              "req-11-0009-2026-10-04T25-99-99-direct.json",   # no valid time in the name
+              t7_early,                                       # request 7, EARLIER, listed later
+              "resp-11-r0007-2026-10-04T21-09-40-openai-x.sse",
+              "req-11-0009-2026-10-04T19-00-00-direct.json.1",  # rotated: no longer a .json
+              t7_late,                                        # request 7, another process
+              t125]
+    expected = {7: [(at(20), t7_early), (at(21, 9, 18), t7_mid), (at(21, 30), t7_late)],
+                125: [(at(23, 14, 15), t125)]}
+    with tempfile.TemporaryDirectory() as d:
+        with pinned_listing(listed):
+            got = lc.index_requests(d)
+        check("index_requests: every req-* capture of the directory, by request number, by time",
+              got == expected, got)
+        check("index_requests: an empty directory, or an absent one, indexes nothing",
+              lc.index_requests(d) == {} and lc.index_requests(os.path.join(d, "nowhere")) == {},
+              "an empty directory and an absent one must both index {}")
+
+
+# ledger_ts: 4 of 5 modified versions detected
+# The survivor replaces "XXZ" instead of "Z" before the parse. Since Python 3.11
+# `datetime.fromisoformat` reads a trailing "Z" by itself, so the two versions
+# part only on a string that carries "XXZ" where a zone should stand -- no ledger
+# writes one. (On Python 3.10 the modified version reads nothing from any "Z"
+# spelling, and the pin below turns red.)
+
+def test_ledger_ts_reads_an_aware_utc_timestamp_from_every_zone_spelling():
+    cases = {"2026-10-04T09:30:00Z": at(9, 30),
+             "2026-10-04T09:30:00+00:00": at(9, 30),
+             "2026-10-04T09:30:00+00:00:00": at(9, 30),
+             "2026-10-04T09:30:00.123456Z": datetime(2026, 10, 4, 9, 30, 0, 123456,
+                                                    tzinfo=timezone.utc),
+             "2026-10-04T10:30:00+01:00": at(9, 30),     # the same instant, another zone
+             "2026-10-04T04:30:00-05:00": at(9, 30)}     # idem
+    for value, want in cases.items():
+        check("ledger_ts: %s is the aware UTC instant 09:30:00" % value,
+              lc.ledger_ts(value) == want, lc.ledger_ts(value))
+
+
+def test_ledger_ts_reads_nothing_from_what_states_no_aware_timestamp():
+    for value in (None, 7, "", "yesterday", "2026-02-30T10:30:00Z",
+                  "2024-02-29T10:30:00"):    # a real instant that states no zone
+        check("ledger_ts: %r states no aware timestamp" % (value,),
+              lc.ledger_ts(value) is None, lc.ledger_ts(value))
+
+
+# parse_ledger_line: 6 of 6 modified versions detected
+
+def test_parse_ledger_line_bounds_the_window_on_ts_req_then_ts():
+    both = {"ts": "2026-10-04T21:09:18Z", "ts_req": "2026-10-04T21:09:20Z", "in": 3}
+    check("parse_ledger_line: the time is ts_req -- the instant the capture NAME carries",
+          lc.parse_ledger_line(json.dumps(both)) == (at(21, 9, 20), both),
+          lc.parse_ledger_line(json.dumps(both)))
+    only_ts = {"ts": "2026-10-04T21:09:18Z", "in": 3}
+    check("parse_ledger_line: ts serves when the line states no ts_req",
+          lc.parse_ledger_line(json.dumps(only_ts)) == (at(21, 9, 18), only_ts),
+          lc.parse_ledger_line(json.dumps(only_ts)))
+    unreadable = {"ts": "2026-10-04T21:09:18Z", "ts_req": "yesterday", "in": 3}
+    check("parse_ledger_line: a ts_req that reads nothing falls back on ts",
+          lc.parse_ledger_line(json.dumps(unreadable)) == (at(21, 9, 18), unreadable),
+          lc.parse_ledger_line(json.dumps(unreadable)))
+
+
+def test_parse_ledger_line_reads_nothing_from_what_is_not_a_dated_object():
+    for line in ("not json", "[1, 2]", '"text"', "{}", '{"ts": "yesterday"}',
+                 '{"ts_req": null, "ts": null}', '{"in": 3}'):
+        check("parse_ledger_line: %s reads nothing" % line,
+              lc.parse_ledger_line(line) is None, lc.parse_ledger_line(line))
+
+
 if __name__ == "__main__":
     _TESTS = (test_usage_is_one_coherent_block, test_user_id_session_only,
               test_billing_three_states, test_pick_request_prefers_the_preceding_one,
@@ -1159,7 +1411,18 @@ if __name__ == "__main__":
               test_ledger_counts_failed_attempts_apart,
               test_compare_joins_the_two_paths,
               test_compare_joins_on_the_instance_too,
-              test_compare_refuses_a_window_the_ledger_does_not_cover)
+              test_compare_refuses_a_window_the_ledger_does_not_cover,
+              test_ledger_usage_reads_the_four_counters_under_the_rollup_s_keys,
+              test_ledger_usage_a_null_counter_reads_zero_never_a_guess,
+              test_ledger_detail_one_record_per_line_join_facts_time_and_counters,
+              test_ledger_detail_a_line_without_a_string_instance_has_no_join,
+              test_side_names_the_side_of_the_join_and_keeps_the_rest,
+              test_ledger_files_lists_the_window_s_days_both_ends_included,
+              test_index_requests_lists_the_request_captures_of_the_directory_by_number,
+              test_ledger_ts_reads_an_aware_utc_timestamp_from_every_zone_spelling,
+              test_ledger_ts_reads_nothing_from_what_states_no_aware_timestamp,
+              test_parse_ledger_line_bounds_the_window_on_ts_req_then_ts,
+              test_parse_ledger_line_reads_nothing_from_what_is_not_a_dated_object)
     for fn in _TESTS:
         print(f"== {fn.__name__}")
         fn()
