@@ -19,6 +19,7 @@ import type {
   WireReasoningWarning,
   WireValue,
 } from "./connection-wire.js";
+import type { OperatorThinking } from "./operator-thinking.js";
 
 /** Catalog effort names, lowest to highest. */
 export const WIRE_EFFORT_ORDER = [
@@ -66,6 +67,12 @@ export interface WireChoices {
   speed?: { value: WireSpeed; explicit: boolean };
   /** The user accepted a `served_model_changes` warning for this connection. */
   acceptServedModelChange?: boolean;
+  /**
+   * An operator's thinking switch standing in for the request's own ask
+   * (`CLAUDISH_QWEN_THINKING`, #641 D4). Set by the caller from the connection's
+   * vendor, per request; absent everywhere else, and nothing below reads it then.
+   */
+  operatorThinking?: OperatorThinking;
 }
 
 export interface WireShapeResult {
@@ -77,6 +84,10 @@ export interface WireShapeResult {
   refusal?: string;
   /** The effort name actually sent, after clamping. */
   sentEffort?: string;
+  /** The wire itself wrote its published off switch for this request. */
+  turnedOff?: boolean;
+  /** The wire itself wrote its published on switch for this request. */
+  turnedOn?: boolean;
   /**
    * Pointers written from the OWNER's connection because this connection's own
    * value is unknown (try in turn). A 400 that names one of them is answered by
@@ -310,6 +321,7 @@ function applyReasoning(
         off = false;
       } else {
         writeAssignments(put, reasoning.disable);
+        result.turnedOff = true;
         result.notes.push(
           warning
             ? `reasoning off: served by ${warning.servedModel} (${warning.code}, accepted)`
@@ -322,6 +334,10 @@ function applyReasoning(
         `reasoning cannot be turned off on this connection (disable ${reasoning.disable.status})`
       );
       off = false;
+      // The operator's off, on the vendor's own host, goes on to try the
+      // vendor's switch (`applyOperatorThinking`). An enable or a least effort
+      // written here would contradict what is tried next.
+      if (choices.operatorThinking?.kind === "off" && choices.operatorThinking.vendorOwn) return;
     }
   }
 
@@ -333,8 +349,14 @@ function applyReasoning(
       );
     } else {
       writeAssignments(put, reasoning.enable);
+      result.turnedOn = true;
     }
   }
+
+  // An operator's number is the whole depth decision on the vendor's own host
+  // (#641 D4): `applyOperatorThinking` writes it, and no effort may stand
+  // beside it — before the ladder, or a published default would be written.
+  if (choices.operatorThinking?.kind === "budget" && choices.operatorThinking.vendorOwn) return;
 
   const effort = reasoning.effort;
   if (!("path" in effort)) return;
@@ -368,6 +390,104 @@ function applyReasoning(
 }
 
 const INCLUDE_THOUGHTS_POINTER = "/generationConfig/thinkingConfig/includeThoughts";
+
+/**
+ * The catalog effort name a legacy `thinking.budget_tokens` asks for — the only
+ * use a budget ladder may still have on a wire; it never picks a wire field.
+ */
+export function effortNameForBudgetTokens(
+  budget: number
+): Exclude<(typeof WIRE_EFFORT_ORDER)[number], "minimal"> {
+  if (budget <= 0) return "none";
+  if (budget < 4000) return "low";
+  if (budget < 16000) return "medium";
+  if (budget < 32000) return "high";
+  return "xhigh";
+}
+
+/**
+ * An operator's thinking switch on the model's vendor (#641 D4,
+ * `CLAUDISH_QWEN_THINKING`): the decision `operatorThinkingFor` built for this
+ * request, spelled on the wire. It stands in for the request's own ask, which
+ * `applyReasoning` has already read through `choices` (off, or on with no
+ * effort beside the number).
+ *
+ * What the wire publishes is written by the wire, as for any request. Only what
+ * the catalog leaves unpublished for this model is written HERE, and only on
+ * the vendor's own host (`vendorOwn`), as a BORROWED field: a 400 that names it
+ * is answered by resending without it, like any other borrowed pointer. Qwen's
+ * two switches live on two APIs and each ignores the other's (`main`'s
+ * `QwenModelDialect`; record `docs/reference/budget-failover.md`
+ * §`CLAUDISH_QWEN_THINKING`): DashScope's OpenAI-compatible and Responses APIs
+ * take `enable_thinking` + `thinking_budget`, its Anthropic-compatible one the
+ * native `thinking` object. On a gateway neither spelling is the gateway's, so
+ * nothing is tried and the wire's answer stands — said in a note, never silent.
+ *
+ * `borrow` is undefined where nothing may be borrowed.
+ */
+function applyOperatorThinking(
+  borrow: ((path: string, value: unknown) => void) | undefined,
+  wire: KnownWire,
+  choices: WireChoices,
+  result: WireShapeResult
+): void {
+  const op = choices.operatorThinking;
+  if (!op) return;
+  const where = `CLAUDISH_QWEN_THINKING=${op.label}${op.why ? ` (${op.why})` : ""}`;
+  if (choices.hasTools && wire.toolsWithReasoning === "requires-responses") {
+    result.notes.push(
+      `${where}: tools with reasoning require Responses on this connection: the switch is not sent`
+    );
+    return;
+  }
+  if (op.kind === "off" && result.turnedOff) {
+    result.notes.push(`${where}: reasoning off`);
+    return;
+  }
+  if (!borrow) {
+    result.notes.push(
+      op.kind === "off"
+        ? `${where}: not the vendor's own API, so its switch is not tried; the wire's answer stands`
+        : `${where}: not the vendor's own API, so its number is asked as effort ${choices.effort ?? "(the wire's default)"}`
+    );
+    return;
+  }
+
+  const tried = "(tried: not published by this connection's catalog wire)";
+  switch (wire.api) {
+    case "chat-completions":
+    case "responses":
+      if (op.kind === "off") {
+        borrow("/enable_thinking", false);
+        result.notes.push(`${where}: enable_thinking: false ${tried}`);
+      } else {
+        if (!result.turnedOn) borrow("/enable_thinking", true);
+        borrow("/thinking_budget", op.budget);
+        result.notes.push(
+          `${where}: reasoning on, thinking_budget ${op.budget}${result.turnedOn ? "" : " with enable_thinking: true"} ${tried}`
+        );
+      }
+      return;
+    case "anthropic-messages":
+      if (op.kind === "off") {
+        borrow("/thinking", { type: "disabled" });
+        result.notes.push(`${where}: thinking disabled ${tried}`);
+      } else if (result.turnedOn) {
+        borrow("/thinking/budget_tokens", op.budget);
+        result.notes.push(`${where}: reasoning on, thinking budget_tokens ${op.budget} ${tried}`);
+      } else {
+        borrow("/thinking", { type: "enabled", budget_tokens: op.budget });
+        result.notes.push(
+          `${where}: reasoning on, thinking budget_tokens ${op.budget} with thinking enabled ${tried}`
+        );
+      }
+      return;
+    default:
+      result.notes.push(
+        `${where}: this API has no spelling of the switch; the wire's answer stands`
+      );
+  }
+}
 
 /**
  * Ask a Gemini model that reasons on this request to stream its thought
@@ -413,18 +533,7 @@ export function wireChoicesFromClaudeRequest(
   }
   if (!effort) {
     const budget = claudeRequest?.thinking?.budget_tokens;
-    if (typeof budget === "number") {
-      effort =
-        budget <= 0
-          ? "none"
-          : budget < 4000
-            ? "low"
-            : budget < 16000
-              ? "medium"
-              : budget < 32000
-                ? "high"
-                : "xhigh";
-    }
+    if (typeof budget === "number") effort = effortNameForBudgetTokens(budget);
   }
   const reasoningOff = claudeRequest?.thinking?.type === "disabled" || effort === "none";
   return {
@@ -493,6 +602,12 @@ export function shapeRequestFromWire(
   const sameApiOwner = owner && owner !== wire && owner.api === wire.api ? owner : undefined;
 
   const maxTokens = outputLimitToSend(wire, choices, result);
+  // An operator value nobody recognizes is said first, before what it decided.
+  if (choices.operatorThinking?.unrecognized) {
+    result.notes.push(
+      `CLAUDISH_QWEN_THINKING='${choices.operatorThinking.unrecognized}' is not a recognized value: using 'disabled'`
+    );
+  }
   if (typeof wire.tokenParam === "string") {
     if (typeof maxTokens === "number") body[wire.tokenParam] = maxTokens;
   } else if (wire.api !== "gemini") {
@@ -523,6 +638,14 @@ export function shapeRequestFromWire(
   } else {
     applyReasoning(own, wire.reasoning, wire.toolsWithReasoning, choices, result);
   }
+  // After the wire's own decision: it only completes what the catalog left
+  // unpublished for an operator switch, and only on the vendor's own host.
+  applyOperatorThinking(
+    choices.operatorThinking?.vendorOwn ? borrow : undefined,
+    wire,
+    choices,
+    result
+  );
   if (wire.api === "gemini") requestThoughtSummaries(body, borrow);
 
   if (choices.mode) {

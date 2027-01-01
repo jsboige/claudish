@@ -541,10 +541,13 @@ services:
       - CLAUDISH_SWAP_ADVISOR_LOG=${CLAUDISH_SWAP_ADVISOR_LOG:-}
       - CLAUDISH_SWAP_ADVISOR_DUMP=${CLAUDISH_SWAP_ADVISOR_DUMP:-}
       # Qwen reasons by default and bills on output. disabled (default) |
-      # passthrough | budget:<n>. NOT PORTED to v15 (the dialect pins its own
-      # policy), so the knob is not declared here.
+      # passthrough | budget:<n> (the fleet carries budget:4096). An empty value
+      # means disabled. Re-read per request. Ported to v15 (#641 D4).
+      - CLAUDISH_QWEN_THINKING=${CLAUDISH_QWEN_THINKING:-}
       # GLM thinking switch: passthrough (default) | disabled. NOT PORTED to
-      # v15, same reason.
+      # v15: the dialect resolves GLM from the client's ask and the catalog, and
+      # honours an explicit thinking:{type:"disabled"} over an effort (#641 D4).
+      # A value set for it on a seat is not read.
       # #1877 old-reasoning trim, OFF by default, re-read per request:
       # <share>:<keep> (example 0.15:8 — the hub's ids state a 1 000 000-token
       # window and clients there compact near 300 k, so a share of 0.7 would

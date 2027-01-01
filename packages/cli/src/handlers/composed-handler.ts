@@ -117,6 +117,7 @@ import {
   hasProviderPrefix,
   parseModelSpec,
 } from "../providers/model-parser.js";
+import { operatorThinkingFor } from "../providers/operator-thinking.js";
 import { describeSiblingKeys, getProviderByName } from "../providers/provider-definitions.js";
 import { getDeclaredContextLimit } from "../providers/runtime-providers.js";
 import { isTerminal429 } from "../providers/transport/openai.js";
@@ -126,6 +127,7 @@ import {
   type WireMode,
   type WireSpeed,
   applyWireSpeed,
+  effortNameForBudgetTokens,
   mergeWireHeaders,
   recoverBorrowedWireFields,
   shapeRequestFromWire,
@@ -2568,9 +2570,11 @@ export class ComposedHandler implements ModelHandler {
     // before, so they write into the payload itself rather than into a
     // provider envelope that 5c may wrap around it.
     // 5w. A known catalog wire decides the output limit, reasoning, mode and
-    // speed — nothing else does. It runs after every adapter and dialect (it
-    // removes whatever they emitted for those decisions) and before
-    // --model-params, which stays the user's last word.
+    // speed — nothing else does. (One input stands in for the request's own
+    // ask, an operator switch on the model's vendor, 5w-op below; the wire
+    // spells it.) It runs after every adapter and dialect (it removes whatever
+    // they emitted for those decisions) and before --model-params, which stays
+    // the user's last word.
     let wireHeaders: WireHeader[] = [];
     let wireBorrowed: string[] = [];
     let codexSpeed: WireChoices["speed"];
@@ -2584,6 +2588,28 @@ export class ComposedHandler implements ModelHandler {
         // named the swap, so a part the catalog warns about may be sent.
         acceptServedModelChange: process.env.CLAUDISH_ACCEPT_SERVED_MODEL === "1",
       };
+      // 5w-op (#641 D4). An operator switch on the model's vendor
+      // (`CLAUDISH_QWEN_THINKING`) stands in for the request's own ask. It is
+      // read here because no dialect is in a catalog connection: the wire is
+      // the only reader that reaches the upstream. Read per request, never
+      // cached — the fleet flips it during a budget crunch.
+      const operatorThinking = operatorThinkingFor(this.options.connection, choices.maxTokens);
+      if (operatorThinking) {
+        choices.operatorThinking = operatorThinking;
+        choices.reasoningOff = operatorThinking.kind === "off";
+        // Off: no level beside it. The vendor's number, on its own host: no
+        // level beside that either (the wire writes the number). Elsewhere the
+        // number is asked the way the wire asks any budget: as an effort.
+        choices.effort =
+          operatorThinking.kind === "budget" && !operatorThinking.vendorOwn
+            ? effortNameForBudgetTokens(operatorThinking.budget)
+            : undefined;
+        if (this.options.effortOverride) {
+          log(
+            `[Wire] CLAUDISH_QWEN_THINKING=${operatorThinking.label} stands in for this request: --effort ${this.options.effortOverride} is not applied`
+          );
+        }
+      }
       const markers = wireMarkerContext.getStore();
       const wireMode = this.options.wireMode ?? markers?.mode;
       const wireSpeed = this.options.wireSpeed ?? markers?.speed;

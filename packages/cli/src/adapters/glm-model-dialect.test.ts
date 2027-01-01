@@ -13,16 +13,19 @@
  * is a CONSTRUCTOR argument here (not a third `prepareRequest` argument), and
  * the reasoning knob is resolved by the catalog, not by a policy env.
  *
- * What was dropped, and why (measured on v14, not guessed):
+ * What was dropped, and what came back (measured on v14, not guessed):
  *   - `CLAUDISH_GLM_THINKING` — v14's dialect has no such policy: the env
- *     name is inert here. Its two pins are therefore not portable.
- *   - "the client's explicit disabled reaches the wire as
- *     {type:'disabled'}" — v14's `resolveEffortLevel` reads
+ *     name is inert here. Its two pins are therefore not portable. What IS
+ *     ported (#641 D4, 01/01) is the RULE behind them: a client's explicit
+ *     `thinking:{type:'disabled'}` beats an explicit effort
+ *     (`GLMModelDialect.resolveEffortLevel`), pinned in the last block below.
+ *     The environment variable is not.
+ *   - "the client's explicit disabled reaches the wire as {type:'disabled'}"
+ *     — was a real v14 gap against main's #245 fix: `resolveEffortLevel` read
  *     `output_config.effort` and `thinking.budget_tokens`, NOT
- *     `thinking.type`. A client asking `thinking:{type:'disabled'}` on the
- *     OpenAI wire therefore gets NO `thinking` field at all (GLM then reasons
- *     by default). That is a real v14 gap against main's #245 fix, reported
- *     on the #641 R1 PR — it is NOT pinned here as a virtue.
+ *     `thinking.type`, so a client asking `thinking:{type:'disabled'}` on the
+ *     OpenAI wire got NO `thinking` field at all (GLM then reasons by default),
+ *     and with an effort beside it the effort won. One rule closes both.
  */
 
 import { afterEach, describe, expect, it } from "bun:test";
@@ -86,9 +89,9 @@ describe("GLM 5.4 effort pin (CLAUDISH_GLM54_EFFORT, sent verbatim)", () => {
   });
 
   // The pin is the OPERATOR's tier: it must never land on a request whose
-  // client explicitly asked for thinking OFF. On v14 the client's own value
-  // survives instead (the off-switch itself is not applied here — the gap
-  // documented in the file header), so the pin is what this asserts.
+  // client explicitly asked for thinking OFF. Since #641 D4 the off-switch
+  // itself is applied on that ask (last block of this file); here the pin is
+  // what is asserted.
   it("does not override a client's explicit disabled ask", () => {
     process.env.CLAUDISH_GLM54_EFFORT = "medium";
     const payload: any = { reasoning_effort: "max" };
@@ -110,5 +113,160 @@ describe("GLM thinking on the OpenAI wire (v14's catalog-driven path)", () => {
       thinking: { type: "enabled", budget_tokens: 8000 },
     });
     expect(payload.thinking).toEqual({ type: "enabled" });
+  });
+});
+
+/**
+ * A dialect whose catalog answer is the stub. The base lookups read the real
+ * `~/.claudish` catalog, cold in a test: a plain dialect then knows nothing
+ * about the model, `mandatory` included. `undefined` = no catalog entry.
+ */
+class CatalogGLM extends GLMModelDialect {
+  constructor(
+    modelId: string,
+    private readonly stub: any,
+    wireFormat?: "openai-sse" | "anthropic-sse"
+  ) {
+    super(modelId, wireFormat);
+  }
+
+  protected override lookupReasoningCapability(): any {
+    return this.stub;
+  }
+
+  protected override lookupReasoningStatus(): "known" | "unknown" | undefined {
+    return this.stub ? "known" : undefined;
+  }
+}
+
+const OPTIONAL_TOGGLE = { supported: true, control: "toggle", mandatory: false };
+const MANDATORY_LADDER = {
+  supported: true,
+  control: "effort",
+  mandatory: true,
+  efforts: ["max", "high", "low"],
+  defaultEffort: "max",
+};
+const GLM_5_2 = {
+  supported: true,
+  control: "effort",
+  mandatory: false,
+  efforts: ["max", "high"],
+  defaultEffort: "max",
+};
+
+/** The client's ask in the house shape the OpenAI ingress maps it onto (#435). */
+const OFF_ASK = { thinking: { type: "disabled" } };
+/** The same ask with an effort beside it: the case the effort used to win. */
+const OFF_ASK_WITH_EFFORT = { ...OFF_ASK, output_config: { effort: "xhigh" } };
+
+describe("an explicit disabled beats an explicit effort (#641 D4 — the rule ported of CLAUDISH_GLM_THINKING)", () => {
+  it("with an effort: the off-switch reaches the wire, and the depth knob goes with it", () => {
+    const payload: any = { reasoning_effort: "xhigh" };
+    new CatalogGLM("glm-5.4", OPTIONAL_TOGGLE, "openai-sse").prepareRequest(
+      payload,
+      OFF_ASK_WITH_EFFORT
+    );
+    expect(payload.thinking).toEqual({ type: "disabled" });
+    expect(payload.reasoning_effort).toBeUndefined();
+  });
+
+  it("with no effort at all: the off-switch reaches the wire (it was no field, GLM reasoning)", () => {
+    const payload: any = {};
+    new CatalogGLM("glm-5.4", OPTIONAL_TOGGLE, "openai-sse").prepareRequest(payload, OFF_ASK);
+    expect(payload.thinking).toEqual({ type: "disabled" });
+  });
+
+  it("without the ask, the effort decides exactly as before", () => {
+    const payload: any = {};
+    new CatalogGLM("glm-5.4", OPTIONAL_TOGGLE, "openai-sse").prepareRequest(payload, {
+      output_config: { effort: "high" },
+    });
+    expect(payload.thinking).toEqual({ type: "enabled" });
+  });
+
+  it("only `disabled` is the ask: an enabled or adaptive block leaves the effort to decide", () => {
+    for (const type of ["enabled", "adaptive"]) {
+      const payload: any = {};
+      new CatalogGLM("glm-5.4", OPTIONAL_TOGGLE, "openai-sse").prepareRequest(payload, {
+        thinking: { type },
+        output_config: { effort: "high" },
+      });
+      expect(payload.thinking, type).toEqual({ type: "enabled" });
+    }
+  });
+
+  it("a model the catalog marks mandatory never receives the off-switch: its lowest rung instead", () => {
+    // Z.AI answers a disabled on glm-5.3 with `400 code 1210`.
+    for (const originalRequest of [OFF_ASK_WITH_EFFORT, OFF_ASK]) {
+      const payload: any = { reasoning_effort: "xhigh" };
+      new CatalogGLM("glm-5.3", MANDATORY_LADDER, "openai-sse").prepareRequest(
+        payload,
+        originalRequest
+      );
+      expect(payload.thinking, JSON.stringify(originalRequest)).toEqual({ type: "enabled" });
+      expect(payload.reasoning_effort, JSON.stringify(originalRequest)).toBe("low");
+    }
+  });
+
+  it("a model that rejects `thinking` altogether (glm-4-plus) still gets no field", () => {
+    const payload: any = { thinking: { type: "disabled" } };
+    new CatalogGLM("glm-4-plus", undefined, "openai-sse").prepareRequest(
+      payload,
+      OFF_ASK_WITH_EFFORT
+    );
+    expect(payload.thinking).toBeUndefined();
+  });
+
+  it("the GLM 5.4 effort pin does not land on the ask either", () => {
+    process.env.CLAUDISH_GLM54_EFFORT = "medium";
+    const payload: any = { reasoning_effort: "xhigh" };
+    new CatalogGLM("glm-5.4", OPTIONAL_TOGGLE, "openai-sse").prepareRequest(
+      payload,
+      OFF_ASK_WITH_EFFORT
+    );
+    expect(payload.thinking).toEqual({ type: "disabled" });
+    expect(payload.reasoning_effort).toBeUndefined();
+  });
+
+  it("--effort keeps precedence over the client's ask, as over any request signal", () => {
+    const dialect = new CatalogGLM("glm-5.4", OPTIONAL_TOGGLE, "openai-sse");
+    dialect.setEffortOverride("high");
+    const payload: any = {};
+    dialect.prepareRequest(payload, OFF_ASK);
+    expect(payload.thinking).toEqual({ type: "enabled" });
+  });
+
+  it("the Anthropic wire (zai@, qtoken@glm-5.2): disabled, and no level written beside it", () => {
+    // The Messages format copies the client's `thinking` into the payload as it
+    // came, and drops `output_config`; so the effort here lives in the request
+    // alone, where it used to win: the block below came back `enabled`, with a
+    // level written beside it.
+    const payload: any = { thinking: { type: "disabled" } };
+    new CatalogGLM("glm-5.2", GLM_5_2, "anthropic-sse").prepareRequest(
+      payload,
+      OFF_ASK_WITH_EFFORT
+    );
+    expect(payload.thinking).toEqual({ type: "disabled" });
+    expect(payload.output_config).toBeUndefined();
+  });
+
+  it("the Anthropic wire, mandatory: enabled at its lowest rung, never disabled", () => {
+    for (const originalRequest of [OFF_ASK_WITH_EFFORT, OFF_ASK]) {
+      const payload: any = {};
+      new CatalogGLM("glm-5.3", MANDATORY_LADDER, "anthropic-sse").prepareRequest(
+        payload,
+        originalRequest
+      );
+      expect(payload.thinking).toEqual({ type: "enabled" });
+      expect(payload.output_config?.effort).toBe("low");
+    }
+  });
+
+  it("the Anthropic wire with no catalog answer invents nothing", () => {
+    // The base's "truthful unknown": no reasoning parameter is emitted.
+    const payload: any = {};
+    new CatalogGLM("glm-9", undefined, "anthropic-sse").prepareRequest(payload, OFF_ASK);
+    expect(payload.thinking).toBeUndefined();
   });
 });

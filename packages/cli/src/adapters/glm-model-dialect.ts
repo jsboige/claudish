@@ -7,11 +7,19 @@
  *   `thinking:{type}` switch, `control: "effort"` (GLM-5.2 only, today) → the
  *   switch plus a clamped `reasoning_effort`. Pre-4.5 SKUs (glm-4, glm-4-plus,
  *   chatglm-*) reject `thinking` entirely → strip.
+ * - A client's explicit `thinking: {type: "disabled"}` beats an explicit effort
+ *   (`resolveEffortLevel`, #641 D4) — the rule ported of `main`'s
+ *   `CLAUDISH_GLM_THINKING`, whose environment variable is NOT ported.
  * - Vision support detection (sourced from model-catalog.ts)
  */
 
 import { log } from "../logger.js";
-import { type AdapterResult, BaseAPIFormat, matchesModelFamily } from "./base-api-format.js";
+import {
+  type AdapterResult,
+  BaseAPIFormat,
+  type EffortLevel,
+  matchesModelFamily,
+} from "./base-api-format.js";
 import { type ReasoningCapability, lookupModel } from "./model-catalog.js";
 
 // CLAUDISH_GLM54_EFFORT pins the `reasoning_effort` GLM 5.4 receives on the
@@ -43,6 +51,35 @@ export class GLMModelDialect extends BaseAPIFormat {
       extractedToolCalls: [],
       wasTransformed: false,
     };
+  }
+
+  /**
+   * An explicit `thinking: {type: "disabled"}` beats an explicit effort (#641
+   * D4, 01/01). This is what is ported of `main`'s `CLAUDISH_GLM_THINKING`:
+   * the RULE, not the environment variable — this base resolves GLM from the
+   * client's ask and the catalog, and reads no policy env.
+   *
+   * The base reads `output_config.effort` and `thinking.budget_tokens`, never
+   * `thinking.type`. So a client asking GLM not to reason was overridden
+   * whenever it also sent an effort, and with no effort got NO `thinking`
+   * field at all — which on the OpenAI wire means GLM reasons by default
+   * (measured 2026-08-20 against the Coding Plan: 37 output tokens with no
+   * field, 3 with `disabled`; `docs/reference/budget-failover.md`). Both cases
+   * are the client's ask lost.
+   *
+   * Here the ask reads as effort `none`, and every rule that already governs
+   * `none` governs it: the off-switch where the model has one, the lowest rung
+   * of a ladder where it does not, and never a `disabled` on a model the
+   * catalog marks `mandatory` (Z.AI answers that with `400 code 1210`). One
+   * override serves both wires, since the base's Anthropic-wire rule and this
+   * dialect's native one both start from `resolveEffortLevel`.
+   *
+   * `--effort` keeps precedence, as in the base: a pinned level is the
+   * operator's, and it wins over anything the request carries.
+   */
+  protected override resolveEffortLevel(originalRequest: any): EffortLevel | undefined {
+    if (!this.pinnedEffort && originalRequest?.thinking?.type === "disabled") return "none";
+    return super.resolveEffortLevel(originalRequest);
   }
 
   /**
