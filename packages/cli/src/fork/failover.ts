@@ -2897,6 +2897,14 @@ export function isQuotaExhaustion(status: number, body: string): boolean {
         lower.includes("balance") ||
         lower.includes("weekly") ||
         lower.includes("usage limit") ||
+        // The Codex backend's discriminator is a CODE: `usage_limit_reached` (also
+        // `organization_usage_limit_exceeded`). The official client switches on it
+        // and treats the sentence as optional. While the account held credits an
+        // exhausted week was billed on them; with none left it is refused, so the
+        // code alone must arm (#1667). Its `resets_at` is deliberately NOT read by
+        // parseResetAtFromBody: a known reset closes a step until that instant, and
+        // OpenAI restarts the week ahead of its date — the ladder re-probes sooner.
+        lower.includes("usage_limit") ||
         lower.includes("plan limit") ||
         lower.includes("exhaust")) &&
       !lower.includes("per minute") &&

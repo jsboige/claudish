@@ -1705,13 +1705,25 @@ cascade; a Pester pin holds that (`claudish-drain.Tests.ps1`).
 # #1667 — the Codex weekly bucket, read on every served response (grain 1, 2026-12-12)
 
 **An observer, not a policy.** When the OpenAI **weekly** subscription bucket is
-exhausted, the Codex backend keeps answering `200` and bills the **purchased
-(permanent) credits** instead. Every `cx@` response already says so in its
+exhausted, the Codex backend keeps answering `200` and bills the account's
+**credits** instead, as long as some are left. Every `cx@` response already says so in its
 headers — the ones `claudish quota codex` parses — but the serving path read
 none of them. Reported on the hub 11–12/12: the weekly bucket at 0 % from the
 evening until its reset (~12/12 03:55Z), about **860 credits an hour** leaving
 the balance (22 486 at 19:37Z → 16 806 at 02:13Z), and nobody saw it until the
 console was read by hand.
+
+**Those credits were a dated grant, and it has ended.** The 62 500 credits were a
+one-off gift announced by OpenAI on 2026-09-30, valid until 2026-12-31: neither
+bought nor permanent, as this page used to say. 14 326 were left unused.
+`/health` read `creditsBalance` 14 325.68 on 31/12 23:37Z, then
+`creditsHasCredits: false` and no balance on 01/01 04:49Z. From here on an
+exhausted week should be **refused**, not billed: a 429 whose discriminator is the
+code `usage_limit_reached` (read in the official client's source,
+`codex-api/src/api_bridge.rs`; not yet observed on the hub). `isQuotaExhaustion`
+arms on that code alone. The body's `resets_at` is not read, on purpose: a known
+reset closes a step until that instant, and OpenAI restarted the week ahead of its
+date six times between 25/12 and 01/01 — the backoff ladder re-probes sooner.
 
 Grain 1 reads the headers, keeps the last reading per account and says so out
 loud. **It decides nothing**: no route, no refusal, no skip, no mark. What to
