@@ -91,8 +91,9 @@ import { collectRoutedBareNames, createProxyAuthMiddleware } from "./fork/middle
 import { logRequest } from "./fork/middleware/request-logger.js";
 import { createHostnameConfig } from "./fork/server/hostname-binding.js";
 // #641 (v15 port) — the idle budget the listener is given. The value and
-// the floor it must clear live in fork/server/idle-timeout.ts.
-import { SERVER_IDLE_TIMEOUT_S } from "./fork/server/idle-timeout.js";
+// the floor it must clear live in fork/server/idle-timeout.ts, with the lift
+// that keeps the budget off a request in flight (#2170).
+import { SERVER_IDLE_TIMEOUT_S, serveWithIdleLift } from "./fork/server/idle-timeout.js";
 import {
   HOPS_HEADER,
   type RelayState,
@@ -6442,7 +6443,17 @@ export async function createProxyServer(
           // to "direct", which is what an unattributable source means.
         }
       }
-      return app.fetch(req, srv);
+      // #2170 — Bun applies `idleTimeout` to a request IN FLIGHT too: a
+      // stream that sends no byte for the budget is cut at the socket, before
+      // any of our own deadlines (first useful event 300 s, relay header
+      // 360 s, buffered forward 900 s — #1209) can produce the labelled turn.
+      // The two inference routes get the budget lifted once their answer is on
+      // the wire, and put back once that answer is over (the measurements are
+      // in idle-timeout.ts). Not before: a request body still uploading keeps
+      // the budget, so one that never completes is closed by the server — a
+      // drain counts on it. Every other route is returned as it was: the same
+      // promise, no wrapper.
+      return serveWithIdleLift(req, srv, SERVER_IDLE_TIMEOUT_S, () => app.fetch(req, srv));
     },
     port,
     // Fork extension (#641 G2): configurable bind — the hub and sidecar
