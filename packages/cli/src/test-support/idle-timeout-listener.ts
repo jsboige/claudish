@@ -45,11 +45,11 @@ import { serveWithIdleLift } from "../fork/server/idle-timeout.js";
 const budgetS = Number(process.argv[2]);
 const answerDelayMs = Number(process.argv[3]);
 const shape = process.argv[4] ?? "buffered";
-// Below about 5 s the runtime's 4 s timer tick cuts even an active stream
-// (measured 01/01/2027, issue #2170's body): the measurement would be noise.
+// Below about 5 s even an active stream is cut (#2170's own first bench, in
+// its body: a 4 s timer tick): the measurement would be noise.
 if (!(budgetS >= 5) || !Number.isFinite(answerDelayMs) || answerDelayMs < 0) {
   console.error(
-    "usage: bun run idle-timeout-listener.ts <budgetSeconds (5 or more)> <answerDelayMs> <buffered|stream>"
+    "usage: bun run idle-timeout-listener.ts <budgetSeconds (5 or more)> <answerDelayMs> <buffered|stream|latefirst|body>"
   );
   process.exit(2);
 }

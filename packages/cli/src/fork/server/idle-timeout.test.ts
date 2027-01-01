@@ -15,8 +15,8 @@
  *      (`test-support/idle-timeout-listener.ts`), a raw socket as the client.
  *
  * WHAT THE RUNTIME DOES, MEASURED 01/01/2027 (bun 1.4.5, the fleet image, and
- * 1.3.13; budget 10 s, which the runtime checks every 4 s — the same result
- * on both, within 80 ms). WITHOUT the lift:
+ * 1.3.13; budget 10 s — the same result on both, within 80 ms). WITHOUT the
+ * lift:
  *
  *   request             answer                          what happens
  *   ------------------  ------------------------------  --------------------------
@@ -35,9 +35,11 @@
  *
  *   lift without the restore, then idle                 NEVER closed by the server
  *   lift and restore, then idle                         closed 9.4 s to 12 s after
- *                                                       the answer: the budget back,
- *                                                       240 s to 306 s in production,
- *                                                       against the front's 110 s
+ *                                                       the answer: the budget back.
+ *                                                       At the production budget:
+ *                                                       255.8 s (bun 1.4.5) and
+ *                                                       256.2 s (1.3.13), against
+ *                                                       the front's 110 s
  *
  * The three cuts are the defect, and each has a pin below that is RED without
  * the lift. The delivered line is issue #2170's own acceptance shape — the
@@ -287,9 +289,9 @@ describe("#2170 the lift, on a recording server", () => {
 });
 
 // ---------------------------------------------------------------------------
-// The real runtime. Bun checks its idle timer every 4 s, so a cut lands
-// between the budget and one tick past it: every answer below is due PAST the
-// tick, where a lifted request must still be answered.
+// The real runtime. With a budget of 10 s the cut lands at 12.0 s (measured;
+// #2170's body speaks of a 4 s timer tick), so every answer below is due at
+// 15 s — past it, where a lifted request must still be answered.
 // ---------------------------------------------------------------------------
 
 const BUDGET_S = 10;
@@ -532,7 +534,7 @@ describe("#2170 the lift on the real runtime (Bun.serve in a child process, budg
         });
         // Bun calls `fetch` when the headers are in, so the lift is already on
         // while the body travels: without it the runtime closes the connection
-        // at the first tick past the budget, before any answer exists.
+        // at 12.0 s with this budget, before any answer exists.
         expect(reading.headAtMs).toBeGreaterThanOrEqual(PAST_THE_TICK_MS);
         expect(reading.answers).toBe(1);
         expect(reading.text).toContain('"body":"{}"');
@@ -572,8 +574,8 @@ describe("#2170 the lift on the real runtime (Bun.serve in a child process, budg
     "the budget is back once the answer is over: the connection is reused, then closed by the server",
     async () => {
       const listener = await startListener(300, "buffered");
-      // Measured: 9.4 s to 12 s after the answer. The bound leaves two more
-      // ticks to a loaded runner.
+      // Measured: 9.4 s to 12 s after the answer. The bound leaves 10 s more
+      // to a loaded runner.
       const eofWaitMs = (BUDGET_S + 12) * 1000;
       try {
         const reading = await keepAliveRead(listener.port, {
@@ -588,8 +590,10 @@ describe("#2170 the lift on the real runtime (Bun.serve in a child process, budg
         // And it is not left at `0`: with no restore the server never closes it.
         expect(reading.closedAtMs).not.toBeNull();
         const idleLifeMs = reading.closedAtMs! - reading.lastAnswerAtMs!;
-        // Measured: the budget back, plus or minus one 4 s tick. Never so soon
-        // that the front could pick a connection about to close (#2166).
+        // Measured at this budget: 9.4 s to 12 s after the answer; at the
+        // production budget of 255 s: 255.8 s (bun 1.4.5), 256.2 s (1.3.13).
+        // Never so soon that the front could pick a connection about to
+        // close (#2166).
         expect(idleLifeMs).toBeGreaterThan((BUDGET_S - 2) * 1000);
         expect(idleLifeMs).toBeLessThan(eofWaitMs);
       } finally {

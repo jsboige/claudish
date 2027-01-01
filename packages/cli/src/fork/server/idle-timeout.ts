@@ -36,7 +36,9 @@
  * second half is not optional: the `0` outlives the request on the connection
  * (the issue's bench on 1.4.5: same connection, answer at 30.0 s, still open
  * 30 s later with a budget of 10 s), so a connection left at `0` is never
- * closed by the server — only by the client or by the front.
+ * closed by the server — only by the client or by the front. With both, a
+ * connection is closed 255.8 s after its last answer at this budget (bun
+ * 1.4.5; 256.2 s on 1.3.13): above the front's 110 s, so no race with it.
  */
 
 /** The front's idle window (110 s) plus the margin a probe needs to win. */
