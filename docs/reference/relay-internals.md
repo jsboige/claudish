@@ -784,6 +784,32 @@ the truth table, the carry), and the route-level
 `proxy-server-upstream-error-marker.test.ts` (15: both ingresses through the real
 `createProxyServer`). Mutation pass on the PR: 14 mutants, 14 killed.
 
+## 2026-12-31 — the server closed idle connections before the front did (#1673)
+
+**What was measured.** The proxy inherited the runtime's default: it announces
+`Keep-Alive: timeout=5` and closes an idle connection **5.99 s** after its last answer (six
+connections out of six, both local paths). WinHTTP, the library behind IIS/ARR, keeps an idle
+pooled connection **110 s**. So the hub was always the side that closed, and a request sent at
+that moment left on a dead connection.
+
+**What it looks like.** WinHTTP answers **12152** when a reused connection closes without a
+byte of answer (reproduced with a local stub, POST and GET alike). IIS logged that code for four
+502 seen by po-2027 on 30 and 31/12 (63, 153 and 467 ms as 502.3, 14 ms as 502.6), and the hub's
+ledger holds nothing for requests of this kind: the 502 is written by the front, before the hub.
+On the live hub, aiming at the instant, 7 connections out of 100 reused between 5.97 and 6.01 s
+got no answer; the window is about 4 ms wide on the direct path.
+
+**What is not established.** That the 502 of the #1673 readings all come from here. The code and
+the short durations fit; a request that waited seconds before its 502 does not fit by itself, and
+a hub stop or a Docker blip produces 12152 too. The count of 12152 per day in the site 49 log,
+before and after the change, is what decides.
+
+**The change.** `fork/server/keep-alive.ts` sets the server's idle timeout to **130 s**, above
+WinHTTP's 110 s: the front is then the one that closes. `CLAUDISH_KEEPALIVE_TIMEOUT_MS` (read at
+server start, `5000` = the previous behaviour, anything outside 1 000–3 600 000 = the default).
+A stop is not slower: `shutdown()` closes idle connections at once. bun 1.3 ignores the field;
+the image runs 1.4, which obeys it.
+
 ## The `:18182` pipe's launcher — logon-only, and the guard that replaces it (Q65)
 
 The façade's forwarder (`D:\Production\claudish-relay-po2025\relay.js`, a raw TCP
