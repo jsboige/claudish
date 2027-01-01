@@ -33,6 +33,16 @@
  * pins, re-written against this module (the behaviour is unchanged: #1825's
  * cooldown and the recovery-grace yield were already here).
  *
+ * The #1911 backoff / reset-time / dwell lot brings 44 more of `main`'s pins
+ * under `main`'s titles, test-only like the rest: `per-step backoff`, #553's
+ * own-capacity class, `reset-time awareness`, #276's forfeit and #619's
+ * earlier-step yield. Four of `parseResetAtFromBody`'s eleven titles already
+ * live here under `#822 — the UTC+8 candidate reads Z.AI's reset`; the seven
+ * others are brought, not repeated. Three `#619` bodies assert more than
+ * `main`'s (the yield line, the pin's instant): with `main`'s bodies they stay
+ * green under the very mutation their comment names — each is marked where
+ * it stands.
+ *
  * Test names are `main`'s, so the next sync can diff the two files by name.
  * Nothing else of `main`'s file is brought: what it pins that v14 does not
  * have is listed in the R1 PR body.
@@ -42,6 +52,7 @@ import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { readFileSync } from "node:fs";
 import {
   BUSY_HOLDS_MAX,
+  DWELL_TOMBSTONES_MAX,
   type DelegationOwner,
   type FailoverStep,
   NATIVE_BUCKET,
@@ -4553,5 +4564,819 @@ describe("dwell — nominal-recovery yield", () => {
     });
     const yields = writes.filter((w) => w.includes("DWELL sonnet") && w.includes("yielded")).length;
     expect(yields).toBe(0); // not one yield under a live wall
+  });
+});
+
+// ── #1911, the backoff / reset-time / dwell lot ───────────────────────────────
+//
+// `main`'s pins under `main`'s titles, re-written against this module. Test-only:
+// every behaviour below was already implemented here — the per-step ladder and
+// its episode rule (#553), the own-capacity class (#553 defect 2), reset-time
+// awareness, the non-quota forfeit (#276) and the earlier-step yield (#619).
+// `reset-time awareness` keeps `main`'s nesting; of the four describes `main`
+// files under it, this lot carries two — `stepFailBodyClass` and the
+// config-declared resets are not in it.
+
+// ── Per-step backoff ───────────────────────────────────────────────────────────
+
+describe("per-step backoff", () => {
+  const realNow = Date.now;
+  let clock = 1_000_000;
+
+  beforeEach(() => {
+    clock = 1_000_000;
+    Date.now = () => clock;
+    initFailover({ ...OPUS_CASCADE, CLAUDISH_FAILOVER_ACTIVE: "opus" });
+  });
+  afterEach(() => {
+    Date.now = realNow;
+  });
+
+  it("a single failure TTLs the step for ~10 minutes", () => {
+    markStepFailed("opus", 0, "once");
+    clock += 9 * 60 * 1000; // 9 min — within 10 min TTL
+    expect(resolveFailoverTarget("opus").stepIndex).toBe(1); // step 0 skipped
+    clock += 2 * 60 * 1000; // 11 min total — past 10 min TTL
+    expect(resolveFailoverTarget("opus").stepIndex).toBe(0); // step 0 probed again
+  });
+
+  it("two failure EPISODES extend the TTL to ~30 minutes", () => {
+    markStepFailed("opus", 0, "one");
+    clock += 11 * 60 * 1000; // bench elapsed — the re-probe fails: a second episode
+    markStepFailed("opus", 0, "two");
+    clock += 20 * 60 * 1000; // 20 min — within 30 min TTL
+    expect(resolveFailoverTarget("opus").stepIndex).toBe(1);
+    clock += 15 * 60 * 1000; // 35 min total — past 30 min TTL
+    expect(resolveFailoverTarget("opus").stepIndex).toBe(0);
+  });
+
+  // #553: N requests in flight on one step that fail together are ONE episode.
+  // Measured on the hub 20/10 00:19Z: Kimi (haiku[1]) count 2 → 4 (a 4 h bench)
+  // within one second; the cascade then paid DeepSeek PAYG for those hours.
+  it("#553: concurrent failures on a benched step climb ONE rung, not N", () => {
+    for (let i = 0; i < 5; i++) markStepFailed("opus", 0, `in-flight ${i}`);
+    clock += 9 * 60 * 1000;
+    expect(resolveFailoverTarget("opus").stepIndex).toBe(1); // still benched
+    clock += 2 * 60 * 1000; // 11 min — first rung (10 min), not the fifth (24 h)
+    expect(resolveFailoverTarget("opus").stepIndex).toBe(0);
+  });
+
+  it("#553: a late in-flight failure refreshes the bench without escalating it", () => {
+    markStepFailed("opus", 0, "first");
+    clock += 5 * 60 * 1000; // a long stream selected before the bench dies now
+    markStepFailed("opus", 0, "late in-flight");
+    clock += 9 * 60 * 1000; // 14 min after the first, 9 after the refresh
+    expect(resolveFailoverTarget("opus").stepIndex).toBe(1);
+    clock += 2 * 60 * 1000; // 11 min after the refresh — still the 10 min rung
+    expect(resolveFailoverTarget("opus").stepIndex).toBe(0);
+  });
+
+  it("#553: a failure while a known reset is pending is the same episode", () => {
+    const resetAt = new Date(clock + 2 * 3600_000);
+    markStepFailed("opus", 0, "wall with a reset", resetAt);
+    clock = resetAt.getTime() - 5 * 60_000; // TTL rung long gone, the reset still binds
+    markStepFailed("opus", 0, "in-flight while walled", resetAt);
+    clock = resetAt.getTime() + 6 * 60_000; // reset passed, 11 min after the last failure
+    // FIRST rung (10 min) from the last failure → probeable; a second rung (30 min)
+    // would still hold the step here.
+    expect(resolveFailoverTarget("opus").stepIndex).toBe(0);
+  });
+
+  it("#553: a failure on a DIFFERENT concrete is a new episode", () => {
+    markStepFailed("opus", 0, "on A", undefined, { concrete: "prov@model-a" });
+    markStepFailed("opus", 0, "on B", undefined, { concrete: "prov@model-b" });
+    clock += 11 * 60 * 1000; // past the first rung
+    expect(resolveFailoverTarget("opus").stepIndex).toBe(1); // second rung holds
+    clock += 20 * 60 * 1000; // 31 min — past the second rung
+    expect(resolveFailoverTarget("opus").stepIndex).toBe(0);
+  });
+
+  it("#553: the held mark says so in the [Failover] line", () => {
+    const lines = captureStderr(() => {
+      markStepFailed("opus", 0, "first");
+      markStepFailed("opus", 0, "concurrent");
+    });
+    const step = lines.filter((l) => l.includes("[Failover] step opus[0]"));
+    expect(step.length).toBe(2);
+    expect(step[0]).toContain("count=1 ttl=");
+    expect(step[1]).toContain("count=1 (same episode) ttl=");
+  });
+
+  it("step failures survive the role-arm TTL cycle (the corrected invariant)", () => {
+    // Re-arm implicitly via AUTO so we can cycle the role-arm TTL.
+    resetFailoverForTests();
+    initFailover({ ...OPUS_CASCADE, CLAUDISH_FAILOVER_AUTO: "1" });
+    expect(armFailover("opus", "weekly wall")).toBe(true);
+    markStepFailed("opus", 0, "qwen weekly");
+    clock += 11 * 60 * 1000; // first bench elapsed; the re-probe fails too
+    markStepFailed("opus", 0, "qwen weekly"); // second episode: count=2 → 30 min TTL
+    // Advance past the 10-min role-arm TTL; the role disarms then re-arms, but the
+    // step's 30-min backoff must hold — Qwen must not be re-probed every 10 min.
+    clock += 11 * 60 * 1000;
+    expect(isFailoverActive("opus")).toBe(false); // role-arm expired
+    expect(armFailover("opus", "still walled")).toBe(true); // re-arm (nominal probe failed)
+    expect(resolveFailoverTarget("opus").stepIndex).toBe(1); // step 0 STILL skipped
+  });
+});
+
+// ── #553 defect 2: own-capacity backoff class ──────────────────────────────────
+//
+// A step declared `!own` is OUR OWN capacity: it has no credit to exhaust, it
+// saturates or is down, and retrying it is free. Its non-quota failures bench it on
+// the short capped ladder (30 s → 2 m → 5 m) instead of the quota-sized one, whose
+// first rung (10 min) sent the whole haiku lane to the paid steps for 10 minutes per
+// episode (measured 19→20/10: 41 × 502 from our own vLLM front).
+
+describe("#553 defect 2: own-capacity backoff", () => {
+  const realNow = Date.now;
+  let clock = 1_000_000;
+
+  const OWN_CASCADE = {
+    CLAUDISH_FAILOVER_OPUS: "vllm-myia@swift-1.5-27b:8!own>deepseek@deepseek-payg",
+    CLAUDISH_FAILOVER_OPUS_LABEL: "own swift>DeepSeek PAYG",
+  } as NodeJS.ProcessEnv;
+
+  beforeEach(() => {
+    clock = 1_000_000;
+    Date.now = () => clock;
+    initFailover({ ...OWN_CASCADE, CLAUDISH_FAILOVER_ACTIVE: "opus" });
+  });
+  afterEach(() => {
+    Date.now = realNow;
+  });
+
+  it("pin 1 + 4: the class is stripped before the grammar, so concurrency still parses", () => {
+    const step = getFailoverRule("opus")!.steps[0];
+    expect(step.target).toBe("vllm-myia@swift-1.5-27b:8"); // suffix gone, `:8` kept
+    expect(step.ownBackoff).toBe(true);
+    expect(step.label).toBe("own swift"); // the label is the operator's own text
+  });
+
+  it("pin 1: a non-quota failure benches an own step 30s, then 2m, then 5m, capped", () => {
+    markStepFailed("opus", 0, "own 502", undefined, { nonQuota: true });
+    clock += 29_000; // 29 s — still benched
+    expect(resolveFailoverTarget("opus").stepIndex).toBe(1);
+    clock += 2_000; // 31 s — the first rung is over, re-probe
+    expect(resolveFailoverTarget("opus").stepIndex).toBe(0);
+
+    markStepFailed("opus", 0, "own 502 again", undefined, { nonQuota: true }); // episode 2
+    clock += 119_000; // 1 min 59 s — within the 2 min rung
+    expect(resolveFailoverTarget("opus").stepIndex).toBe(1);
+    clock += 2_000;
+    expect(resolveFailoverTarget("opus").stepIndex).toBe(0);
+
+    markStepFailed("opus", 0, "own 502 third", undefined, { nonQuota: true }); // episode 3
+    clock += 299_000;
+    expect(resolveFailoverTarget("opus").stepIndex).toBe(1);
+    clock += 2_000;
+    expect(resolveFailoverTarget("opus").stepIndex).toBe(0);
+
+    markStepFailed("opus", 0, "own 502 fourth", undefined, { nonQuota: true }); // episode 4
+    clock += 299_000; // CAP: the fourth episode is still 5 min, never a quota rung
+    expect(resolveFailoverTarget("opus").stepIndex).toBe(1);
+    clock += 2_000;
+    expect(resolveFailoverTarget("opus").stepIndex).toBe(0);
+  });
+
+  it("pin 2: a QUOTA-shaped failure on an own step keeps the default ladder", () => {
+    // Same step, no `nonQuota` flag: the classifier called it quota, and the
+    // declaration must never overrule the classifier.
+    markStepFailed("opus", 0, "quota wall on our own step");
+    clock += 9 * 60_000; // 9 min — the own 30 s rung is long gone, the 10 min one holds
+    expect(resolveFailoverTarget("opus").stepIndex).toBe(1);
+    clock += 2 * 60_000;
+    expect(resolveFailoverTarget("opus").stepIndex).toBe(0);
+  });
+
+  it("pin 3: the class does not travel through `role:` delegation", () => {
+    initFailover({
+      CLAUDISH_FAILOVER_OPUS: "role:sonnet!own",
+      CLAUDISH_FAILOVER_SONNET: "vllm-myia@swift-1.5-27b>deepseek@deepseek-payg",
+      CLAUDISH_FAILOVER_ACTIVE: "opus",
+    });
+    // The DECLARING step carries the class…
+    expect(getFailoverRule("opus")!.steps[0].ownBackoff).toBe(true);
+    expect(getFailoverRule("opus")!.steps[0].roleRef).toBe("sonnet");
+    // …the resolved role's own steps keep the default ladder.
+    expect(getFailoverRule("sonnet")!.steps[0].ownBackoff).toBeUndefined();
+  });
+
+  it("pin 5: an unknown class warns, strips, and keeps the default ladder", () => {
+    const lines = captureStderr(() => {
+      initFailover({
+        CLAUDISH_FAILOVER_OPUS: "vllm-myia@swift-1.5-27b!fast>deepseek@deepseek-payg",
+        CLAUDISH_FAILOVER_ACTIVE: "opus",
+      });
+    });
+    const step = getFailoverRule("opus")!.steps[0];
+    expect(step.target).toBe("vllm-myia@swift-1.5-27b"); // stripped, still routable
+    expect(step.ownBackoff).toBeUndefined();
+    expect(lines.join("")).toContain("unknown step class '!fast'");
+  });
+
+  it("pin 6: CLAUDISH_FAILOVER_OWN_BACKOFF=0 reverts to the default ladder, suffix still parses", () => {
+    const lines = captureStderr(() => {
+      initFailover({
+        ...OWN_CASCADE,
+        CLAUDISH_FAILOVER_OWN_BACKOFF: "0",
+        CLAUDISH_FAILOVER_ACTIVE: "opus",
+      });
+    });
+    const step = getFailoverRule("opus")!.steps[0];
+    expect(step.target).toBe("vllm-myia@swift-1.5-27b:8"); // parseable as ever
+    expect(step.ownBackoff).toBeUndefined();
+    expect(lines.join("")).toContain("'!own' declared but ignored");
+    markStepFailed("opus", 0, "own 502", undefined, { nonQuota: true });
+    clock += 9 * 60_000; // the default 10 min rung holds (not the own 30 s one)
+    expect(resolveFailoverTarget("opus").stepIndex).toBe(1);
+  });
+
+  it("pin 7: the wall-surface re-probe horizon reads the RECORDED ladder — an own bench is announced in 30 s, never 10 min", () => {
+    // Third read site (review of 05:1xZ, blocking m3): `earliestWalledReprobeAt`
+    // feeds the retry-after of the wall-surface 429, and Claude Code sleeps for
+    // what it announces. Re-deriving the ladder at read time here would tell the
+    // client to wait 600 s through a bench that ends in 30 — twenty times longer
+    // than the mark says.
+    markStepFailed("opus", 0, "own 502", undefined, { nonQuota: true });
+    expect(earliestWalledReprobeAt("opus")!.getTime() - clock).toBe(30_000);
+
+    // The READ side takes the class from the failure RECORD, never from the
+    // declaration: a mark the classifier called QUOTA on the same own step keeps
+    // the 10-min rung, exactly like an ordinary step.
+    markStepFailed("opus", 0, "quota-shaped on our own step");
+    expect(earliestWalledReprobeAt("opus")!.getTime() - clock).toBe(600_000);
+  });
+});
+
+// ── Reset-time awareness ───────────────────────────────────────────────────────
+//
+// A wall with a KNOWN lift date (Mistral subscription → Sept 1, Qwen plan →
+// "reset at 08-25 22:28:00 UTC") must not burn a probe every 24h until then, and
+// MUST be probed the moment it lifts so the recovered budget is consumed.
+
+describe("reset-time awareness", () => {
+  const realNow = Date.now;
+  let clock = 1_000_000;
+
+  beforeEach(() => {
+    clock = 1_000_000;
+    Date.now = () => clock;
+  });
+  afterEach(() => {
+    Date.now = realNow;
+  });
+
+  // The seven of `main`'s eleven this file did not carry. The other four — the
+  // UTC+8 candidate's acceptance, its decline of a reset implausible under both
+  // readings, the real 2026-11-02 bodies and the kill switch — live under
+  // `#822 — the UTC+8 candidate reads Z.AI's reset`, above.
+  describe("parseResetAtFromBody", () => {
+    it("parses the Qwen absolute form (MM-DD HH:mm:ss UTC, year implied)", () => {
+      const year = new Date().getUTCFullYear();
+      const got = parseResetAtFromBody(
+        '{"code":"Throttling.AllocationQuota","message":"The 1-week quota is exhausted. The quota will reset at 08-25 22:28:00 UTC."}'
+      );
+      expect(got?.getTime()).toBe(Date.UTC(year, 7, 25, 22, 28, 0));
+    });
+
+    it("rolls a >1-day-past date forward one year (Dec→Jan rollover)", () => {
+      clock = Date.UTC(new Date().getUTCFullYear(), 7, 15); // mid-August
+      const got = parseResetAtFromBody("The quota will reset at 01-02 03:04:05 UTC");
+      expect(got?.getTime()).toBe(Date.UTC(new Date().getUTCFullYear() + 1, 0, 2, 3, 4, 5));
+    });
+
+    it("parses the MiniMax relative form (days + hours)", () => {
+      const got = parseResetAtFromBody("Weekly limit Resets in 2 days 13 hr Total quota");
+      expect(got?.getTime()).toBe(clock + 2 * 24 * 3600_000 + 13 * 3600_000);
+    });
+
+    // Z.AI / GLM: four-digit year, and NO timezone marker. The branch reads it as
+    // UTC but refuses any value the message's own stated window cannot justify, so
+    // it is safe whichever offset Z.AI actually means. See parseResetAtFromBody.
+    it("parses the GLM 1308 form (YYYY-MM-DD HH:mm:ss, no timezone) inside its stated window", () => {
+      const got = parseResetAtFromBody(
+        '{"error":{"code":"1308","message":"Usage limit reached for 5 hour. Your limit will reset at 1970-01-01 03:16:40"}}'
+      );
+      expect(got?.getTime()).toBe(clock + 3 * 3600_000);
+    });
+
+    it("declines a GLM reset well in the past (skew tolerance is minutes, not hours)", () => {
+      const got = parseResetAtFromBody(
+        '{"error":{"code":"1308","message":"Usage limit reached for 5 hour. Your limit will reset at 1969-12-31 23:46:40"}}'
+      );
+      expect(got).toBeUndefined();
+    });
+
+    it("bounds an unstated window at 7 days rather than trusting it outright", () => {
+      expect(parseResetAtFromBody("Your limit will reset at 1970-01-02 00:16:40")?.getTime()).toBe(
+        clock + 24 * 3600_000
+      );
+      expect(parseResetAtFromBody("Your limit will reset at 1970-01-10 00:16:40")).toBeUndefined();
+    });
+
+    it("returns undefined for silent bodies (Mistral 402, Anthropic cap, plain 429)", () => {
+      expect(
+        parseResetAtFromBody(
+          '{"detail":"Check your subscription on https://admin.mistral.ai/subscription"}'
+        )
+      ).toBeUndefined();
+      expect(
+        parseResetAtFromBody(
+          '{"type":"error","error":{"type":"rate_limit_error","message":"This request would exceed your account\'s rate limit. Please try again later."}}'
+        )
+      ).toBeUndefined();
+      expect(
+        parseResetAtFromBody('{"error":{"message":"Rate limit exceeded, retry in 3s"}}')
+      ).toBeUndefined();
+      expect(parseResetAtFromBody("")).toBeUndefined();
+    });
+  });
+
+  describe("skip-until-reset / consume-on-reset", () => {
+    const SEPT1 = new Date(Date.UTC(2026, 8, 1)); // 2026-09-01T00:00:00Z
+
+    it("holds the step failed past the 24h backoff cap but before the reset", () => {
+      initFailover({ ...OPUS_CASCADE, CLAUDISH_FAILOVER_ACTIVE: "opus" });
+      markStepFailed("opus", 0, "subscription wall", SEPT1);
+      clock += 2 * 24 * 3600_000; // 2 days — past even the 24h backoff cap, before Sept 1
+      expect(resolveFailoverTarget("opus").stepIndex).toBe(1); // STILL skipped — the regression the 24h cap failed
+    });
+
+    it("re-probes the step the moment the reset passes (consume-on-reset)", () => {
+      initFailover({ ...OPUS_CASCADE, CLAUDISH_FAILOVER_ACTIVE: "opus" });
+      markStepFailed("opus", 0, "subscription wall", SEPT1);
+      clock = SEPT1.getTime() + 60_000; // just past the reset
+      expect(resolveFailoverTarget("opus").stepIndex).toBe(0);
+    });
+
+    it("falls back to the config-declared reset when the body is silent", () => {
+      initFailover({
+        ...OPUS_CASCADE,
+        CLAUDISH_FAILOVER_ACTIVE: "opus",
+        CLAUDISH_FAILOVER_OPUS_RESET: "2026-09-01T00:00:00Z>",
+      } as NodeJS.ProcessEnv);
+      markStepFailed("opus", 0, "Mistral 402, silent body"); // no bodyResetAt → step.resetAt applies
+      clock += 2 * 24 * 3600_000;
+      expect(resolveFailoverTarget("opus").stepIndex).toBe(1);
+      clock = SEPT1.getTime() + 60_000;
+      expect(resolveFailoverTarget("opus").stepIndex).toBe(0);
+    });
+
+    it("body-parsed reset WINS over an earlier config-declared one", () => {
+      initFailover({
+        ...OPUS_CASCADE,
+        CLAUDISH_FAILOVER_ACTIVE: "opus",
+        CLAUDISH_FAILOVER_OPUS_RESET: "2026-09-01T00:00:00Z>",
+      } as NodeJS.ProcessEnv);
+      const aug25 = new Date(clock + 3 * 24 * 3600_000);
+      markStepFailed("opus", 0, "qwen wall names its own date", aug25);
+      // Past Aug 25 (body) but before Sept 1 (config): the live body knew better.
+      clock = aug25.getTime() + 60_000;
+      expect(resolveFailoverTarget("opus").stepIndex).toBe(0);
+    });
+
+    it("resetStepSuccess clears the reset — a recovered step serves again immediately", () => {
+      initFailover({ ...OPUS_CASCADE, CLAUDISH_FAILOVER_ACTIVE: "opus" });
+      markStepFailed("opus", 0, "subscription wall", SEPT1);
+      resetStepSuccess("opus", 0);
+      expect(resolveFailoverTarget("opus").stepIndex).toBe(0); // not held by the stale reset date
+    });
+
+    // Production 2026-09-01: sonnet step0 (Mistral) reached count=96 in three hours
+    // the morning after its declared 09-01 reset. A past resetAt returned false
+    // outright, so the step was permanently EXEMPT from backoff: each wall re-marked
+    // it and the very next request re-selected it. handleWithCascade then burned all
+    // `steps.length + 1` attempts on the same dead step and surfaced its 402 to the
+    // client — every sonnet lane in the fleet down, with two healthy steps beneath.
+    it("re-probes ONCE after the reset, then backs off again when the wall is still up", () => {
+      initFailover({ ...OPUS_CASCADE, CLAUDISH_FAILOVER_ACTIVE: "opus" });
+      markStepFailed("opus", 0, "subscription wall", SEPT1);
+      clock = SEPT1.getTime() + 60_000;
+      expect(resolveFailoverTarget("opus").stepIndex).toBe(0); // the consume-on-reset probe
+
+      // The probe fails: the subscription was NOT renewed (or was spent same-day).
+      markStepFailed("opus", 0, "402 again, right after the declared reset", SEPT1);
+      // The stale date must NOT exempt the step from backoff any more.
+      expect(resolveFailoverTarget("opus").stepIndex).toBe(1);
+
+      // And it stays skipped for the ordinary backoff rung, not forever. This is the
+      // SECOND wall for this step, so the rung is BACKOFF_MS[1] = 30 min, not 10.
+      clock += 29 * 60_000;
+      expect(resolveFailoverTarget("opus").stepIndex).toBe(1);
+      clock += 2 * 60_000; // past the 30-min rung
+      expect(resolveFailoverTarget("opus").stepIndex).toBe(0);
+    });
+
+    it("a reset date already in the past never exempts a walled step from backoff", () => {
+      initFailover({ ...OPUS_CASCADE, CLAUDISH_FAILOVER_ACTIVE: "opus" });
+      const yesterday = new Date(clock - 24 * 3600_000);
+      markStepFailed("opus", 0, "wall whose declared reset already elapsed", yesterday);
+      expect(resolveFailoverTarget("opus").stepIndex).toBe(1); // backoff governs, not the stale date
+    });
+  });
+});
+
+// #276 — measured on the hub 23/10: a non-quota 400 on sonnet step 0
+// (`data_inspection_failed`) advanced the walk AND the resolution re-pinned the
+// session at the NEXT step — the PAYG tail — where the renewed dwell held it for
+// hours while the nominal sat healthy at 47%: no pinned session ever probed the
+// nominal, so no recovery stamp (#294) ever landed either. The pin was the only
+// thing outliving the 10-min bucket wall, and it did.
+describe("#276 — non-quota step death forfeits the dwell", () => {
+  const ENV = {
+    CLAUDISH_FAILOVER_SONNET: "ds@deepseek-v4-flash>ds@deepseek-payg",
+    CLAUDISH_FAILOVER_SONNET_LABEL: "Flash>PAYG",
+    CLAUDISH_FAILOVER_AUTO: "1",
+    // 1 h: the pin must not be what outlives the 10-min bucket wall — the
+    // incident shape (a default 10-min dwell would lapse with the wall and
+    // hide the defect).
+    CLAUDISH_FAILOVER_SESSION_DWELL_MS: "3600000",
+  } as NodeJS.ProcessEnv;
+
+  const realNow = Date.now;
+  let clock = 1_000_000;
+
+  beforeEach(() => {
+    clock = 1_000_000;
+    Date.now = () => clock;
+    initFailover(ENV);
+  });
+  afterEach(() => {
+    Date.now = realNow;
+  });
+
+  it("measured case: successor serves unpinned; after the wall expires the session returns to the NOMINAL, not the PAYG tail", () => {
+    expect(armFailover("sonnet", "HTTP 429 weekly limit")).toBe(true);
+    expect(resolveFailoverTargetForSession("sonnet", "sess-276").stepIndex).toBe(0);
+    expect(getSessionDwellPinForTests("sonnet", "sess-276")?.stepIndex).toBe(0);
+    // The 12:31Z shape: non-quota, non-wiring (400 data_inspection_failed).
+    markStepFailed("sonnet", 0, "HTTP 400 (non-quota) from step 0", undefined, { nonQuota: true });
+    // While the wall holds, the walk still fail-forwards to step 1 (PAYG) —
+    // but the dwell is FORFEITED, not re-pinned: the step is broken, not walled.
+    const advanced = resolveFailoverTargetForSession("sonnet", "sess-276");
+    expect(advanced.stepIndex).toBe(1);
+    expect(advanced.step?.target).toBe("ds@deepseek-payg");
+    expect(getSessionDwellPinForTests("sonnet", "sess-276")).toBeNull();
+    // The SIBLING resolution of the same cascade attempt (the loop resolves
+    // twice per attempt — swap + loop read) must not re-pin either: that is
+    // the tombstone's job, and without it the fix is erased in-request.
+    expect(resolveFailoverTargetForSession("sonnet", "sess-276").stepIndex).toBe(1);
+    expect(getSessionDwellPinForTests("sonnet", "sess-276")).toBeNull();
+    // The wall expires (10-min TTL). An unpinned session rejoins the general
+    // resolution: nominal. Without the forfeit, the re-pinned step-1 pin (1 h)
+    // holds past the expiry — the measured defect.
+    clock += 11 * 60 * 1000;
+    expect(resolveFailoverTargetForSession("sonnet", "sess-276").stepIndex).toBe(-1);
+  });
+
+  it("negative: a QUOTA death still re-pins the successor — the dwell holds past the wall expiry (genuine advancement)", () => {
+    expect(armFailover("sonnet", "wall")).toBe(true);
+    expect(resolveFailoverTargetForSession("sonnet", "sess-q").stepIndex).toBe(0);
+    markStepFailed("sonnet", 0, "flash weekly"); // quota-class — no flag
+    const advanced = resolveFailoverTargetForSession("sonnet", "sess-q");
+    expect(advanced.stepIndex).toBe(1);
+    expect(getSessionDwellPinForTests("sonnet", "sess-q")?.stepIndex).toBe(1); // re-pinned deeper
+    clock += 11 * 60 * 1000;
+    // The pin holds through the wall expiry — the anti-flap core, untouched.
+    expect(resolveFailoverTargetForSession("sonnet", "sess-q").stepIndex).toBe(1);
+  });
+
+  it("negative: a wiring fault never marks the step — the pin holds, nothing arms", () => {
+    expect(armFailover("sonnet", "wall")).toBe(true);
+    expect(resolveFailoverTargetForSession("sonnet", "sess-w").stepIndex).toBe(0);
+    // 401/404 surface BEFORE markStepFailed on the proxy site (STEP-WIRING) —
+    // the step record and the pin are untouched by design.
+    expect(isWiringError(401, "")).toBe(true);
+    expect(isWiringError(404, "")).toBe(true);
+    expect(resolveFailoverTargetForSession("sonnet", "sess-w").stepIndex).toBe(0);
+    expect(getSessionDwellPinForTests("sonnet", "sess-w")?.stepIndex).toBe(0);
+  });
+
+  it("the forfeit is bounded: after one dwell window, ordinary dwell resumes", () => {
+    expect(armFailover("sonnet", "wall")).toBe(true);
+    expect(resolveFailoverTargetForSession("sonnet", "sess-b").stepIndex).toBe(0);
+    markStepFailed("sonnet", 0, "HTTP 400 (non-quota) from step 0", undefined, { nonQuota: true });
+    expect(resolveFailoverTargetForSession("sonnet", "sess-b").stepIndex).toBe(1);
+    expect(getSessionDwellPinForTests("sonnet", "sess-b")).toBeNull();
+    // t=+9 min: wall, step-0 backoff and forfeit all still hold.
+    clock += 9 * 60 * 1000;
+    expect(resolveFailoverTargetForSession("sonnet", "sess-b").stepIndex).toBe(1);
+    expect(getSessionDwellPinForTests("sonnet", "sess-b")).toBeNull();
+    // t=+61 min: forfeit (one dwell window) and every backoff lapsed. Re-arm
+    // and the session re-pins like any other — the forfeit is not permanent.
+    clock += 52 * 60 * 1000;
+    expect(armFailover("sonnet", "re-armed")).toBe(true);
+    expect(resolveFailoverTargetForSession("sonnet", "sess-b").stepIndex).toBe(0);
+    expect(getSessionDwellPinForTests("sonnet", "sess-b")?.stepIndex).toBe(0);
+  });
+
+  // ── review of #316 (mutations Ma / Mc / bound) ─────────────────────────────
+  //
+  // Ma: the isStepTtlFailed guard inside pinnedDiedNonQuota. The nonQuota flag
+  // outlives the step's backoff (only a success or a re-mark clears the record),
+  // so a role-step whose DELEGATION died while carrying a stale flag must take
+  // the ordinary dead-delegation path — re-resolve and RE-PIN — not forfeit.
+  it("Ma: a STALE nonQuota flag + a dead delegation ⇒ re-resolve and re-pin, not forfeit", () => {
+    initFailover({
+      CLAUDISH_FAILOVER_OPUS: "role:sonnet>ds@deepseek-payg",
+      CLAUDISH_FAILOVER_AUTO: "1",
+      CLAUDISH_FAILOVER_SESSION_DWELL_MS: "3600000",
+    });
+    // Opus's nominal gets its OWN bucket (a legacy "*" arm would wall sonnet's
+    // nominal too and the delegation would be skipped from the start).
+    const OPUS_BUCKET = "opus-nom-bucket";
+    const nominals: Record<string, string | undefined> = {
+      opus: "ep-a@fake-opus-nom",
+      sonnet: "ds@deepseek-v4-flash",
+    };
+    setRoleNominalResolver((r) => nominals[r]);
+    expect(armFailover("opus", "wall", OPUS_BUCKET)).toBe(true);
+    expect(resolveFailoverTargetForSession("opus", "sess-ma", OPUS_BUCKET).stepIndex).toBe(0);
+    expect(getSessionDwellPinForTests("opus", "sess-ma")?.stepIndex).toBe(0);
+    // Step 0 dies non-quota at t0; nothing re-visits it, so at t+11 its backoff
+    // has lapsed while the record still carries the flag.
+    markStepFailed("opus", 0, "HTTP 400 (non-quota) from step 0", undefined, { nonQuota: true });
+    clock += 10 * 60 * 1000;
+    expect(armFailover("opus", "still walled", OPUS_BUCKET)).toBe(true); // stay armed past the wall TTL
+    clock += 1 * 60 * 1000; // t+11: backoff lapsed, flag stale
+    // The delegation DIES: sonnet has neither a nominal nor a cascade anymore.
+    setRoleNominalResolver((r) => (r === "sonnet" ? undefined : nominals[r]));
+    const r = resolveFailoverTargetForSession("opus", "sess-ma", OPUS_BUCKET);
+    expect(r.stepIndex).toBe(1); // re-resolved at the PAYG step…
+    expect(r.step?.target).toBe("ds@deepseek-payg");
+    expect(getSessionDwellPinForTests("opus", "sess-ma")?.stepIndex).toBe(1); // …and RE-PINNED
+  });
+
+  // Mc: the back-at-nominal branch clears the tombstone, so a re-arm INSIDE the
+  // forfeit window re-establishes ordinary dwell instead of serving unpinned.
+  it("Mc: a return to the nominal clears the tombstone — a re-arm within the window pins", () => {
+    expect(armFailover("sonnet", "wall")).toBe(true);
+    expect(resolveFailoverTargetForSession("sonnet", "sess-mc").stepIndex).toBe(0);
+    markStepFailed("sonnet", 0, "HTTP 400 (non-quota) from step 0", undefined, { nonQuota: true });
+    expect(resolveFailoverTargetForSession("sonnet", "sess-mc").stepIndex).toBe(1); // forfeited
+    expect(getSessionDwellPinForTests("sonnet", "sess-mc")).toBeNull();
+    expect(getDwellYieldTombstoneCountForTests("sonnet")).toBe(1);
+    clock += 11 * 60 * 1000; // the wall lapses
+    expect(resolveFailoverTargetForSession("sonnet", "sess-mc").stepIndex).toBe(-1); // nominal
+    expect(getDwellYieldTombstoneCountForTests("sonnet")).toBe(0); // cleared with the pin
+    // Re-arm WITHIN the forfeit window (it runs to t0+60 min): the session
+    // must pin at the walk again — a stale tombstone would serve it unpinned.
+    expect(armFailover("sonnet", "re-armed")).toBe(true);
+    expect(resolveFailoverTargetForSession("sonnet", "sess-mc").stepIndex).toBe(0);
+    expect(getSessionDwellPinForTests("sonnet", "sess-mc")?.stepIndex).toBe(0);
+  });
+
+  // Bound (review of #316): an entry otherwise leaves only when its OWN session
+  // resolves again, so a conversation that ends right after its forfeit leaves
+  // its entry for the process lifetime. Lapsed entries are swept on the write
+  // past DWELL_TOMBSTONES_MAX.
+  it("the forfeit map is bounded: lapsed entries are swept on the write past the cap", () => {
+    expect(armFailover("sonnet", "wall")).toBe(true);
+    // Exactly DWELL_TOMBSTONES_MAX sessions (one more would trip the PIN map's
+    // own DWELL_PINS_MAX prune and evict a pin before its forfeit).
+    for (let i = 0; i < DWELL_TOMBSTONES_MAX; i++) {
+      expect(resolveFailoverTargetForSession("sonnet", `sess-cap-${i}`).stepIndex).toBe(0);
+    }
+    markStepFailed("sonnet", 0, "HTTP 400 (non-quota) from step 0", undefined, { nonQuota: true });
+    for (let i = 0; i < DWELL_TOMBSTONES_MAX; i++) {
+      expect(resolveFailoverTargetForSession("sonnet", `sess-cap-${i}`).stepIndex).toBe(1);
+    }
+    // Nothing lapsed yet — live forfeits are never evicted.
+    expect(getDwellYieldTombstoneCountForTests("sonnet")).toBe(DWELL_TOMBSTONES_MAX);
+    // Everything lapses (one dwell window); the NEXT forfeit — the N+1th
+    // write, now writing into a map at the cap — sweeps the lapsed entries first.
+    clock += 61 * 60 * 1000;
+    expect(armFailover("sonnet", "re-armed")).toBe(true);
+    expect(resolveFailoverTargetForSession("sonnet", "sess-sweep").stepIndex).toBe(0);
+    markStepFailed("sonnet", 0, "HTTP 400 (non-quota) from step 0", undefined, { nonQuota: true });
+    expect(resolveFailoverTargetForSession("sonnet", "sess-sweep").stepIndex).toBe(1);
+    expect(getDwellYieldTombstoneCountForTests("sonnet")).toBe(1);
+  });
+});
+
+// #619 — a dwell pin never yields to a recovered EARLIER cascade step. Measured
+// 2026-10-23 on the hub: the local engine behind haiku[0] (swift-1.5-27b)
+// rebooted 07:46Z and decoded again 07:54Z, but zero hub traffic reached it
+// until ~08:18Z — the sessions re-pinned past its bench never came back, while
+// session-less canaries served on it in 0.3-0.85 s and the conversations kept
+// paying the deeper lane. The fix: a per-step recovery stamp (first success
+// after the mark, voided by the next mark) lets those pins yield after the
+// same #294 grace. (`main` files #1826's and #1836's pins under this describe
+// too; they live on this file under `#1826 — a record wiped inside a
+// disarm-probe gap still stamps #619 and keeps its ladder count`.)
+describe("#619 — dwell pin yields to a recovered EARLIER cascade step", () => {
+  const ENV = {
+    CLAUDISH_FAILOVER_SONNET: "vllm@swift-1.5-27b>ds@deepseek-v4-flash>ds@deepseek-payg",
+    CLAUDISH_FAILOVER_SONNET_LABEL: "swift>Flash>PAYG",
+    CLAUDISH_FAILOVER_AUTO: "1",
+  } as NodeJS.ProcessEnv;
+
+  const realNow = Date.now;
+  let clock = 1_000_000;
+
+  beforeEach(() => {
+    clock = 1_000_000;
+    Date.now = () => clock;
+    initFailover(ENV);
+  });
+  afterEach(() => {
+    Date.now = realNow;
+  });
+
+  /** The measured shape: step 0 (the local engine) dies non-quota twice (10 min
+   * then 30 min bench — the reboot ladder), the session forfeits its dwell
+   * (#276) and re-pins to step 1 while step 0's bench still holds, keeps
+   * talking (the sliding pin outlives the bench — the defect's premise), then
+   * step 0 recovers: a session-less request walks to it and SUCCEEDS. Leaves
+   * the pin on step 1 (live) and returns the recovery-stamp instant. The wall
+   * is re-armed at each expiry — in the measured incident the nominal's wall
+   * (a weekly plan) held for hours, and a disarmed wall would send the
+   * unpinned walks to the nominal instead of the cascade. */
+  function rebindPastBenchedStep0(session: string): number {
+    expect(armFailover("sonnet", "wall")).toBe(true);
+    expect(resolveFailoverTargetForSession("sonnet", session).stepIndex).toBe(0); // pinned to step 0
+    markStepFailed("sonnet", 0, "engine down", undefined, { nonQuota: true }); // count=1, bench 10 min
+    expect(resolveFailoverTargetForSession("sonnet", session).stepIndex).toBe(1); // #276 forfeit, unpinned walk
+    clock += 10 * 60 * 1000 + 1; // tombstone lapsed; step 0's first bench elapsed; wall TTL elapsed
+    markStepFailed("sonnet", 0, "engine still down", undefined, { nonQuota: true }); // count=2, bench 30 min
+    expect(armFailover("sonnet", "refused again")).toBe(true); // re-arm (TTL now 20 min) — the plan wall still holds
+    expect(resolveFailoverTargetForSession("sonnet", session).stepIndex).toBe(1); // re-pinned at step 1
+    expect(getSessionDwellPinForTests("sonnet", session)?.stepIndex).toBe(1);
+    // The active session keeps talking — each resolve renews the pin for one
+    // dwell, so it rides step 1 straight through step 0's bench. Renewals end
+    // at t≈+37 min (pin until ≈+47 min); step 0's bench (set at +10 min) lapses
+    // at ≈+40 min.
+    for (let i = 0; i < 3; i++) {
+      clock += 9 * 60 * 1000;
+      expect(resolveFailoverTargetForSession("sonnet", session).stepIndex).toBe(1);
+    }
+    clock += 4 * 60 * 1000; // ≈+41 min: step 0 probeable again; wall re-armed below
+    expect(armFailover("sonnet", "still walled")).toBe(true); // expired since +30 min (next TTL 40 min)
+    expect(resolveFailoverTargetForSession("sonnet", "fresh-probe").stepIndex).toBe(0); // a session-less request walks to it
+    resetStepSuccess("sonnet", 0); // … and SUCCEEDS → the verified recovery, stamped now
+    return clock;
+  }
+
+  it("#1825: a second earlier-step recovery holds inside the cooldown and yields after it", () => {
+    initFailover({ ...ENV, CLAUDISH_FAILOVER_YIELD_COOLDOWN_MS: "600000" });
+    rebindPastBenchedStep0("sess-cool");
+    clock += 3 * 60_000;
+    expect(resolveFailoverTargetForSession("sonnet", "sess-cool").stepIndex).toBe(0);
+    markStepFailed("sonnet", 0, "step down again");
+    expect(resolveFailoverTargetForSession("sonnet", "sess-cool").stepIndex).toBe(1);
+    clock += 1;
+    resetStepSuccess("sonnet", 0);
+    clock += 3 * 60_000;
+    expect(resolveFailoverTargetForSession("sonnet", "sess-cool").stepIndex).toBe(1);
+    clock += 7 * 60_000;
+    expect(resolveFailoverTargetForSession("sonnet", "sess-cool").stepIndex).toBe(0);
+  });
+
+  it("a pin on a LATER step yields to the recovered step once the grace elapses, and re-pins there", () => {
+    rebindPastBenchedStep0("sess-A");
+    clock += 60 * 1000; // 1 min after the recovery — the grace (2 min) has NOT elapsed
+    expect(resolveFailoverTargetForSession("sonnet", "sess-A").stepIndex).toBe(1); // held
+    clock += 2 * 60 * 1000; // 3 min after the recovery
+    const back = resolveFailoverTargetForSession("sonnet", "sess-A");
+    expect(back.stepIndex).toBe(0); // back on the recovered capacity
+    expect(back.step?.target).toBe("vllm@swift-1.5-27b");
+    expect(getSessionDwellPinForTests("sonnet", "sess-A")?.stepIndex).toBe(0); // re-pinned there
+    // … and it STAYS there — ordinary dwell at the new step.
+    expect(resolveFailoverTargetForSession("sonnet", "sess-A").stepIndex).toBe(0);
+  });
+
+  it("a BUSY recovered step must not push the stamp — the grace measures from the FIRST success", () => {
+    // The #294 P1 rule, one plane down. The recovered step keeps serving other
+    // traffic every 10 s; a stamp refreshed by every success would hold every
+    // deeper pin forever. These calls are no-ops in real code (the record was
+    // cleared by the recovery) — the mutation that stamps on every success
+    // turns this exact loop into an eternal hold.
+    rebindPastBenchedStep0("sess-A");
+    const perMinute: number[] = [];
+    for (let s = 0; s <= 300; s += 10) {
+      resetStepSuccess("sonnet", 0); // other sessions' successes on the recovered step
+      clock += 10 * 1000;
+      if (s % 60 === 0)
+        perMinute.push(resolveFailoverTargetForSession("sonnet", "sess-A").stepIndex);
+    }
+    // Held through the 2-min grace (minutes 0-1), back on step 0 from minute 2
+    // on — measured from the FIRST success, not the last.
+    expect(perMinute).toEqual([1, 1, 0, 0, 0, 0]);
+  });
+
+  // #625 review: the stamp is evidence about a pin only if it POST-DATES it.
+  // A session pinned to step 1 AFTER step 0 already recovered pinned with that
+  // recovery on the table (here: its own request skipped step 0, #431) — the
+  // old stamp is not news and must not yank it. Red under the mutant that drops
+  // the `stamp <= pinnedAt` guard.
+  it("a pin created AFTER the recovered step's stamp outlives it (evidence must post-date the pin)", () => {
+    rebindPastBenchedStep0("sess-A"); // step 0's stamp lands at +41 min; sess-A pinned at 1 since +10 min
+    clock += 3 * 60 * 1000; // +44: past the grace, so the stamp is fully "old news"
+    expect(
+      resolveFailoverTargetForSession("sonnet", "sess-B", undefined, new Set([0])).stepIndex
+    ).toBe(1); // a fresh session that skips step 0 (#431) pins at step 1 — NOW
+    const pinB = getSessionDwellPinForTests("sonnet", "sess-B");
+    expect(pinB?.stepIndex).toBe(1);
+    expect(pinB?.pinnedAt).toBe(clock);
+    clock += 5 * 60 * 1000; // +49: the pin is live (until +54), the stamp is 8 min old
+    expect(resolveFailoverTargetForSession("sonnet", "sess-B").stepIndex).toBe(1); // holds
+    // Control, same instant: sess-A pinned BEFORE the stamp still yields to it —
+    // the guard discriminates on the pin's instant, not on the stamp's age.
+    expect(resolveFailoverTargetForSession("sonnet", "sess-A").stepIndex).toBe(0);
+  });
+
+  it("a step that recovered and was MARKED again does not un-pin anyone — the mark voids the stamp", () => {
+    rebindPastBenchedStep0("sess-A");
+    clock += 3 * 60 * 1000; // 3 min — past the grace
+    markStepFailed("sonnet", 0, "flaked again"); // count=1 again, bench 10 min — stamp voided
+    clock += 50 * 1000;
+    expect(resolveFailoverTargetForSession("sonnet", "sess-A").stepIndex).toBe(1); // benched: trivially holds (renews the pin)
+    // Past the new bench with NO success since the mark: the step is probeable,
+    // but nothing verified its recovery — the pin must hold. Against the
+    // "stamp not voided by a new mark" mutation this resolve yields to step 0.
+    clock += 9 * 60 * 1000 + 20 * 1000; // new bench (+54 min) elapsed; pin (renewed at +44:50) still live
+    const held = resolveFailoverTargetForSession("sonnet", "sess-A");
+    expect(held.stepIndex).toBe(1);
+    expect(held.step?.target).toBe("ds@deepseek-v4-flash");
+  });
+
+  it("an operator CLOSURE on the recovered step does not un-pin anyone (the #261 plane)", () => {
+    // A closure is the one binding plane that writes NO failure record — the
+    // mark-side voiding cannot cover it, so the yield's own stepTtlBinds read
+    // is what holds. Against the "yield ignoring stepTtlBinds" mutation this
+    // test emits the forbidden yield line.
+    // The recovery is stamped AFTER the pin (#625): `recoveredStepForPin`
+    // reads `stamp <= pinnedAt` before the TTL, so a stamp that shares the
+    // pin's millisecond returns before the line this test is about, and the
+    // body stays green with that TTL read gone (measured 01/01 on this
+    // module, which is `main`'s here).
+    markStepFailed("sonnet", 0, "bench"); // record — the success below is a *recovery*
+    expect(armFailover("sonnet", "wall")).toBe(true);
+    expect(resolveFailoverTargetForSession("sonnet", "sess-A").stepIndex).toBe(1); // walk skips the BENCHED step → pin at 1
+    clock += 60_000;
+    resetStepSuccess("sonnet", 0); // → stamp live, one minute after the pin
+    getFailoverRule("sonnet")!.steps[0].resetAt = new Date(clock + 60 * 60 * 1000); // operator closes step 0 for 1 h
+    expect(resolveFailoverTargetForSession("sonnet", "fresh-probe").stepIndex).toBe(1); // walk skips the CLOSED step
+    const writes = captureStderr(() => {
+      clock += 3 * 60 * 1000; // stamp 3 min old — past the grace, but the step is CLOSED
+      expect(resolveFailoverTargetForSession("sonnet", "sess-A").stepIndex).toBe(1);
+      clock += 3 * 60 * 1000;
+      expect(resolveFailoverTargetForSession("sonnet", "sess-A").stepIndex).toBe(1);
+    });
+    expect(writes.filter((w) => w.includes("DWELL sonnet") && w.includes("yielded")).length).toBe(
+      0
+    );
+  });
+
+  it("nominal recovery still outranks a recovered earlier step (#294 unchanged)", () => {
+    // BOTH stamps must be aged past their grace at the SAME resolve, and that
+    // resolve must be the first one after them (an earlier resolve would yield
+    // to whichever plane fired first and mask the ordering).
+    // The wall's TTL has elapsed by then, so the walk lands on the nominal
+    // after EITHER yield: the index alone cannot tell which plane un-pinned
+    // the session, and a body that asserts only the index stays green under a
+    // reordering (measured 01/01). The line can — a step-plane-first order
+    // says "step 0 … recovered".
+    expect(armFailover("sonnet", "wall")).toBe(true);
+    expect(resolveFailoverTargetForSession("sonnet", "sess-A").stepIndex).toBe(0); // pinned to step 0
+    markStepFailed("sonnet", 0, "engine down", undefined, { nonQuota: true });
+    expect(resolveFailoverTargetForSession("sonnet", "sess-A").stepIndex).toBe(1); // forfeited, walks to 1
+    clock += 10 * 60 * 1000 + 1; // wall + tombstone + first bench elapsed
+    markStepFailed("sonnet", 0, "engine still down", undefined, { nonQuota: true }); // count=2, bench 30 min
+    expect(armFailover("sonnet", "refused again")).toBe(true); // wall until +30 min
+    expect(resolveFailoverTargetForSession("sonnet", "sess-A").stepIndex).toBe(1); // re-pinned at step 1
+    clock += 9 * 60 * 1000 + 30_000; // ≈+19.5 min: renewal (pin until ≈+29.5)
+    expect(resolveFailoverTargetForSession("sonnet", "sess-A").stepIndex).toBe(1);
+    clock += 10 * 60 * 1000 + 1_000; // ≈+29.5 min: renewal (pin until ≈+39.5); step 0 still benched
+    expect(resolveFailoverTargetForSession("sonnet", "sess-A").stepIndex).toBe(1);
+    clock += 31 * 1000; // ≈+30 min: wall TTL elapsed → the nominal is probeable
+    onNominalSuccess("sonnet"); // the verified NOMINAL recovery — stamped now
+    clock += 3 * 60 * 1000 + 1_000; // nominal grace elapsed
+    resetStepSuccess("sonnet", 0); // NOW step 0 serves too — record cleared, stamp fresh but instantly aged below
+    clock += 3 * 60 * 1000 + 2_000; // step stamp (3 min) and nominal stamp (6 min) both past the grace
+    let stepIndex = -99;
+    const writes = captureStderr(() => {
+      stepIndex = resolveFailoverTargetForSession("sonnet", "sess-A").stepIndex;
+    });
+    expect(stepIndex).toBe(-1); // the nominal, never a cascade step
+    const yields = writes.filter((w) => w.includes("DWELL sonnet") && w.includes("yielded"));
+    expect(yields.length).toBe(1);
+    expect(yields[0]).toContain("yielded — nominal recovered");
+  });
+
+  it("a recovered step THIS request skipped (#431) is not a yield target", () => {
+    rebindPastBenchedStep0("sess-A");
+    clock += 3 * 60 * 1000; // past the grace
+    // Step 0 recovered, but THIS conversation's request already skipped it
+    // (context overflow): yielding would re-resolve straight back to step 1
+    // — pure churn. The pin holds.
+    // The walk re-applies the skip, so the index is step 1 whether or not the
+    // pin yielded; the pin's own instant is what tells the two apart (a yield
+    // re-creates the pin at `now`) — `main`'s body asserts the index only.
+    const pinnedAt = getSessionDwellPinForTests("sonnet", "sess-A")?.pinnedAt;
+    expect(pinnedAt).toBeDefined();
+    const r = resolveFailoverTargetForSession("sonnet", "sess-A", undefined, new Set([0]));
+    expect(r.stepIndex).toBe(1);
+    expect(getSessionDwellPinForTests("sonnet", "sess-A")?.pinnedAt).toBe(pinnedAt);
   });
 });
