@@ -105,6 +105,7 @@ When a session reads `session pleine` ([Saturation organ](#saturation-organ)), t
 ```bash
 python scripts/lane-relaunch.py --lane <machine:workspace> --workspace <clone>           # dry run: READY, or the reasons against
 python scripts/lane-relaunch.py --lane <machine:workspace> --workspace <clone> --model "opus[1m]" --apply
+python scripts/lane-relaunch.py --lane <machine:workspace> --workspace <clone> --without sk-agent,playwright --apply   # fewer MCP servers, this session only
 python scripts/lane-relaunch.py --list                  # the background sessions of this machine
 python scripts/lane-relaunch.py --give-back <id>        # stop one, so the VS Code history can open it
 ```
@@ -119,7 +120,27 @@ Measured on 30/12 on `myia-po-2025`, client 2.1.358, with a test session: the cr
 
 **It stays in the lane's folder, on purpose.** By default the client refuses that a background session writes in the shared checkout, and its first `Write` sends it into a worktree of its own. Measured on 30/12 with a real launch: the transcript moved to that worktree's history folder and the session opened an empty memory, so the lane was no longer where the user or `seat-takeover.py` looks for it. The tool passes `worktree.bgIsolation: none`, the setting the refusal itself names, to the one session it starts; the same launch then wrote in place and its transcript stayed. No settings file is changed, so every other background session keeps the guard. That guard protects against two sessions in one checkout: here the first has handed over, which the tool checks.
 
-Two consents belong to the user, and the tool only prints the gesture: trusting the folder, and accepting once per machine that an unwatched session acts without asking (`claude --dangerously-skip-permissions`, in a terminal; the client may first ask which of the project's own MCP servers to enable, a choice the relaunch does not depend on). MCP servers a project declares in its own `.mcp.json` are not loaded unless the user's `~/.claude.json` declares them too; the tool names those it leaves out, and a lane that needs one is better restarted by the user. The tool also drops the caller's `ANTHROPIC_*` variables: the seat's route to the proxy must live in `~/.claude/settings.json`, as it does on this fleet, not only in the environment.
+Two consents belong to the user, and the tool only prints the gesture: trusting the folder, and accepting once per machine that an unwatched session acts without asking (`claude --dangerously-skip-permissions`, in a terminal). The servers a project declares in its own `.mcp.json` are a third, once per project: the client asks about them when `claude` is opened in the folder. While one has no answer, the session gets the machine's servers only and the tool names it; once all are answered, it gets what a window would. Until 01/01/2027 the tool always left the project's servers out, so it could not reopen a lane that works through one (`myia-po-2025:CoursIA`, notebooks). The tool also drops the caller's `ANTHROPIC_*` variables: the seat's route to the proxy must live in `~/.claude/settings.json`, as it does on this fleet, not only in the environment.
+
+## Switching off the MCP servers a lane rarely uses (user request 01/01/2027)
+
+« Il faudra vérifier si on ne peut pas désactiver les MCPs rarement utilisés, quitte à les remettre en route en personnalisant le fichier json local d'une tâche à l'autre après passation. » The lane does it at its handover, for the next session, in its clone's `.claude/settings.local.json` (git ignores that file here and in CoursIA):
+
+```json
+{ "deniedMcpServers": [{ "serverName": "sk-agent" }, { "serverName": "google-workspace" }] }
+```
+
+Remove a name to bring the server back. The list is read when a session loads its servers: a session already open keeps the ones it has.
+
+| Key in `settings.local.json` | Effect, measured 01/01/2027 on client 2.1.358 (`claude mcp list` in a scratch project) |
+|---|---|
+| `deniedMcpServers` | the server is gone for this folder, **wherever it is declared** (`.mcp.json` or the machine's `~/.claude.json`) |
+| `disabledMcpjsonServers` | only the `.mcp.json` copy goes; a server the machine also declares stays connected |
+| `disabledMcpServers` | **nothing**: that key is only read in `~/.claude.json`, where the `/mcp` panel writes it |
+
+The client's public page on MCP control says that a denied server is blocked from the managed settings, the user settings or `--settings`, without naming the local file: re-measure after a client update.
+
+**What it saves is memory, hardly any context.** Tool schemas are deferred on this fleet (`ENABLE_TOOL_SEARCH`), so a server costs its tool names: five servers with 123 tools added 5 409 characters to a first request of about 61 000 tokens. But each server is one or more processes per open session. On `myia-po-2025`, 13 sessions open, they held about 13 GB of committed memory, half of it `sk-agent` and `playwright`. `roo-state-manager` is the one server the fleet requires: never on the list.
 
 ## Reaching a lane fast: the channel ladder
 
