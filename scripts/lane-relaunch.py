@@ -195,7 +195,7 @@ def local_settings(workspace):
         return set(), set(), set()
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
-        approved = set(project_servers(workspace) if data.get("enableAllProjectMcpServers")
+        approved = set(project_servers(workspace) if data.get("enableAllProjectMcpServers") is True
                        else data.get("enabledMcpjsonServers") or [])
         refused = set(data.get("disabledMcpjsonServers") or [])
         denied = {row["serverName"] for row in data.get("deniedMcpServers") or [] if "serverName" in row}

@@ -223,6 +223,20 @@ def test_a_server_the_user_refused_is_an_answer(tmp_path):
     assert servers_of(out) == (["known"], None), out
 
 
+def test_a_refused_server_the_machine_also_declares_stays_connected(tmp_path):
+    # The client's own rule, measured 01/01: `disabledMcpjsonServers` drops the .mcp.json
+    # copy only; the machine's copy of the same name stays connected.
+    local = '{"enabledMcpjsonServers": ["stranger"], "disabledMcpjsonServers": ["known"]}'
+    code, out, _args, _settings = launch(tmp_path, local=local)
+    assert code == 0 and servers_of(out) == (["known", "stranger"], None), out
+
+
+def test_only_a_true_answer_accepts_every_server(tmp_path):
+    # The client reads a boolean there: the text "false" accepts nothing.
+    code, out, _args, _settings = launch(tmp_path, local='{"enableAllProjectMcpServers": "false"}')
+    assert code == 0 and servers_of(out)[0] == ["known"], out
+
+
 def test_the_lane_s_own_choices_are_read_and_not_repeated(tmp_path):
     both = '"enabledMcpjsonServers": ["known", "stranger"]'
     code, out, _args, settings = launch(tmp_path, local='{%s, "deniedMcpServers": [{"serverName": "known"}, '
