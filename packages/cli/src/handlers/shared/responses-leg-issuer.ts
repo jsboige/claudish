@@ -37,7 +37,18 @@ import { deadlineClamp, mergeSignalIntoInit } from "./transient-retry.js";
 /** What `issueLeg` hands the turn driver. */
 export type LegResponse =
   | { kind: "ok"; response: Response; headersAt: number }
-  | { kind: "error"; message: string }
+  | {
+      kind: "error";
+      message: string;
+      /**
+       * #2144 — set when a non-200 ended the leg: its raw upstream status and
+       * its (redacted) body, so the driver can read the body the way the
+       * pre-stream branch does instead of parsing its own log text. Absent on
+       * every other error.
+       */
+      status?: number;
+      body?: string;
+    }
   | { kind: "aborted" };
 
 /**
@@ -200,7 +211,7 @@ export function createLegIssuer<B extends LegAuthBinding = LegAuthBinding>(
         const text = redactForClient(await response.text().catch(() => ""));
         const message = `HTTP ${response.status} on retry leg ${leg}: ${text.slice(0, 500)}`;
         log(`[ResponsesTurn] ${message}`);
-        return { kind: "error", message };
+        return { kind: "error", message, status: response.status, body: text };
       }
 
       const settled = await deps.settleStreamHead(response, () => send(headers), signal);

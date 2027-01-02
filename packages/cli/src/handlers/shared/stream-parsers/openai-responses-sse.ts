@@ -26,13 +26,18 @@ import type { UsageCacheDetail } from "../token-tracker.js";
 import { ttftMarkerLine } from "../traffic-markers.js";
 import { ClaudeSseSink } from "./responses/claude-sse-sink.js";
 import {
+  type ResponsesReplayStrip,
   type ResponsesRetryOptions,
   type TurnBilledUsage,
   runResponsesTurn,
 } from "./responses/responses-turn.js";
 import { type ParserSource, cancelEndsUpstreamWork } from "./upstream-cancel.js";
 
-export type { ResponsesRetryOptions, TurnBilledUsage } from "./responses/responses-turn.js";
+export type {
+  ResponsesReplayStrip,
+  ResponsesRetryOptions,
+  TurnBilledUsage,
+} from "./responses/responses-turn.js";
 export type { CodeModeTurnHooks, ExecTurnStep } from "../../../code-mode/types.js";
 export { resolveStallPolicy, type StallPolicy } from "./responses/stall-guard.js";
 
@@ -161,6 +166,17 @@ export function createResponsesStreamHandler(
      * not measured: the marker prints `headers=-1ms total=-1ms`.
      */
     headerLatencyMs?: number;
+    /**
+     * #2144 — the one stripped re-issue an in-stream policy refusal of a body
+     * that replayed reasoning is answered with (responses/responses-turn.ts).
+     * Absent for a body that replays nothing.
+     */
+    replayStrip?: ResponsesReplayStrip;
+    /**
+     * #1208 — how many `reasoning` items with their `encrypted_content` the
+     * body of this turn replays; printed on the turn's REASONING marker.
+     */
+    replayedReasoning?: number;
   }
 ): Response {
   if (!response.body) {
@@ -208,6 +224,11 @@ export function createResponsesStreamHandler(
         onTurnSummary: opts.onTurnSummary,
         onTurnBilled: opts.onTurnBilled,
         codeMode: opts.codeMode,
+        // #2144 / #1208 — the in-stream stripped re-issue, what this turn's
+        // body replays, and the request number its REASONING marker carries.
+        replayStrip: opts.replayStrip,
+        replayedReasoning: opts.replayedReasoning,
+        reqNumber: reqN,
         // Once per stream (a retried leg re-fires; the guard holds).
         onFirstUpstreamData: () => {
           if (!ttftLogged) {

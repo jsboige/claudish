@@ -25,6 +25,7 @@ import {
 } from "../../handlers/shared/response-capture.js";
 import {
   respMarkerLine,
+  responsesReasoningMarkerLine,
   ttftMarkerLine,
   wallMarkerLine,
 } from "../../handlers/shared/traffic-markers.js";
@@ -272,5 +273,46 @@ describe("wall line — the two-pass client-error instrument's exact join key (#
     const ctx1 = { req: { raw: req1 } }; // Hono Context shape (no `.raw` of its own)
     expect(requestNumberFor(ctx1)).toBe(requestNumberFor(req2)); // global, not req1's
     expect(requestNumberFor(ctx1.req)).toBe(n1); // c.req resolves to THIS request
+  });
+});
+
+describe("responsesReasoningMarkerLine — the #1208 reasoning tally", () => {
+  // One line per Responses-lane TURN, at close (v15 port of main's #1208:
+  // on this base one downstream message is built from every leg, so the line
+  // is the turn's, written by the turn driver). The consumer contract is the
+  // same one the [ttft]/[resp] pins defend: the template lives HERE, so a
+  // drift fails in the emitting repo, not in the replicating one weeks later.
+  const REASONING_RE =
+    /^ {2}\[ResponsesSSE\] REASONING model=(\S+) reqN=(\d+) items=(\d+) encrypted=(\d+) encChars=(\d+) summary=(\d+) replayed=(\d+)$/;
+
+  test("exact shape", () => {
+    expect(responsesReasoningMarkerLine("gpt-6-luna", 42, 3, 1, 1572, 2, 1)).toBe(
+      "  [ResponsesSSE] REASONING model=gpt-6-luna reqN=42 items=3 encrypted=1 encChars=1572 summary=2 replayed=1\n"
+    );
+  });
+
+  test("the zero case is a verdict and prints zeros, not nothing", () => {
+    expect(responsesReasoningMarkerLine("gpt-6.1-terra", 7, 0, 0, 0, 0, 0)).toBe(
+      "  [ResponsesSSE] REASONING model=gpt-6.1-terra reqN=7 items=0 encrypted=0 encChars=0 summary=0 replayed=0\n"
+    );
+  });
+
+  test("NOT a [resp] line and NOT a [ttft] line — traffic-live's counts are untouched", () => {
+    const line = responsesReasoningMarkerLine("m", 1, 0, 0, 0, 0, 0);
+    expect(REASONING_RE.test(line.trimEnd())).toBe(true);
+    expect(line).not.toMatch(/\[resp\]/);
+    expect(line).not.toMatch(/\[ttft\]/);
+    expect(line).not.toContain("[claudish]");
+  });
+
+  test("the turn driver emits it through the builder (anti-re-inline guard)", () => {
+    const src = readFileSync(
+      join(import.meta.dir, "../../handlers/shared/stream-parsers/responses/responses-turn.ts"),
+      "utf8"
+    );
+    expect(src).toContain("responsesReasoningMarkerLine(");
+    // once per turn, at close: the write sits behind the turn's single guard
+    expect(src).toContain("private reasoningMarkerWritten = false;");
+    expect(src).toContain("if (this.reasoningMarkerWritten) return;");
   });
 });

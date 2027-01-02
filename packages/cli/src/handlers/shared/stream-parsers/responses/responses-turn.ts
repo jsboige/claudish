@@ -43,8 +43,27 @@
  *     output appended to `input`.
  * Bounded by MAX_LEGS_PER_TURN. A retry inside a code-mode turn re-sends the
  * CURRENT leg's body, not the first one.
+ *
+ * ── REPLAYED REASONING, REFUSED (#2144) ──────────────────────────────────────
+ *
+ * The converter replays each past call's cached `reasoning` item (its
+ * `encrypted_content`) before the `function_call` it produced. A backend that
+ * refuses that body (`invalid_prompt`, in-stream on an HTTP 200) is refused
+ * again on an identical re-send, so a leg that ends so — before any content
+ * block was started, on the PRIMARY body — is replaced ONCE by a re-issue of
+ * that body without the replayed items (`issueLeg`: the primary fetch again).
+ * `replayStrip` carries the line's session and the session memory; its verdict
+ * is written when the new stream's first non-lifecycle event arrives (`served=1`)
+ * or it too is refused (`served=0`), and `served=-` when the turn ends before
+ * either (a cut, a foreign error, the client gone, retries exhausted). A retry
+ * of the re-issue re-sends the STRIPPED body — the replay never comes back —
+ * and the verdict is the retried leg's. Refused again, the turn ends with this
+ * lane's in-band API error, as every in-stream API error of it does; the
+ * refused leg's own ending never follows the one the re-issue wrote. A body
+ * that replays nothing is never re-issued here.
  */
 
+import { stripReplayedReasoningItems } from "../../../../adapters/codex-api-format.js";
 import {
   type CodeModeTurnHooks,
   type ExecTurnStep,
@@ -53,8 +72,11 @@ import {
 } from "../../../../code-mode/types.js";
 import { formatInBandApiError } from "../../../../in-band-api-error.js";
 import { log } from "../../../../logger.js";
+import { logCodexReplayStrip } from "../../codex-replay-strip.js";
 import type { LegResponse } from "../../responses-leg-issuer.js";
 import type { UsageCacheDetail } from "../../token-tracker.js";
+import { responsesReasoningMarkerLine } from "../../traffic-markers.js";
+import { isPolicyRefusal, logPolicyRefusal, preStreamPolicyRefusal } from "../policy-refusal.js";
 import type { ClaudeSseSink } from "./claude-sse-sink.js";
 import {
   type LegOutcome,
@@ -63,6 +85,33 @@ import {
   parseResponsesLeg,
 } from "./responses-leg.js";
 import { type StallClock, type StallPolicy, systemStallClock } from "./stall-guard.js";
+
+/**
+ * #2144 — events that say nothing about whether the backend accepted the body
+ * of a stripped re-issue: a 200 only says the body was CARRIED, and a stream
+ * can open with `response.created` and refuse on the next frame.
+ */
+const NO_VERDICT_EVENTS = new Set<string>([
+  "response.created",
+  "response.in_progress",
+  "response.queued",
+  "error",
+  "response.failed",
+]);
+
+/**
+ * #2144 — the one stripped re-issue an in-stream policy refusal of a body that
+ * replayed reasoning is answered with. The caller (`ComposedHandler`) builds it
+ * only for a classic body that replays some; a body that replays none keeps the
+ * lane's handling of every in-stream error.
+ */
+export interface ResponsesReplayStrip {
+  /** The `session8` of the request — the id the hub's tables count by; null without one. */
+  session: string | null;
+  provider: string;
+  /** The re-issued body was served: the session is remembered. Never throws. */
+  onServed: () => void;
+}
 
 /** Retries per leg position: 3 attempts in all. */
 export const MAX_LEG_RETRIES = 2;
@@ -105,7 +154,7 @@ function sum(values: number[]): number {
 }
 
 export interface ResponsesTurnOptions
-  extends Omit<ResponsesLegContext, "sink" | "codeMode" | "drainClock"> {
+  extends Omit<ResponsesLegContext, "sink" | "codeMode" | "drainClock" | "onEvent"> {
   /** Code mode for this turn (architecture §5.11). Absent ⇒ exec calls are ignored, as before. */
   codeMode?: CodeModeTurnHooks;
   /**
@@ -137,6 +186,21 @@ export interface ResponsesTurnOptions
    * usage ledger reads it; stats and cost keep reading the two callbacks above.
    */
   onTurnBilled?: (u: TurnBilledUsage) => void;
+  /**
+   * #2144 — an in-stream policy refusal arriving before any content block was
+   * started is answered by ONE re-issue of the primary body without the
+   * `reasoning` items it replays. Absent for a body that replays nothing: such
+   * a refusal ends the turn as before.
+   */
+  replayStrip?: ResponsesReplayStrip;
+  /**
+   * #1208 — how many `reasoning` items with their `encrypted_content` the body
+   * of this turn replays (the reader leg of the round trip). Printed on the
+   * REASONING marker beside what the backend gave.
+   */
+  replayedReasoning?: number;
+  /** The request's number (`[ttft]`/`[resp]`), for the REASONING marker. Absent ⇒ `-1`. */
+  reqNumber?: number;
 }
 
 /** One Responses turn's billed usage, over every leg. */
@@ -231,6 +295,27 @@ class ResponsesTurn {
   private currentBody: unknown = undefined;
   /** Code mode: the Responses items of earlier legs of this message, interstitial execs included. */
   private readonly turnItems: ResponsesItem[] = [];
+  // #1208 — what the RAW Responses wire offered as reasoning over this turn's
+  // legs, counted while the events exist (a resp-*.sse capture holds this
+  // parser's OUTPUT, which never carries a reasoning item). `reasoningItemIds`
+  // dedupes an item the terminal `response.output` repeats.
+  private readonly reasoningItemIds = new Set<string>();
+  private reasoningItems = 0;
+  private reasoningEncrypted = 0;
+  private reasoningEncChars = 0;
+  private reasoningSummary = 0;
+  private reasoningMarkerWritten = false;
+  /**
+   * #2144 — the turn's one stripped re-issue was issued: never a second one.
+   * It also says the marker's `replayed` (none, from then on). Kept beside the
+   * body guard below on purpose: with the latch gone, that guard is the only
+   * stop, and its mutant then re-issues until the tests time out (bench).
+   */
+  private stripTried = false;
+  /** #2144 — the leg being read IS the stripped re-issue, and the backend has neither accepted nor refused it. */
+  private stripVerdictPending = false;
+  /** #2144 — how many `reasoning` items the turn's stripped re-issue left out. */
+  private stripDropped = 0;
 
   constructor(
     private readonly sink: ClaudeSseSink,
@@ -294,6 +379,122 @@ class ResponsesTurn {
     this.opts.onTokenUpdate?.(this.lastUsage?.inputTokens ?? 0, this.totalOutputTokens);
   }
 
+  // ─── replayed reasoning: the tally (#1208) and the stripped re-issue (#2144) ──
+
+  /** #1208 — one reasoning item of the wire, once per id when it states one. */
+  private tallyReasoningItem(item: unknown): void {
+    if (!item || typeof item !== "object") return;
+    const record = item as { type?: unknown; id?: unknown; encrypted_content?: unknown };
+    if (record.type !== "reasoning") return;
+    if (typeof record.id === "string" && record.id) {
+      if (this.reasoningItemIds.has(record.id)) return;
+      this.reasoningItemIds.add(record.id);
+    }
+    this.reasoningItems++;
+    const enc = record.encrypted_content;
+    if (typeof enc === "string" && enc.length > 0) {
+      this.reasoningEncrypted++;
+      this.reasoningEncChars += enc.length;
+    }
+  }
+
+  /**
+   * A RETRY replaces its leg: what it gave belongs to a response the client
+   * never held, so the tally describes the leg that took its place — the same
+   * rule as main's stream (a code-mode continuation is no retry: its legs all
+   * stand, and it accumulates).
+   */
+  private resetReasoningTally(): void {
+    this.reasoningItemIds.clear();
+    this.reasoningItems = 0;
+    this.reasoningEncrypted = 0;
+    this.reasoningEncChars = 0;
+    this.reasoningSummary = 0;
+  }
+
+  /** Every parsed event of every leg, before the leg handles it. Never throws. */
+  private readonly onLegEvent = (event: unknown): void => {
+    if (!event || typeof event !== "object") return;
+    const record = event as { type?: unknown; item?: unknown; response?: { output?: unknown } };
+    switch (record.type) {
+      case "response.output_item.done":
+        this.tallyReasoningItem(record.item);
+        break;
+      case "response.completed":
+      case "response.done":
+      case "response.incomplete": {
+        const output = record.response?.output;
+        if (Array.isArray(output)) for (const item of output) this.tallyReasoningItem(item);
+        break;
+      }
+      case "response.reasoning_summary_text.delta":
+        this.reasoningSummary++;
+        break;
+      default:
+        break;
+    }
+    // #2144 — the verdict on a stripped re-issue: its stream's first event
+    // that is not mere lifecycle says the backend accepted the body.
+    if (
+      this.stripVerdictPending &&
+      typeof record.type === "string" &&
+      !NO_VERDICT_EVENTS.has(record.type)
+    ) {
+      this.settleStrip(true);
+    }
+  };
+
+  /**
+   * #2144 — write the verdict on the turn's stripped re-issue, once. `true`:
+   * the backend accepted the re-issued body → the session is remembered.
+   * `false`: it was refused again, as a policy refusal. `null`: no verdict —
+   * the stream closed before either (cut, a foreign error, the client gone);
+   * nothing is remembered.
+   */
+  private settleStrip(served: boolean | null): void {
+    if (!this.stripVerdictPending) return;
+    this.stripVerdictPending = false;
+    const strip = this.opts.replayStrip;
+    logCodexReplayStrip({
+      session: strip?.session ?? null,
+      dropped: this.stripDropped,
+      served: served === null ? null : served ? 1 : 0,
+      where: "instream",
+      model: this.opts.modelName,
+      provider: strip?.provider ?? "-",
+    });
+    if (served === true) {
+      try {
+        strip?.onServed();
+      } catch {
+        // A session that cannot be remembered is a request served as before.
+      }
+    }
+  }
+
+  /** #1208 — the turn's reasoning tally, once, on stdout like `[ttft]` and `[resp]`. */
+  private writeReasoningMarker(): void {
+    if (this.reasoningMarkerWritten) return;
+    this.reasoningMarkerWritten = true;
+    try {
+      process.stdout.write(
+        responsesReasoningMarkerLine(
+          this.opts.modelName,
+          this.opts.reqNumber ?? -1,
+          this.reasoningItems,
+          this.reasoningEncrypted,
+          this.reasoningEncChars,
+          this.reasoningSummary,
+          // The body the backend saw on this turn's last leg: none of the
+          // replay once the stripped re-issue took over.
+          this.stripTried ? 0 : (this.opts.replayedReasoning ?? 0)
+        )
+      );
+    } catch {
+      // A diagnostic line never finalizes (or fails) a turn.
+    }
+  }
+
   async run(firstResponse: Response): Promise<void> {
     try {
       let response = firstResponse;
@@ -307,6 +508,7 @@ class ResponsesTurn {
           codeMode: this.opts.codeMode !== undefined,
           // The drain runs on the stall guard's clock, so one fake clock drives both.
           drainClock: this.opts.retry?.stallClock,
+          onEvent: this.onLegEvent,
         });
         this.legUsages.push("usage" in outcome ? outcome.usage : undefined);
         const next =
@@ -319,6 +521,10 @@ class ResponsesTurn {
       this.failTurn(error);
     } finally {
       this.sink.close();
+      // #2144 — a re-issue that was issued and never judged (its issuer threw):
+      // its line is still written, as no verdict — an issued re-issue always has one.
+      if (this.stripVerdictPending) this.settleStrip(null);
+      this.writeReasoningMarker();
     }
   }
 
@@ -342,7 +548,28 @@ class ResponsesTurn {
 
   /** A leg that did not end on an exec call: finish, retry, or end the message otherwise. */
   private async afterLeg(outcome: LegOutcome): Promise<NextLeg> {
+    if (outcome.kind === "api-error") {
+      // #2144 — a policy refusal of a body that replayed reasoning, before any
+      // content block: one re-issue without them, in place of the ending below.
+      const strip = await this.issueWithoutReplay(outcome);
+      // `handled`: this turn ended, or continues on the re-issue — the refused
+      // leg's own ending must not follow (it would signal a second failure,
+      // and write in-band text after the ending already sent).
+      if (strip.handled) return strip.next;
+    }
     const decision = this.retryDecision(outcome);
+    // #2144 — the leg is over and the re-issue's verdict is still pending. A
+    // RETRY replaces the leg with the SAME stripped body: the retry's own
+    // stream gives the verdict. Any other end settles it here — a refusal
+    // only if the leg ended on a policy error; no verdict at all for any
+    // other end (a body cut, a foreign error, retries exhausted).
+    if (this.stripVerdictPending && decision.action !== "retry") {
+      this.settleStrip(
+        outcome.kind === "api-error" && isPolicyRefusal(outcome.code, outcome.message)
+          ? false
+          : null
+      );
+    }
     if (decision.action === "finish") {
       await this.finish(outcome);
       return undefined;
@@ -365,6 +592,94 @@ class ResponsesTurn {
       return undefined;
     }
     return this.issueRetry(outcome);
+  }
+
+  /**
+   * #2144 — the turn's ONE stripped re-issue (header of this file).
+   * `handled: false`: this refusal is not one the turn re-issues, and the
+   * caller's own handling follows. `handled: true`: the re-issue was issued —
+   * `next` is the leg to read, or undefined when it ended the turn here (every
+   * path writes its verdict first).
+   */
+  private async issueWithoutReplay(
+    outcome: Extract<LegOutcome, { kind: "api-error" }>
+  ): Promise<{ handled: false } | { handled: true; next: NextLeg }> {
+    const strip = this.opts.replayStrip;
+    const retry = this.opts.retry;
+    if (
+      !strip ||
+      !retry ||
+      this.stripTried ||
+      // Only the primary body: a code-mode continuation is not the converter's.
+      this.currentBody !== undefined ||
+      !isPolicyRefusal(outcome.code, outcome.message) ||
+      // Nothing client-visible may exist: a replacement would duplicate it.
+      this.sink.hasStartedBlock ||
+      this.sink.signal.aborted
+    ) {
+      return { handled: false };
+    }
+    let stripped: { payload: unknown; removed: number };
+    try {
+      stripped = stripReplayedReasoningItems(retry.primaryBody?.());
+    } catch {
+      return { handled: false };
+    }
+    if (stripped.removed === 0) return { handled: false };
+    this.stripTried = true;
+    this.stripDropped = stripped.removed;
+    this.currentBody = stripped.payload;
+    // The refused leg is replaced: its tally goes with it.
+    this.resetReasoningTally();
+    log(
+      `[ResponsesSSE] policy refusal of a body that replayed ${stripped.removed} reasoning item(s), before any content block — one re-issue without them (#2144)`
+    );
+    logPolicyRefusal({
+      lane: "responses",
+      model: this.opts.modelName,
+      provider: strip.provider,
+      attempt: 1,
+      action: "retry",
+    });
+    // The leg issuer directly — not `issue`, whose error path ends with an SSE
+    // `error` before the verdict on the re-issue could be written.
+    this.stripVerdictPending = true;
+    const leg = await retry.issueLeg(stripped.payload, this.sink.signal);
+    if (leg.kind === "ok") {
+      // The verdict waits for the new stream's first event that is not mere lifecycle.
+      return { handled: true, next: { response: leg.response, headersAt: leg.headersAt } };
+    }
+    if (leg.kind === "aborted") {
+      // The client is gone or the call's deadline fired: no verdict, no ending.
+      this.settleStrip(null);
+      this.reportUsage();
+      return { handled: true, next: undefined };
+    }
+    if (leg.status === undefined) {
+      // The transport failed on the way, the credential changed, or the stream
+      // head settled overloaded: no verdict, and the leg's error as before.
+      this.settleStrip(null);
+      this.sink.endWithError(leg.message);
+      this.reportUsage();
+      return { handled: true, next: undefined };
+    }
+    const refused = preStreamPolicyRefusal(leg.status, leg.body ?? "");
+    this.settleStrip(refused ? false : null);
+    if (refused) {
+      // Refused again: the turn ends as every in-stream API error of this lane
+      // ends — in-band text and `end_turn`, never an `error` event Claude Code
+      // would retry with a body refused the same way.
+      await this.finish({
+        kind: "api-error",
+        code: refused.code ?? "invalid_prompt",
+        message: refused.message,
+      });
+      return { handled: true, next: undefined };
+    }
+    // A non-ok that is no longer a refusal (a quota wall, say): the leg's error as before.
+    this.sink.endWithError(leg.message);
+    this.reportUsage();
+    return { handled: true, next: undefined };
   }
 
   private retryDecision(outcome: LegOutcome): RetryDecision {
@@ -579,6 +894,9 @@ class ResponsesTurn {
     if (!retry) return undefined;
     this.legRetries++;
     this.positionRetries++;
+    // The replaced leg's reasoning goes with it (#1208: the tally is the turn's
+    // as the client holds it).
+    this.resetReasoningTally();
     const max = retry.maxLegRetries ?? MAX_LEG_RETRIES;
     log(`[ResponsesTurn] ${triggerLabel(outcome)} — retry ${this.positionRetries}/${max}`);
     return this.issue(this.currentBody);

@@ -36,7 +36,19 @@ describe("silenceTrafficMarkers — pinned prefixes only", () => {
     process.stdout.write("  [system] text\n");
     process.stdout.write("  [msg:0] hello\n");
     process.stdout.write("  [msg:12] hello\n");
+    // #1208 — the Responses turn's reasoning tally, once per turn
+    process.stdout.write(
+      "  [ResponsesSSE] REASONING model=gpt-6.1-sol reqN=3 items=1 encrypted=1 encChars=52 summary=0 replayed=0\n"
+    );
     expect(sink).toEqual([]);
+  });
+
+  it("a look-alike of the REASONING marker is not pinned: only its exact prefix is dropped", () => {
+    const sink = installWithSink();
+    process.stdout.write("  [ResponsesSSE] CONTEXT-OVERFLOW model=x\n");
+    process.stdout.write("[ResponsesSSE] REASONING model=x\n");
+    process.stdout.write("  [ResponsesSSE]REASONING model=x\n");
+    expect(sink).toHaveLength(3);
   });
 
   it("passes the JSON protocol line and any foreign byte through", () => {

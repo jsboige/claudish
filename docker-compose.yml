@@ -465,6 +465,18 @@ services:
       # otherwise normalizes an absent strict to strict mode, and Bash comes back
       # with every optional field required). Empty = fix ON. Read per request.
       - CLAUDISH_CODEX_TOOL_STRICT_FALSE=${CLAUDISH_CODEX_TOOL_STRICT_FALSE:-}
+      # #2144 — the Codex round-trip kill switch (v15 port of #1208): "0" stops
+      # the converter replaying the cached encrypted `reasoning` items before
+      # each past call, so a body carries none. Empty = replay ON. Read per
+      # request ("" ≡ unset).
+      - CLAUDISH_CODEX_REASONING_REPLAY=${CLAUDISH_CODEX_REASONING_REPLAY:-}
+      # #2144 — a policy refusal of a body that replays encrypted reasoning is
+      # answered by ONE re-issue WITHOUT the replayed `reasoning` items, and the
+      # session is remembered (in process memory) so its next requests leave
+      # without the replay. "0" restores #65's identical-body retry before the
+      # stream and leaves an in-stream refusal to the lane's own ending. Read
+      # per request ("" ≡ unset). Empty = ON.
+      - CLAUDISH_CODEX_REPLAY_STRIP=${CLAUDISH_CODEX_REPLAY_STRIP:-}
       # #2027 — the turn-note half (CLAUDISH_CODEX_TURN_NOTE): NOT PORTED to v15
       # (this base carries no persistence note — #1751 is main-only — so the
       # switch has nothing to switch), so the knob is not declared here.

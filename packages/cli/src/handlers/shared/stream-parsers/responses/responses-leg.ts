@@ -132,6 +132,13 @@ export interface ResponsesLegContext {
    * pipeline, #641 blocker-2 port — completes the [ttft] measurement).
    */
   onFirstUpstreamData?: () => void;
+  /**
+   * #2144 — every event of this leg, parsed and BEFORE anything reads it (the
+   * driver's: the verdict on a stripped re-issue, the #1208 reasoning tally).
+   * Never changes how the leg handles the event: a hook that throws costs its
+   * own reading of that event only.
+   */
+  onEvent?: (event: unknown) => void;
 }
 
 /** A held exec call (code mode). */
@@ -387,6 +394,13 @@ class ResponsesLeg {
           let stop: Stop | undefined;
           try {
             const event = JSON.parse(data);
+            if (this.ctx.onEvent) {
+              try {
+                this.ctx.onEvent(event);
+              } catch {
+                // The driver's reading failed, not the leg's: the event is handled below.
+              }
+            }
             if (guard?.armed && isOutputBearingEvent(event?.type)) guard.disarm();
             stop = await this.dispatch(event);
           } catch (parseError) {
