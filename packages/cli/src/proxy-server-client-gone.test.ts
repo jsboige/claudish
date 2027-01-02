@@ -469,6 +469,70 @@ describe("#1209 (2/2) — the terminal answer to a client that left (#641 R3a)",
     }
   }
 
+  test("a content refusal arriving after the client leaves is not logged or answered as a refusal", async () => {
+    const ac = new AbortController();
+    const reached = deferred();
+    let release!: (response: Response) => void;
+    const gate = new Promise<Response>((resolve) => {
+      release = resolve;
+    });
+    const previousFetch = globalThis.fetch;
+    const previousLog = console.log;
+    const lines: string[] = [];
+    let calls = 0;
+    console.log = (...args: unknown[]) => {
+      lines.push(args.map(String).join(" "));
+    };
+    globalThis.fetch = (async () => {
+      calls++;
+      reached.resolve();
+      return gate;
+    }) as unknown as typeof fetch;
+    try {
+      const transport = {
+        name: "test-provider",
+        displayName: "Test",
+        streamFormat: "openai-sse",
+        getEndpoint: () => UPSTREAM,
+        getHeaders: () => ({}),
+      } as unknown as ProviderTransport;
+      const payload = {
+        model: "test-model",
+        max_tokens: 64,
+        stream: false,
+        messages: [{ role: "user", content: "hello" }],
+      };
+      const handler = new ComposedHandler(transport, "test-model", "test-model", 8462, {});
+      const app = new Hono();
+      app.post("/v1/messages", (c: Context) => handler.handle(c, payload));
+      const pending = Promise.resolve(
+        app.request("/v1/messages", {
+          method: "POST",
+          body: JSON.stringify(payload),
+          headers: { "content-type": "application/json" },
+          signal: ac.signal,
+        })
+      );
+      await withTimeout(reached.promise, 5000, "upstream not reached");
+      ac.abort("client gone");
+      release(
+        new Response(JSON.stringify({ code: "DataInspectionFailed", message: "Content refused" }), {
+          status: 400,
+          headers: { "content-type": "application/json" },
+        })
+      );
+      const res = await withTimeout(pending, 5000, "handler did not answer");
+      expectClientGone(res);
+      const body = await res.text();
+      expect(body).not.toContain("Upstream content refusal");
+      expect(lines.some((line) => line.includes("[ContentRefusal]"))).toBe(false);
+      expect(calls).toBe(1);
+    } finally {
+      globalThis.fetch = previousFetch;
+      console.log = previousLog;
+    }
+  }, 20000);
+
   test("a client that aborts before headers gets a well-formed 200, marked, never a 500", async () => {
     const ac = new AbortController();
     let upstreamSignal: AbortSignal | undefined;
