@@ -80,7 +80,13 @@ const MESSAGES: WireReasoning = {
 /** Most Qwen connections: the catalog publishes no reasoning encoding. */
 const NOTHING: WireReasoning = { status: "unknown" };
 
-const base = { vendor: "qwen" as const, unrecognized: null, why: undefined };
+const base = {
+  vendor: "qwen" as const,
+  switchName: "CLAUDISH_QWEN_THINKING",
+  unrecognized: null,
+  unrecognizedMeans: "disabled" as const,
+  why: undefined,
+};
 const own = { vendorOwn: true };
 const away = { vendorOwn: false };
 const off = (vendorOwn = own): OperatorThinking => ({

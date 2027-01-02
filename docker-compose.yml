@@ -548,6 +548,12 @@ services:
       # v15: the dialect resolves GLM from the client's ask and the catalog, and
       # honours an explicit thinking:{type:"disabled"} over an effort (#641 D4).
       # A value set for it on a seat is not read.
+      # MiniMax thinking switch: passthrough (default) | disabled | forced[:<n>]
+      # | effort:<level> | default:<level>. Re-read per request. On v15 the wire
+      # reads it for a catalog connection (#641 D4): the off is MiniMax's
+      # published toggle, the depth goes through its published ladder (M3.1-Flash;
+      # the fleet carries effort:medium). M3.1-Flash cannot be turned off.
+      - CLAUDISH_MINIMAX_THINKING=${CLAUDISH_MINIMAX_THINKING:-}
       # #1877 old-reasoning trim, OFF by default, re-read per request:
       # <share>:<keep> (example 0.15:8 — the hub's ids state a 1 000 000-token
       # window and clients there compact near 300 k, so a share of 0.7 would

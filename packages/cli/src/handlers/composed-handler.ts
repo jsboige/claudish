@@ -924,6 +924,15 @@ export class ComposedHandler implements ModelHandler {
         : new DefaultAPIFormat(this.bareModelName, this.explicitAdapter?.getStreamFormat()));
 
     const resolvedModelAdapter = this.resolvedDialect;
+    // A known wire owns the reasoning fields of the request (step 5w): the
+    // MiniMax dialect then leaves the operator's switch to the wire reader
+    // and keeps only the response half (#641 D4).
+    if (
+      options.connection?.wire?.status === "known" &&
+      resolvedModelAdapter instanceof MiniMaxModelDialect
+    ) {
+      resolvedModelAdapter.markWireShaped();
+    }
     if (options.connection) {
       for (const adapter of [this.explicitAdapter, this.resolvedDialect]) {
         adapter?.setUpstreamVendor(options.connection.vendor ?? "");
@@ -2589,25 +2598,39 @@ export class ComposedHandler implements ModelHandler {
         acceptServedModelChange: process.env.CLAUDISH_ACCEPT_SERVED_MODEL === "1",
       };
       // 5w-op (#641 D4). An operator switch on the model's vendor
-      // (`CLAUDISH_QWEN_THINKING`) stands in for the request's own ask. It is
-      // read here because no dialect is in a catalog connection: the wire is
-      // the only reader that reaches the upstream. Read per request, never
-      // cached — the fleet flips it during a budget crunch.
-      const operatorThinking = operatorThinkingFor(this.options.connection, choices.maxTokens);
+      // (`CLAUDISH_QWEN_THINKING`, `CLAUDISH_MINIMAX_THINKING`) stands in for
+      // the request's own ask. It is read here because the wire has the last
+      // word on reasoning: no dialect rewrite of the `thinking` object reaches
+      // a catalog connection's upstream. Read per request, never cached — the
+      // fleet flips it during a budget crunch.
+      const operatorThinking = operatorThinkingFor(
+        this.options.connection,
+        choices.maxTokens,
+        process.env,
+        choices.effort
+      );
       if (operatorThinking) {
         choices.operatorThinking = operatorThinking;
-        choices.reasoningOff = operatorThinking.kind === "off";
-        // Off: no level beside it. The vendor's number, on its own host: no
-        // level beside that either (the wire writes the number). Elsewhere the
-        // number is asked the way the wire asks any budget: as an effort.
-        choices.effort =
-          operatorThinking.kind === "budget" && !operatorThinking.vendorOwn
-            ? effortNameForBudgetTokens(operatorThinking.budget)
-            : undefined;
-        if (this.options.effortOverride) {
-          log(
-            `[Wire] CLAUDISH_QWEN_THINKING=${operatorThinking.label} stands in for this request: --effort ${this.options.effortOverride} is not applied`
-          );
+        // `none` decides nothing (an unrecognized value, a knob this model
+        // lacks, the request's own effort kept): the request's ask then stands.
+        if (operatorThinking.kind !== "none") {
+          choices.reasoningOff = operatorThinking.kind === "off";
+          // Off: no level beside it. The vendor's number, on its own host: no
+          // level beside that either (the wire writes the number). Elsewhere the
+          // number is asked the way the wire asks any budget: as an effort.
+          // A depth (`effort:<level>`) is asked as a level: the wire writes it
+          // on its own ladder when it has one.
+          choices.effort =
+            operatorThinking.kind === "budget" && !operatorThinking.vendorOwn
+              ? effortNameForBudgetTokens(operatorThinking.budget)
+              : operatorThinking.kind === "effort"
+                ? operatorThinking.level
+                : undefined;
+          if (this.options.effortOverride) {
+            log(
+              `[Wire] ${operatorThinking.switchName}=${operatorThinking.label} stands in for this request: --effort ${this.options.effortOverride} is not applied`
+            );
+          }
         }
       }
       const markers = wireMarkerContext.getStore();

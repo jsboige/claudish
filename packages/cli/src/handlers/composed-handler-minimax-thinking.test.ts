@@ -175,15 +175,12 @@ describe("forced policy passes thinking blocks through (#295 chain)", () => {
   // (and its signature, without which the client cannot legally echo it)
   // must REACH the client, or it can never hold, echo, and restart the chain.
   //
-  // Still main-only, and MEASURED so since #2071 composed the MiniMax dialect
-  // in `run()`: v15 reads no `CLAUDISH_MINIMAX_THINKING` policy, so a silent
-  // client receives no thinking block whatever the env line says — both rows
-  // went red the moment the dialect was in the composition (unmodified v15
-  // tree: 4 fail / 4 pass). Before that they were green for the same wrong
-  // reason as the two rows above: nothing filtered. Re-enable each when the
-  // policy port lands. Until then the forced STATE (emit filter off) is
-  // exercised on the inbound side only, by the #324 B1 block below.
-  test.skip("forced + client silent: the thinking block and signature reach the client", async () => {
+  // Ported on this base by #641 D4 (02/01): `shouldFilterThinking()` follows
+  // the policy again, read from `CLAUDISH_MINIMAX_THINKING`. Both rows were
+  // skipped while nothing read the switch — on the unmodified tree they are
+  // red for the same reason as they were on v14: a silent client receives no
+  // thinking block whatever the env line says.
+  test("forced + client silent: the thinking block and signature reach the client", async () => {
     process.env.CLAUDISH_MINIMAX_THINKING = "forced";
     const body = await run(undefined, true);
     expect(body).toContain("thinking_delta");
@@ -193,12 +190,35 @@ describe("forced policy passes thinking blocks through (#295 chain)", () => {
     expect(body).toContain("message_stop");
   });
 
-  test.skip("forced:n budget variant behaves the same", async () => {
+  test("forced:n budget variant behaves the same", async () => {
     process.env.CLAUDISH_MINIMAX_THINKING = "forced:8000";
     const body = await run(undefined);
     expect(body).toContain("thinking_delta");
     expect(body).toContain("message_stop");
   });
+
+  // The two effort spellings open the same filter: M3.1-Flash always thinks,
+  // and they target that model (`main`'s rule).
+  test.each(["effort:medium", "default:high"])(
+    "%s passes the thinking block too",
+    async (value) => {
+      process.env.CLAUDISH_MINIMAX_THINKING = value;
+      const body = await run(undefined, true);
+      expect(body).toContain("thinking_delta");
+      expect(body).toContain("sig-abc123");
+    }
+  );
+
+  // The values that do not make the model think keep the filter shut.
+  test.each(["disabled", "passthrough", "bogus"])(
+    "%s keeps the unrequested thinking stripped",
+    async (value) => {
+      process.env.CLAUDISH_MINIMAX_THINKING = value;
+      const body = await run(undefined);
+      expect(body).not.toContain("thinking_delta");
+      expect(body).toContain("It's 12:00.");
+    }
+  );
 
   // The filter's original purpose stands for a client that did not ask:
   // the leak this filter exists for. #2071 un-skipped the row and dropped
@@ -282,10 +302,11 @@ function upstreamPlainText(): Response {
 async function runCaptured(
   payload: any,
   upstream: () => Response,
-  dialect: BaseAPIFormat
+  dialect: BaseAPIFormat,
+  model: string = MODEL
 ): Promise<any[]> {
-  const handler = new ComposedHandler(makeTransport(), MODEL, MODEL, 8472, {
-    adapter: new AnthropicAPIFormat(MODEL),
+  const handler = new ComposedHandler(makeTransport(), model, model, 8472, {
+    adapter: new AnthropicAPIFormat(model),
     dialect,
   });
   const upstreamBodies: any[] = [];
@@ -373,11 +394,13 @@ describe("forced history round-trip: the echoed M3 block reaches the upstream (#
     expect(assistant.content.map((b: any) => b.type)).toEqual(["thinking", "tool_use"]);
   });
 
-  // Still main-only: #295 also INJECTS the request-side thinking knob
-  // (`{type:"enabled", budget_tokens:16000}`) under the forced policy. v14 has
-  // no policy read at all, so it writes no `thinking` field; the assertion stays
-  // pinned here so it is not lost when #295 lands.
-  test.skip("forced request-side injection: the upstream body carries thinking enabled with a budget (#295, not ported)", async () => {
+  // #295 also INJECTS the request-side thinking knob under the forced policy.
+  // `main` sends `{type:"enabled", budget_tokens:16000}`; this base's MiniMax
+  // vocabulary is `adaptive` and the API documents no budget field, so that is
+  // what the dialect writes for a composition with no known wire (on a known
+  // wire the wire's own on switch is the spelling: `wire-request.minimax-
+  // operator-thinking.test.ts`).
+  test("forced request-side injection: the upstream body asks for adaptive (#295)", async () => {
     process.env.CLAUDISH_MINIMAX_THINKING = "forced";
     const turn2: any = {
       model: MODEL,
@@ -403,7 +426,7 @@ describe("forced history round-trip: the echoed M3 block reaches the upstream (#
       upstreamPlainText,
       new ForcedMiniMaxDialect(MODEL, "anthropic-sse")
     );
-    expect(bodies[0].thinking).toEqual({ type: "enabled", budget_tokens: 16000 });
+    expect(bodies[0].thinking).toEqual({ type: "adaptive" });
   });
 
   // The strip's raison d'être: a FOREIGN thinking block (Anthropic blob
@@ -526,5 +549,164 @@ describe("forced history round-trip: the echoed M3 block reaches the upstream (#
       new MiniMaxModelDialect(MODEL, "anthropic-sse")
     );
     expect(upstreamThinkingBlocks(bodies[0]).length).toBe(0);
+  });
+});
+
+// #641 D4 (02/01) — the REQUEST half of `CLAUDISH_MINIMAX_THINKING`, ported
+// from `main`. It is live on a composition that has NO known catalog wire
+// (the dialect is the only reader of the switch there). On a catalog
+// connection the wire shapes the request (step 5w) and reads the same parser
+// itself: `composed-handler-operator-thinking-minimax.test.ts` measures that
+// path end to end, and the `wire-shaped` row below pins the hand-off.
+//
+// Measured on the upstream REQUEST body, with the dialect composed explicitly.
+describe("the switch on the request, with no known wire (#641 D4)", () => {
+  const saved = process.env.CLAUDISH_MINIMAX_THINKING;
+  afterEach(() => {
+    if (saved === undefined) delete process.env.CLAUDISH_MINIMAX_THINKING;
+    else process.env.CLAUDISH_MINIMAX_THINKING = saved;
+  });
+
+  const FLASH = "MiniMax-M3.1-Flash";
+
+  /** One silent-client request through a fresh handler; what reached the upstream. */
+  async function sent(
+    model: string,
+    ask: Record<string, unknown> = {},
+    dialect?: BaseAPIFormat
+  ): Promise<Record<string, any>> {
+    const payload: any = {
+      model,
+      max_tokens: 32000,
+      stream: true,
+      messages: [{ role: "user", content: "What time is it?" }],
+      ...ask,
+    };
+    const bodies = await runCaptured(
+      payload,
+      upstreamPlainText,
+      dialect ?? new MiniMaxModelDialect(model, "anthropic-sse"),
+      model
+    );
+    expect(bodies.length).toBe(1);
+    return bodies[0];
+  }
+  /** The reasoning fields of a body, nothing else. */
+  const knobs = (body: Record<string, any>) => ({
+    thinking: body.thinking,
+    output_config: body.output_config,
+  });
+
+  test("disabled: reasoning off, whatever the client asked for", async () => {
+    process.env.CLAUDISH_MINIMAX_THINKING = "disabled";
+    expect(knobs(await sent(MODEL))).toEqual({
+      thinking: { type: "disabled" },
+      output_config: undefined,
+    });
+    expect(knobs(await sent(MODEL, { thinking: { type: "adaptive" } }))).toEqual({
+      thinking: { type: "disabled" },
+      output_config: undefined,
+    });
+  });
+
+  test("forced: reasoning on for a client that did not ask; a client that asked keeps its request", async () => {
+    process.env.CLAUDISH_MINIMAX_THINKING = "forced";
+    expect(knobs(await sent(MODEL))).toEqual({
+      thinking: { type: "adaptive" },
+      output_config: undefined,
+    });
+    // A client that asked — `adaptive` is a request too, an `=== "enabled"`
+    // test overwrote it (#237) — gets byte-identical what `passthrough` sends
+    // for the same ask: the switch does not touch it.
+    for (const ask of [
+      { thinking: { type: "adaptive" } },
+      { thinking: { type: "enabled", budget_tokens: 1024 } },
+    ]) {
+      process.env.CLAUDISH_MINIMAX_THINKING = "passthrough";
+      const untouched = knobs(await sent(MODEL, ask));
+      process.env.CLAUDISH_MINIMAX_THINKING = "forced";
+      expect(knobs(await sent(MODEL, ask)), JSON.stringify(ask)).toEqual(untouched);
+    }
+    process.env.CLAUDISH_MINIMAX_THINKING = "forced:8000";
+    expect(knobs(await sent(MODEL))).toEqual({
+      thinking: { type: "adaptive" },
+      output_config: undefined,
+    });
+  });
+
+  test("effort: the depth knob, for the model it is documented for", async () => {
+    process.env.CLAUDISH_MINIMAX_THINKING = "effort:medium";
+    // M3 does not read `output_config.effort`: ignored.
+    expect(knobs(await sent(MODEL))).toEqual({ thinking: undefined, output_config: undefined });
+    expect(knobs(await sent(FLASH))).toEqual({
+      thinking: undefined,
+      output_config: { effort: "medium" },
+    });
+    // `effort:` overwrites a level the client sent — that is the difference
+    // between the two forms (#669).
+    expect(knobs(await sent(FLASH, { output_config: { effort: "low" } }))).toEqual({
+      thinking: { type: "adaptive" },
+      output_config: { effort: "medium" },
+    });
+  });
+
+  test("default: fills an absent effort, keeps one the client sent (#669)", async () => {
+    process.env.CLAUDISH_MINIMAX_THINKING = "default:high";
+    expect(knobs(await sent(FLASH))).toEqual({
+      thinking: undefined,
+      output_config: { effort: "high" },
+    });
+    // The client sent `low`: `default:high` must not stand beside it. The
+    // level reaches the upstream on the field Flash reads — the effort
+    // mapping keeps it there for the model that takes the knob.
+    const ask = { output_config: { effort: "low" } };
+    process.env.CLAUDISH_MINIMAX_THINKING = "passthrough";
+    const untouched = knobs(await sent(FLASH, ask));
+    expect(untouched).toEqual({ thinking: { type: "adaptive" }, output_config: { effort: "low" } });
+    process.env.CLAUDISH_MINIMAX_THINKING = "default:high";
+    expect(knobs(await sent(FLASH, ask))).toEqual(untouched);
+    // A model that does not read the knob gets the toggle alone.
+    expect(knobs(await sent(MODEL, ask))).toEqual({
+      thinking: { type: "adaptive" },
+      output_config: undefined,
+    });
+  });
+
+  test("M3.1-Flash cannot be turned off: the floor sends adaptive (#585)", async () => {
+    process.env.CLAUDISH_MINIMAX_THINKING = "disabled";
+    expect(knobs(await sent(FLASH))).toEqual({
+      thinking: { type: "adaptive" },
+      output_config: undefined,
+    });
+    // The client's own off lands on the same floor, under every policy.
+    process.env.CLAUDISH_MINIMAX_THINKING = "passthrough";
+    expect(knobs(await sent(FLASH, { thinking: { type: "disabled" } }))).toEqual({
+      thinking: { type: "adaptive" },
+      output_config: undefined,
+    });
+  });
+
+  test("passthrough, and a value nobody recognises: the request is not touched", async () => {
+    for (const value of ["passthrough", "bogus"]) {
+      process.env.CLAUDISH_MINIMAX_THINKING = value;
+      expect(knobs(await sent(MODEL)), value).toEqual({
+        thinking: undefined,
+        output_config: undefined,
+      });
+    }
+  });
+
+  test("a wire-shaped composition: the request half stays silent, the response half stays live", async () => {
+    process.env.CLAUDISH_MINIMAX_THINKING = "disabled";
+    const dialect = new MiniMaxModelDialect(MODEL, "anthropic-sse");
+    dialect.markWireShaped();
+    expect(knobs(await sent(MODEL, {}, dialect))).toEqual({
+      thinking: undefined,
+      output_config: undefined,
+    });
+    // The response filter still follows the switch: `disabled` keeps it shut.
+    expect(dialect.shouldFilterThinking()).toBe(true);
+    process.env.CLAUDISH_MINIMAX_THINKING = "forced";
+    expect(dialect.shouldFilterThinking()).toBe(false);
   });
 });

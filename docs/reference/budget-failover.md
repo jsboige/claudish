@@ -765,6 +765,28 @@ Env, read at proxy startup (canonical annotated template: `.env.sidecar.example`
 
 **On `replatform/v15` the variable is NOT ported — its rule is (#641 D4, 01/01).** That base resolves GLM from the client's ask and the catalog, and reads no policy env: a value set for the name on a seat is read by nobody. The rule kept is the one the switch's `disabled` encodes: an explicit `thinking: {type: "disabled"}` beats an explicit effort. `GLMModelDialect.resolveEffortLevel` reads that ask as effort `none` (the base read only `output_config.effort` and `budget_tokens`, so the ask was overridden by an effort beside it, and with no effort sent NO `thinking` field — which makes GLM reason); the off-switch then goes where the model has one and the lowest rung where it does not — never `disabled` on a model the catalog marks `mandatory` (GLM-5.3: Z.AI answers `400 code 1210`). On the wire path of a catalog connection the same rule holds by construction: `applyReasoning` writes the published off-switch and returns before the effort ladder. Pin: `adapters/glm-model-dialect.test.ts`.
 
+### `CLAUDISH_MINIMAX_THINKING`
+
+`passthrough` (default) · `disabled` · `forced[:<n>]` · `effort:<level>` · `default:<level>` (`low|medium|high|xhigh|max`). Aliases: `off`/`false` = `disabled`, `enabled`/`on`/`true` = `forced`, `client`/bare `default` = `passthrough`; an **unrecognized value falls back to `passthrough`** (logged) — a typo in a crunch leaves the request as the client wrote it, where the same typo on Qwen disables it. `forced:0` is unrecognized: a budget of zero is not a budget. Unset is neutral here, unlike Qwen: M3 does not reason without a `thinking` request. Re-read on **every request** (the fleet flips it mid-flight; it carries `effort:medium`).
+
+**Ported to `replatform/v15` at the wire (#641 D4, 02/01), for the same reason as Qwen.** A catalog connection of vendor `minimax` IS composed with `MiniMaxModelDialect`, but step 5w strips the `thinking` object the dialect wrote and puts the wire's own decision there. Measured on the unmodified tree, through the handler the proxy builds on the fixture catalog (generation of 2026-10-12): the **same body under every value** — `{thinking:{type:"enabled",budget_tokens:1024}}` on the Coding Plan (Messages API), `{thinking:{type:"adaptive"}}` on MiniMax's own API (Chat Completions) — an operator's `disabled` included. The switch is read per request at 5w (`providers/operator-thinking.ts`, parser `providers/minimax-thinking-policy.ts`) and spelled by the wire:
+
+| value | a wire that publishes a `disable` (M3) | M3.1-Flash (no `disable`, a depth ladder) |
+|---|---|---|
+| unset, `passthrough` | the request's own ask | the request's own ask |
+| `disabled` | the published off switch | on, at the least published effort (`low`) — said |
+| `forced[:<n>]` | the published on switch | the published on switch, at the ladder's default (`max`) |
+| `effort:<l>` | nothing — the knob is documented for M3.1-Flash only, said | the level, on the published ladder |
+| `default:<l>` | nothing | the level, unless the request carries one of its own |
+
+**M3.1-Flash's floor is DATA here (#585).** `main` reads the model's name and rewrites a `disabled` to `adaptive`; the catalog (generation of 2026-11-30) publishes **no `disable`** for Flash (`not_applicable`) and `adaptive` as its enable. The wire answers an off it cannot write as it answers any off: on, at the least published effort. Consequence for the generic wire: an operator's off is no longer BORROWED against a `disable` published as `not_applicable` (`cannotBeTurnedOff` in `providers/wire-request.ts`) — that is an answer, not a gap; the Qwen pins are unchanged (they use `unknown`).
+
+**The dialect keeps what the wire does not own.** The response half — the emit filter and the inbound exemption of the #295/#324 chain — opens under `forced`, `effort:<level>` and `default:<level>`, on every path (two rows of `handlers/composed-handler-minimax-thinking.test.ts` re-enabled). The request half (`applyThinkingPolicy`) is live only on a composition with **no known wire** (`markWireShaped`), with `main`'s spelling except three points: `forced` sends `adaptive` without `budget_tokens` (the API documents no budget field); the client's own effort is read on the original request; a level the client sent stays on `output_config.effort` for the model that reads it (the base's effort mapping had folded it into the toggle and dropped the field).
+
+**Differences from `main`.** (1) `disabled` reaches the Chat Completions API of MiniMax's own host, where `main`'s dialect was inert on purpose (its rewrite is Anthropic-wire only): the catalog publishes the toggle there. (2) `forced:<n>` sends no number. (3) An off on Flash is the least effort, where `main` leaves the model's default depth. **Unprobed live**: every row above is measured against stubbed upstreams on catalog shapes, not against MiniMax — the first v15 seat to serve `mmc@MiniMax-M3.1-Flash` reads `output_config.effort` back on a capture.
+
+Pins: `providers/minimax-thinking-policy.test.ts` (the parser), `providers/operator-thinking.minimax.test.ts` (the decisions), `providers/wire-request.minimax-operator-thinking.test.ts` (the spelling, on the catalog's own shapes), `handlers/composed-handler-operator-thinking-minimax.test.ts` (end to end, both APIs, Flash on a derived catalog), `handlers/composed-handler-minimax-thinking.test.ts` (the two filters, the request half without a wire).
+
 # #654 — in-flight token budget per endpoint (2026-10-24)
 
 A **capacity** concern, not a budget concern despite the name: a local engine
