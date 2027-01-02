@@ -121,9 +121,11 @@ def test_the_environment_of_the_caller_is_dropped():
     assert kept == {"PATH": "p", "USERPROFILE": "u"}, kept
 
 
-def with_lane(root, sessions, client, trusted=True, argv=(), local=None, switched_off=()):
+def with_lane(root, sessions, client, trusted=True, argv=(), local=None, switched_off=(), workspace=None, also=()):
     """Run main() on a fake home; `client` answers instead of Claude Code.
-    `local` is the text of the clone's settings.local.json."""
+    `local` is the text of the clone's settings.local.json.
+    `workspace` is the text given to --workspace (default: the clone's path).
+    `also` are other trusted folders, written before the clone's."""
     clone = root / "clone"
     (clone / ".claude").mkdir(parents=True, exist_ok=True)
     answers_file = clone / ".claude" / "settings.local.json"
@@ -131,8 +133,10 @@ def with_lane(root, sessions, client, trusted=True, argv=(), local=None, switche
     if local is not None:
         answers_file.write_text(local, encoding="utf-8")
     (clone / ".mcp.json").write_text('{"mcpServers": {"known": {}, "stranger": {}}}', encoding="utf-8")
+    projects = {folder: {"hasTrustDialogAccepted": True, "disabledMcpServers": []} for folder in also}
+    projects[str(clone)] = {"hasTrustDialogAccepted": trusted, "disabledMcpServers": list(switched_off)}
     (root / ".claude.json").write_text(json.dumps({
-        "projects": {str(clone): {"hasTrustDialogAccepted": trusted, "disabledMcpServers": list(switched_off)}},
+        "projects": projects,
         "mcpServers": {"known": {"env": {"K": "SECRET-VALUE"}}}}), encoding="utf-8")
     folder = root / ".claude/projects/lane"
     folder.mkdir(parents=True, exist_ok=True)
@@ -152,7 +156,7 @@ def with_lane(root, sessions, client, trusted=True, argv=(), local=None, switche
     out = io.StringIO()
     try:
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
-            code = tool.main(["--lane", "m:w", "--workspace", str(clone), *argv])
+            code = tool.main(["--lane", "m:w", "--workspace", workspace or str(clone), *argv])
     finally:
         tool.HOME, tool.run_client, tool.seat_report = saved
     return code, out.getvalue(), [c for c in calls if "--bg" in c[0]], str(clone)
@@ -293,6 +297,221 @@ def test_giving_back_does_not_cut_a_turn():
             assert tool.main(["--give-back", "1234abcd"]) == 1 and stops == []
             assert tool.main(["--give-back", "1234abcd", "--now"]) == 0 and stops == [["stop", "1234abcd"]]
             assert tool.main(["--give-back", "ffff"]) == 1 and len(stops) == 1
+    finally:
+        tool.run_client = saved
+
+
+def test_the_trusted_folder_is_recognised_however_it_is_written(tmp_path):
+    # ~/.claude.json keeps the folder as the client wrote it; the lane may give it another way.
+    for written in (str(tmp_path) + "/./clone", str(tmp_path / "clone").upper()):
+        code, out, _started, _clone = with_lane(tmp_path, [session()], answers(), workspace=written)
+        assert code == 0 and "READY" in out, (written, out)
+    # Another trusted folder listed first: the one that starts is the lane's own.
+    code, out, started, clone = with_lane(tmp_path, [session()], answers(), argv=["--apply"],
+                                          also=[str(tmp_path / "other")])
+    (args, cwd), = started
+    assert cwd == str(clone), (cwd, clone)
+
+
+def test_the_environment_a_running_session_exports_is_all_dropped():
+    # One name per prefix the rule holds, the case the system may not keep, and a name that
+    # merely holds one of these words somewhere else.
+    env = {"CLAUDECODE": "1", "ANTHROPIC_BASE_URL": "x", "VSCODE_PID": "1", "ELECTRON_RUN_AS_NODE": "1",
+           "MCP_TIMEOUT": "1", "AI_AGENT_MODE": "1", "ClaudeCode": "1", "MY_CLAUDE_HOME": "1",
+           "PATH": "p", "USERPROFILE": "u"}
+    kept = tool.clean_env(env)
+    assert kept == {"MY_CLAUDE_HOME": "1", "PATH": "p", "USERPROFILE": "u"}, kept
+
+
+def test_the_servers_are_read_in_one_order(tmp_path):
+    config = tmp_path / "claude.json"
+    config.write_text(json.dumps({"projects": {}, "mcpServers": {"zeta": {}, "alpha": {}, "mid": {},
+                                                                 "beta": {}, "omega": {}}}), encoding="utf-8")
+    trusted, servers = tool.read_config(config)
+    assert trusted == {} and servers == ["alpha", "beta", "mid", "omega", "zeta"], servers
+    workspace = tmp_path / "w"
+    workspace.mkdir()
+    (workspace / ".mcp.json").write_text(json.dumps({"mcpServers": {"zeta": {}, "alpha": {}, "mid": {},
+                                                                     "beta": {}, "omega": {}}}), encoding="utf-8")
+    assert tool.project_servers(str(workspace)) == ["alpha", "beta", "mid", "omega", "zeta"]
+
+
+def test_the_plan_reads_its_lists_in_one_order(tmp_path):
+    project = ["alpha", "beta", "mid", "omega", "zeta"]
+    machine = ["m-one", "m-two", "m-three", "m-four", "m-five"]
+    workspace = tmp_path / "w"
+    answers = workspace / ".claude" / "settings.local.json"
+    answers.parent.mkdir(parents=True)
+    (workspace / ".mcp.json").write_text(json.dumps({"mcpServers": {n: {} for n in project}}), encoding="utf-8")
+    # No answer yet: the machine's servers only, and the five names still waiting for one.
+    answers.write_text("{}", encoding="utf-8")
+    loaded, off, unanswered = tool.server_plan(str(workspace), machine, set(), set())
+    assert loaded == sorted(machine) and off == [], (loaded, off)
+    assert unanswered == project, unanswered
+    # Every answer given, and the machine switched its own five off for this folder.
+    answers.write_text(json.dumps({"enabledMcpjsonServers": project}), encoding="utf-8")
+    loaded, off, unanswered = tool.server_plan(str(workspace), machine, set(), set(machine))
+    assert loaded == project and off == sorted(machine) and unanswered == [], (loaded, off, unanswered)
+    # A name nobody declares is refused, and the names are read in one order.
+    try:
+        tool.server_plan(str(workspace), machine, {"one", "two", "three", "four", "five"}, set())
+    except tool.Refused as exc:
+        assert "five, four, one, three, two" in str(exc), exc
+    else:
+        raise AssertionError("five names nobody declares were not refused")
+
+
+def test_a_file_that_cannot_be_read_is_not_an_error(tmp_path):
+    config = tmp_path / "claude.json"
+    for text in (None, "{not json"):
+        if text is None:
+            config.unlink(missing_ok=True)
+        else:
+            config.write_text(text, encoding="utf-8")
+        try:
+            tool.read_config(config)
+        except tool.Refused as exc:
+            assert "unreadable" in str(exc), exc
+        else:
+            raise AssertionError("read_config accepted %r" % (text,))
+    workspace = tmp_path / "w"
+    workspace.mkdir()
+    assert tool.project_servers(str(workspace)) == []  # no project file at all
+    (workspace / ".mcp.json").write_text("{not json", encoding="utf-8")
+    assert tool.project_servers(str(workspace)) == []  # a project file that cannot be parsed
+
+
+def test_without_names_a_server_of_the_machine_too(tmp_path):
+    # The machine declares a server the project does not: --without may name it, and it leaves out.
+    workspace = tmp_path / "w"
+    (workspace / ".claude").mkdir(parents=True)
+    (workspace / ".mcp.json").write_text(json.dumps({"mcpServers": {"known": {}}}), encoding="utf-8")
+    (workspace / ".claude" / "settings.local.json").write_text(
+        json.dumps({"enabledMcpjsonServers": ["known"]}), encoding="utf-8")
+    loaded, off, unanswered = tool.server_plan(str(workspace), ["machine"], {"machine"}, set())
+    assert (loaded, off, unanswered) == (["known"], ["machine"], []), (loaded, off, unanswered)
+
+
+def test_the_last_handover_of_the_lane_counts():
+    # Two handovers: the lane's last one is the one that counts, whatever the ids say.
+    older, newer = "ffffffff-0000-0000-0000-000000000000", "00000000-0000-0000-0000-000000000000"
+    reasons, old = judge([session(older, human="2026-12-30T13:00:00Z", wrote="2026-12-30T14:01:00Z"),
+                           session(newer, human="2026-12-30T13:30:00Z", wrote="2026-12-30T14:05:00Z")],
+                          handovers={older: (HANDED, None), newer: ("2026-12-30T14:10:00Z", None)})
+    assert reasons == [], reasons
+    assert old[0] == newer and old[1] == datetime(2026, 12, 30, 14, 10, tzinfo=timezone.utc), old
+
+
+def test_the_boundaries_of_the_handover_and_of_the_quiet_window():
+    # A human message at the very second of the handover is not after it.
+    reasons, _old = judge([session(human="2026-12-30T14:00:00Z")])
+    assert reasons == [], reasons
+    # A write exactly at the quiet window is not inside it.
+    reasons, _old = judge([session(wrote="2026-12-30T14:55:00Z")])
+    assert reasons == [], reasons
+
+
+def test_a_reason_names_the_clock_of_what_it_says():
+    reasons, _old = judge([session(human="2026-12-30T14:30:00Z")])
+    assert reasons == ["the user typed in session aaaaaaaa at 14:30Z, after the handover"], reasons
+    reasons, _old = judge([session(wrote="2026-12-30T14:58:00Z")])
+    assert reasons == ["session aaaaaaaa wrote 120 s ago"], reasons
+    reasons, _old = judge([session()], handovers={OLD: (HANDED, "2026-12-30T14:03:00Z")})
+    assert reasons == ["session aaaaaaaa posted again at 30/12 14:03Z, after its handover"], reasons
+
+
+def test_a_session_without_a_timestamp_is_read():
+    assert tool.parse_ts(None) is None
+    reasons, old = judge([session(human=None, wrote=None)])
+    assert reasons == [] and old[0] == OLD, (reasons, old)
+
+
+def test_a_strict_session_still_carries_the_machine_s_list(tmp_path):
+    code, out, args, _settings = launch(tmp_path, local="{}")
+    assert code == 0 and "--strict-mcp-config" in args, out
+    lists = [a for a in args if a.startswith("--mcp-config=")]
+    assert lists == ["--mcp-config=%s" % (tmp_path / ".claude.json")], lists
+
+
+def test_only_the_background_sessions_are_candidates():
+    rows = [{"kind": "background", "id": "b1", "name": "n", "state": "working", "sessionId": "s"},
+            {"kind": "interactive", "id": "x", "name": "i", "state": "working", "sessionId": "s2"}]
+    saved, tool.run_client = tool.run_client, lambda args, cwd=None, timeout=90: (0, json.dumps(rows), "")
+    try:
+        assert tool.background_sessions() == [rows[0]]
+    finally:
+        tool.run_client = saved
+
+
+def test_a_reading_that_failed_is_not_read_as_no_session():
+    cases = [((1, "[]", "denied"), "exit 1"), ((0, "not json", ""), "did not print JSON")]
+    for answer, words in cases:
+        def fake(args, cwd=None, timeout=90, answer=answer):
+            return answer
+        saved, tool.run_client = tool.run_client, fake
+        try:
+            tool.background_sessions()
+        except tool.Refused as exc:
+            assert words in str(exc), (words, exc)
+        else:
+            raise AssertionError("read: %r" % (answer,))
+        finally:
+            tool.run_client = saved
+
+
+def test_giving_back_names_the_session_it_refuses():
+    rows = [{"kind": "background", "id": "1234abcd", "name": "n", "state": "working",
+             "status": "busy", "sessionId": "s"}]
+    saved, tool.run_client = tool.run_client, lambda args, cwd=None, timeout=90: (0, json.dumps(rows), "")
+    try:
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            assert tool.main(["--give-back", "ffff"]) == 1
+        assert "no background session ffff" in out.getvalue(), out.getvalue()
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            assert tool.main(["--give-back", "1234abcd"]) == 1
+        assert "in the middle of a turn" in out.getvalue(), out.getvalue()
+    finally:
+        tool.run_client = saved
+
+
+def test_giving_back_stops_the_session_the_short_id_names():
+    stops = []
+    rows = [{"kind": "background", "id": "1234abcd5678efgh", "name": "n", "state": "working",
+             "sessionId": "s"}]
+    def fake(args, cwd=None, timeout=90):
+        if args[0] == "agents":
+            return 0, json.dumps(rows), ""
+        stops.append(args)
+        return 0, "", ""
+    saved, tool.run_client = tool.run_client, fake
+    try:
+        # The tool prints the eight first characters of the id: that is what the lane types.
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            assert tool.main(["--give-back", "1234abcd"]) == 0
+        assert stops == [["stop", "1234abcd5678efgh"]], stops
+        assert "GIVEN BACK" in out.getvalue(), out.getvalue()
+        # A session already stopped is not stopped again.
+        rows[0]["state"] = "stopped"
+        stops.clear()
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            assert tool.main(["--give-back", "1234abcd"]) == 0
+        assert stops == [], stops
+    finally:
+        tool.run_client = saved
+
+
+def test_a_failed_stop_is_not_reported_as_given_back():
+    rows = [{"kind": "background", "id": "1234abcd", "name": "n", "state": "working", "sessionId": "s"}]
+    def fake(args, cwd=None, timeout=90):
+        if args[0] == "agents":
+            return 0, json.dumps(rows), ""
+        return 1, "", "denied"
+    saved, tool.run_client = tool.run_client, fake
+    try:
+        with contextlib.redirect_stdout(io.StringIO()) as out, contextlib.redirect_stderr(io.StringIO()) as err:
+            assert tool.main(["--give-back", "1234abcd"]) == 2
+        assert "GIVEN BACK" not in out.getvalue(), out.getvalue()
+        assert "UNREADABLE" in err.getvalue() and "exit 1" in err.getvalue(), err.getvalue()
     finally:
         tool.run_client = saved
 
