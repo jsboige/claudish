@@ -3042,6 +3042,32 @@ export function parseResetAtFromBody(body: string): Date | undefined {
  * weekly or monthly quota) the exponential ladder is the right tool. */
 const SHORT_WINDOW_MAX_HOURS = 12;
 
+/** The same bound in MINUTES — the unit a machine-readable window speaks. */
+const SHORT_WINDOW_MAX_MINUTES = SHORT_WINDOW_MAX_HOURS * 60;
+
+/**
+ * #1883: read a machine-readable window out of a refusal body.
+ *
+ * The field's spelling comes from the coordinator's queue, not from a body
+ * measured on this seat: no refusal carrying it was ever seen here. It is
+ * therefore read in the two forms such a field is written in:
+ *
+ *  - the JSON form — `"limit_window_minutes": 360` — wherever it sits in the
+ *    body (top level, inside `error`, …): the key is adjacent to its value, so
+ *    one reader serves every nesting;
+ *  - the bare form — `limit_window_minutes=360`, or `limit_window_minutes: 360`
+ *    — in a plain-text body.
+ *
+ * Returns undefined when the field is absent or unreadable — never 0 — so the
+ * caller can tell "no field" from "a field of zero minutes".
+ */
+function limitWindowMinutes(body: string): number | undefined {
+  const m = /limit_window_minutes["']?\s*[:=]\s*["']?(\d{1,9})/i.exec(body || "");
+  if (!m) return undefined;
+  const minutes = Number(m[1]);
+  return Number.isFinite(minutes) ? minutes : undefined;
+}
+
 /**
  * #1883: does this refusal name a usage window of a few hours?
  *
@@ -3060,6 +3086,10 @@ const SHORT_WINDOW_MAX_HOURS = 12;
  */
 export function namesShortWindow(body: string, env: NodeJS.ProcessEnv = process.env): boolean {
   if ((env.CLAUDISH_FAILOVER_SHORT_WINDOW || "").trim() === "0") return false;
+  // A machine-readable window is decisive: it is exact where the prose below
+  // has to guess the unit. Absent → the prose rule, unchanged.
+  const minutes = limitWindowMinutes(body);
+  if (minutes !== undefined) return minutes >= 1 && minutes <= SHORT_WINDOW_MAX_MINUTES;
   const m =
     /\b(\d{1,3})[\s-]?hours?\s+usage limit/i.exec(body || "") ??
     /usage limit reached for (\d{1,3})[\s-]?hours?\b/i.exec(body || "");
