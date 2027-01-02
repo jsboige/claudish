@@ -115,12 +115,12 @@ Get-CimInstance Win32_Process -Filter "Name='wsl.exe'" | ? CommandLine -match 'v
 
 **Why.** On 2027-01-01 12:05:53Z a drained recreate on po-2027 **removed the old container and its log with it**. The `forward failed (hub HTTP 5xx)` lines of the 9th reading (29/12 17:15Z → 31/12 11:50Z) and the reason string of every cut after that now exist nowhere else: the log is a property of the container's life, and a recreate ends that life. The **usage ledger** is the durable instrument (`docs/reference/usage-ledger.md`): on a relay seat `relay: "local"` marks a forward that **fell through** to the local plane, `relay: "autonomous"` a request the seat served because the hub was unreachable. The ledger reproduced the 9th reading's 39 five-xx rows **one for one** — same `req_n`, same millisecond — and added **26 cuts the 5xx grep never counted** (a fall-through that was not a 5xx: connect failure, header timeout, client gone).
 
-**Apply.** Count cuts in the ledger, not in the log, and say which plane you count. A NOMINAL forward writes **no** local line (the hub logs it on its side), so on a NOMINAL seat the ledger holds exactly the seat's local serves. One line per request **plus one per non-final attempt** (`final: false`): count distinct `(ts_req, req_n)` for requests, not lines.
+**Apply.** Count cuts in the ledger, not in the log, and say which plane you count. A NOMINAL forward writes **no** local line (the hub logs it on its side), so on a NOMINAL seat the ledger holds exactly the seat's local serves. One line per request **plus one per non-final attempt** (`final: false`): count distinct `(instance, req_n)` for requests, not lines — the command below does. `local` also covers a **loop-back** serve (#2052), which is not a cut: say so before publishing a count from a seat whose upstream leads back to itself.
 
 ```bash
 # cuts per UTC day on a relay seat. The ledger directory is CLAUDISH_USAGE_LEDGER_DIR,
 # else ${CLAUDISH_CAPTURE_DIR}/usage-ledger/ — else the ledger is OFF: no line, no reading.
-python -c "import json,glob,collections;print(dict(sorted(collections.Counter(json.loads(l)['ts'][:10] for f in glob.glob(r'<ledger-dir>/usage-*.ndjson') for l in open(f,encoding='utf-8') if l.strip() and json.loads(l).get('relay')=='local').items())))"
+python -c "import json,glob,collections;R=[json.loads(l) for f in sorted(glob.glob(r'<ledger-dir>/usage-*.ndjson')) for l in open(f,encoding='utf-8') if l.strip()];print(sorted(collections.Counter({(r.get('instance'),r.get('req_n')):(r.get('ts_req') or r['ts'])[:10] for r in R if r.get('relay')=='local'}.values()).items()))"
 ```
 
 **A missing line is not a missing cut.** The ledger is silent when `CLAUDISH_USAGE_LEDGER=0`, when the capture dir is empty (a sidecar's compose default) or before its first line; read `/health`'s `usageLedger.enabled` before reading a zero as a zero.
