@@ -105,6 +105,17 @@ interface AnthropicPassthroughOpts {
    */
   capture?: boolean;
   /**
+   * #1578 B — the wire framing of the stream being relayed. `openai` = a
+   * relayed /v1/chat/completions stream: the keepalive is a bare SSE comment
+   * (`: ping`) and the end-of-stream finalisation is `data: [DONE]`. Every
+   * Anthropic frame this parser can emit (`event: ping`, message_delta,
+   * message_stop, the synthetic turn and its notices) is then forbidden — an
+   * OpenAI client renders them as garbage in its chunk stream (measured
+   * through the ai-01 sidecar, 08/12). Absent = `anthropic`, the historical
+   * behaviour, byte-for-byte.
+   */
+  framing?: "anthropic" | "openai";
+  /**
    * Bounded retry of a refused/dead upstream, expected to arrive already
    * wrapped in `boundRetryUpstream()` (the replacement stream needs its own
    * first-event watchdog). Powers the #65 policy-refusal transparent retry and
@@ -164,6 +175,9 @@ export function createAnthropicPassthroughStream(
   const tHeaders = performance.now();
   const reqN = requestNumberFor(c.req);
   let ttftLogged = false;
+  const openAiFraming = opts.framing === "openai";
+  /** The upstream's own `[DONE]` was seen and forwarded (#1578 B). */
+  let sawDone = false;
   const cap = createResponseCapture("anthropic", opts.modelName, opts.capture !== false, reqN);
 
   /**
@@ -285,6 +299,18 @@ export function createAnthropicPassthroughStream(
   };
 
   /**
+   * #1578 B — the OpenAI wire's end-of-stream marker, emitted at most once.
+   * `data: [DONE]` is what an OpenAI client waits for; `message_stop` is a
+   * frame it cannot parse (the defect measured through the ai-01 sidecar).
+   */
+  const emitDoneTail = (controller: { enqueue(chunk: Uint8Array): void }): void => {
+    if (!isClosed && !sawDone) {
+      sawDone = true;
+      controller.enqueue(encoder.encode("data: [DONE]\n\n"));
+    }
+  };
+
+  /**
    * Enqueue a parsed data line, preceded by its held `event:` line.
    *
    * Frame coherence (#772): the held `event:` line and the frame's JSON `type`
@@ -298,9 +324,17 @@ export function createAnthropicPassthroughStream(
    */
   const enqueueData = (controller: any, data: any, line: string): void => {
     if (isClosed) return;
-    const frame = coherenceEnabled
-      ? reconcileFrame(pendingEventLine, line)
-      : passthroughFrame(pendingEventLine, line);
+    // #1578 B — never under the OpenAI framing: the #772 repair SYNTHESISES
+    // an `event:` line in front of a chunk whose top-level `type` names an
+    // Anthropic frame (e.g. `{"type":"ping"}`), which is precisely the
+    // foreign line this framing branch exists to keep off that wire.
+    // Skipping it here makes "no event line under OpenAI framing" hold by
+    // construction, not by the hub translator's behaviour (review nit,
+    // pinned by the event-line test in relay.test.ts).
+    const frame =
+      coherenceEnabled && !openAiFraming
+        ? reconcileFrame(pendingEventLine, line)
+        : passthroughFrame(pendingEventLine, line);
     if (frame.changed) {
       log(
         `[AnthropicSSE] Frame coherence repair (${frame.reason}): event="${frame.eventName ?? "-"}" json_type="${frame.jsonType ?? "-"}" (model=${opts.modelName})`
@@ -345,7 +379,19 @@ export function createAnthropicPassthroughStream(
     noticeText?: string,
     contentWasForwarded?: boolean
   ): void => {
-    if (isClosed || sawMessageStop) return;
+    if (isClosed) return;
+    // #1578 B — no Anthropic frame on the OpenAI wire: the stream ends with
+    // `data: [DONE]`, nothing else. This is the one finalizer every terminal
+    // path of this parser goes through (in-stream error, read error, clean
+    // end), so the rule holds on all three by construction. The hub is the
+    // translator and has already spoken; a truncated answer, cleanly
+    // terminated, is the passthrough's honest floor (never-hang, never a
+    // foreign frame). A no-op when the upstream's own `[DONE]` was forwarded.
+    if (openAiFraming) {
+      emitDoneTail(controller);
+      return;
+    }
+    if (sawMessageStop) return;
     const send = (event: string, data: unknown): void => {
       controller.enqueue(encoder.encode(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`));
     };
@@ -443,7 +489,13 @@ export function createAnthropicPassthroughStream(
           }) as typeof controller.enqueue;
           const sendPing = () => {
             if (!isClosed) {
-              controller.enqueue(encoder.encode('event: ping\ndata: {"type":"ping"}\n\n'));
+              // #1578 B — an OpenAI client must never receive an Anthropic frame;
+              // a bare SSE comment is the legal, client-invisible keepalive there.
+              controller.enqueue(
+                encoder.encode(
+                  openAiFraming ? ": ping\n\n" : 'event: ping\ndata: {"type":"ping"}\n\n'
+                )
+              );
             }
           };
 
@@ -603,7 +655,15 @@ export function createAnthropicPassthroughStream(
             const handleInStreamError = async (
               controller: any,
               errObj: any,
-              path: string
+              path: string,
+              /**
+               * #1578 B — the upstream's own `data:` line, forwarded VERBATIM on
+               * the OpenAI wire: there the chunk IS the client-facing error
+               * shape (`data: {"error":…}`), and an Anthropic notice is a frame
+               * the client cannot parse. The refusal stays labeled and never
+               * silent (#65), in its dialect.
+               */
+              rawLine?: string
             ): Promise<"retried" | "surfaced"> => {
               const errCode = typeof errObj?.code === "string" ? errObj.code : "";
               const errMsg = errObj?.message || JSON.stringify(errObj);
@@ -657,10 +717,15 @@ export function createAnthropicPassthroughStream(
                   }
                 }
                 log(`[AnthropicSSE] In-stream error detected: ${errMsg}`);
+                // #1578 B — on the OpenAI wire the hub's error chunk goes out
+                // as it came, then [DONE] closes the stream: the finalizer
+                // below emits nothing else there, this notice included.
+                if (openAiFraming && rawLine) enqueueData(controller, errObj, rawLine);
                 closeWithTerminalTail(controller, errMsg, policyRefusalNotice(errMsg));
                 return "surfaced";
               }
               log(`[AnthropicSSE] In-stream error detected: ${errMsg}`);
+              if (openAiFraming && rawLine) enqueueData(controller, errObj, rawLine);
               closeWithTerminalTail(controller, errMsg);
               return "surfaced";
             };
@@ -778,6 +843,13 @@ export function createAnthropicPassthroughStream(
                   );
                 }
 
+                // #1578 B — the OpenAI wire's terminal marker (`[DONE]`, not
+                // JSON). Recorded so the finalisation never appends a second one;
+                // the line itself is forwarded by the unparseable pass-through.
+                if (openAiFraming && payload !== null && payload.trim() === "[DONE]") {
+                  sawDone = true;
+                }
+
                 // ── Thinking-block filtering ──────────────────────────────
                 if (filterThinking && payload !== null) {
                   try {
@@ -793,7 +865,8 @@ export function createAnthropicPassthroughStream(
                         (await handleInStreamError(
                           controller,
                           data.error,
-                          "in-stream-error-filtered"
+                          "in-stream-error-filtered",
+                          line
                         )) === "retried"
                       ) {
                         continue readLoop;
@@ -855,8 +928,12 @@ export function createAnthropicPassthroughStream(
                       // dispatch first; the generic class keeps its surface.
                       if (data.error) {
                         if (
-                          (await handleInStreamError(controller, data.error, "in-stream-error")) ===
-                          "retried"
+                          (await handleInStreamError(
+                            controller,
+                            data.error,
+                            "in-stream-error",
+                            line
+                          )) === "retried"
                         ) {
                           continue readLoop;
                         }
@@ -939,6 +1016,13 @@ export function createAnthropicPassthroughStream(
                     // exists to repair. Measured before this change: an orphaned
                     // delta+stop pair left two bare `event:` lines on the wire.
                     if (line.startsWith("event:")) {
+                      // #1578 B — no Anthropic frame on the OpenAI wire: an event
+                      // line (older hub, provider quirk) is dropped, with the same
+                      // one-frame hold discipline the other drop sites use.
+                      if (openAiFraming) {
+                        pendingEventLine = null;
+                        continue;
+                      }
                       pendingEventLine = line;
                     } else if (line.trim() === "" && suppressedFrame) {
                       suppressedFrame = false; // swallow the dropped frame's separator
