@@ -3,7 +3,8 @@
  * v15 port of main's module (#1685, carrying #1858's week-long rule).
  *
  * When the OpenAI WEEKLY subscription bucket is exhausted, the Codex backend
- * keeps answering 200 and bills the purchased (permanent) credits instead.
+ * keeps answering 200 and bills the account's credits instead, as long as some
+ * are left.
  * Every response already says so in its headers — the two windows the status
  * line scrapes (auth/quota/sources/codex.ts), and a credits balance nothing
  * read — but nothing kept the weekly one per account, and nothing said it out
@@ -78,7 +79,7 @@ export interface CodexUsageReading {
   weeklyUsedPercent: number | null;
   /** `x-codex-<slot>-reset-at` of the same slot — epoch SECONDS, as the header gives it. */
   weeklyResetAt: number | null;
-  /** `x-codex-credits-balance` — the purchased credits left. */
+  /** `x-codex-credits-balance` — the credits left, granted or bought. */
   creditsBalance: number | null;
   /** `x-codex-credits-has-credits`. */
   creditsHasCredits: boolean | null;

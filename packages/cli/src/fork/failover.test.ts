@@ -4026,6 +4026,22 @@ describe("isQuotaExhaustion — narrow on purpose", () => {
     expect(isQuotaExhaustion(429, "Throttling.AllocationQuota")).toBe(true);
   });
 
+  it("recognizes an exhausted Codex week on its code alone, and keeps a burst out (#1667)", () => {
+    const codexWeek = '{"error":{"type":"usage_limit_reached","resets_at":1799370524}}';
+    // No sentence: the code carries the wall, as it does for the official client.
+    expect(isQuotaExhaustion(429, codexWeek)).toBe(true);
+    expect(isQuotaExhaustion(429, '{"error":{"code":"organization_usage_limit_exceeded"}}')).toBe(
+      true
+    );
+    expect(isQuotaExhaustion(429, '{"error":{"code":"credit_balance_exhausted"}}')).toBe(true);
+    // A named window stays a burst, whatever the code says.
+    expect(
+      isQuotaExhaustion(429, '{"error":{"type":"usage_limit_reached","message":"20 per minute"}}')
+    ).toBe(false);
+    // Its announced reset must not close a step for days: the ladder decides.
+    expect(parseResetAtFromBody(codexWeek)).toBeUndefined();
+  });
+
   it("recognizes 402 payment-required on status alone", () => {
     expect(isQuotaExhaustion(402, "")).toBe(true);
   });
