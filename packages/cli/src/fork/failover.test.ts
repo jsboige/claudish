@@ -5411,9 +5411,41 @@ describe("#1883 — a short rolling window never climbs the ladder", () => {
     expect(namesShortWindow("")).toBe(false);
   });
 
+  it("a machine-readable window is read in both spellings", () => {
+    // The JSON form, wherever the field sits in the body.
+    expect(
+      namesShortWindow('{"error":{"message":"usage limit reached","limit_window_minutes":360}}')
+    ).toBe(true);
+    expect(namesShortWindow('{"limit_window_minutes":60}')).toBe(true);
+    // The bare form, in a plain-text body.
+    expect(namesShortWindow("usage limit reached\nlimit_window_minutes=360")).toBe(true);
+    expect(namesShortWindow("limit_window_minutes: 360")).toBe(true);
+    // The field is read as a value, never as the prose around it.
+    expect(namesShortWindow('{"message":"limit_window_minutes is not set"}')).toBe(false);
+  });
+
+  it("the machine-readable window is bounded like the prose one", () => {
+    // The bound is the same twelve hours, in minutes.
+    expect(namesShortWindow('{"limit_window_minutes":720}')).toBe(true);
+    expect(namesShortWindow('{"limit_window_minutes":721}')).toBe(false);
+    // A day is not a short window.
+    expect(namesShortWindow('{"limit_window_minutes":1440}')).toBe(false);
+    // Zero names no window.
+    expect(namesShortWindow('{"limit_window_minutes":0}')).toBe(false);
+  });
+
+  it("the machine-readable window outranks the prose it travels with", () => {
+    expect(
+      namesShortWindow("You've reached your 24-hour usage limit. limit_window_minutes=360")
+    ).toBe(true);
+    // A body without the field keeps the prose rule.
+    expect(namesShortWindow("You've reached your 24-hour usage limit.")).toBe(false);
+  });
+
   it("the kill switch is read on every call", () => {
     process.env.CLAUDISH_FAILOVER_SHORT_WINDOW = "0";
     expect(namesShortWindow(KIMI_5H_WALL)).toBe(false);
+    expect(namesShortWindow('{"limit_window_minutes":360}')).toBe(false);
     process.env.CLAUDISH_FAILOVER_SHORT_WINDOW = "";
     expect(namesShortWindow(KIMI_5H_WALL)).toBe(true);
   });
