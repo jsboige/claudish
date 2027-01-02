@@ -17,12 +17,17 @@ import {
   CONSUMER_KEY_MAX_ITEMS,
   FORWARD_HEADERS_TIMEOUT_MS,
   MAX_FORWARD_HEADERS_TIMEOUT_MS,
+  MAX_RELAY_HEARTBEAT_INTERVAL_MS,
+  MAX_RELAY_HEARTBEAT_TIMEOUT_MS,
   MIN_FORWARD_HEADERS_TIMEOUT_MS,
+  MIN_RELAY_HEARTBEAT_INTERVAL_MS,
+  MIN_RELAY_HEARTBEAT_TIMEOUT_MS,
   type RelayState,
   appendHop,
   createRelayState,
   deepProbe,
   forwardToUpstream,
+  getHeartbeatIntervalMs,
   heartbeat,
   hopsContainSelf,
   parseConsumerKeys,
@@ -31,7 +36,12 @@ import {
   redactUpstreamForLog,
   relayHealthFields,
   requestLoopedBack,
+  resetHeartbeatIntervalMsForTests,
   resolveForwardHeadersTimeoutMs,
+  resolveHeartbeatIntervalMs,
+  resolveHeartbeatTimeoutMs,
+  resolveMaxHeartbeatTimeoutMs,
+  startUpstreamProber,
 } from "./relay.js";
 
 // ── fetch mock ─────────────────────────────────────────────────────
@@ -470,6 +480,142 @@ describe("forwardToUpstream — failover hysteresis (FAIL path)", () => {
     const r = await forwardToUpstream(mockForwardContext({}), { model: "m" }, state);
     expect(r).toBeNull();
     expect(state.consecutiveFail).toBe(1);
+  });
+
+  // ── #1673: the 5xx fall-through line carries the forward's wait ────────────
+  // This line is the request's FIRST one — the relay branch returns before
+  // `logRequest`, and `reqN` is taken after it — so its timestamp says when
+  // the 5xx came back and nothing says when the forward began. The seat could
+  // not state the start of its own request: 39 such lines in 42 h on
+  // myia-po-2027 had their start rebuilt from the clients' own transcripts.
+  it("an UNMARKED 5xx fall-through line ends with the forward's wait — the start the line does not carry (#1673)", async () => {
+    const realConsoleLog = console.log;
+    const lines: string[] = [];
+    console.log = ((m: unknown) => {
+      lines.push(String(m));
+    }) as typeof console.log;
+    const HOLD_MS = 60;
+    const state = deadState();
+    const startedAt = performance.now();
+    let callMs = 0;
+    try {
+      fetchImpl = async () => {
+        await new Promise((r) => setTimeout(r, HOLD_MS));
+        return new Response("upstream boom", {
+          status: 502,
+          headers: { "content-type": "application/json" },
+        });
+      };
+      await forwardToUpstream(mockForwardContext({}), { model: "m", stream: false }, state);
+      callMs = performance.now() - startedAt;
+    } finally {
+      console.log = realConsoleLog;
+    }
+    const line = lines.find((l) => l.includes("served LOCALLY"));
+    expect(line).toBeDefined();
+    // The prefix every reader keys on, byte for byte.
+    expect(line).toContain(
+      "forward failed (hub HTTP 502) → this request served LOCALLY [1/2 before AUTONOMOUS]"
+    );
+    // …and then the wait, which cannot be shorter than the hold the stub imposed.
+    const wait = / — headers after (\d+)ms$/.exec(line!);
+    expect(wait).not.toBeNull();
+    expect(Number(wait![1])).toBeGreaterThanOrEqual(HOLD_MS - 10);
+    // Nor longer than the whole call: a clock reading in place of a difference
+    // is an age, always above the hold.
+    expect(Number(wait![1])).toBeLessThanOrEqual(Math.ceil(callMs));
+    // The fall-through is unchanged otherwise: the request was not served, and
+    // the failure still feeds the hysteresis.
+    expect(state.consecutiveFail).toBe(1);
+    expect(state.alive).toBe(true);
+  });
+
+  it("a fall-through that measures no wait carries no suffix — a zero would be a guess (#1673)", async () => {
+    const realConsoleLog = console.log;
+    const lines: string[] = [];
+    console.log = ((m: unknown) => {
+      lines.push(String(m));
+    }) as typeof console.log;
+    try {
+      fetchImpl = async () => {
+        throw new Error("ECONNREFUSED");
+      };
+      await forwardToUpstream(mockForwardContext({}), { model: "m", stream: false }, deadState());
+    } finally {
+      console.log = realConsoleLog;
+    }
+    const line = lines.find((l) => l.includes("served LOCALLY"));
+    expect(line).toBeDefined();
+    expect(line).toContain(
+      "forward failed (connect: Error: ECONNREFUSED) → this request served LOCALLY"
+    );
+    expect(line).toMatch(/before AUTONOMOUS\]$/);
+    expect(line).not.toContain("headers after");
+  });
+
+  it("the reason the hysteresis records is unchanged — `forward-http-<code>`, which the episode reader parses (#1673)", async () => {
+    const realConsoleLog = console.log;
+    const lines: string[] = [];
+    console.log = ((m: unknown) => {
+      lines.push(String(m));
+    }) as typeof console.log;
+    const state = deadState();
+    try {
+      fetchImpl = async () =>
+        new Response("upstream boom", {
+          status: 502,
+          headers: { "content-type": "application/json" },
+        });
+      for (let i = 0; i < 2; i++) {
+        await forwardToUpstream(mockForwardContext({}), { model: "m", stream: false }, state);
+      }
+    } finally {
+      console.log = realConsoleLog;
+    }
+    // The reason is the hinge of `scripts/relay-episodes.py`
+    // (`trigger.startswith("forward-http-")`): the wait belongs on the
+    // fall-through line, never inside this reason.
+    const down = lines.find((l) => l.includes("DOWN after"));
+    expect(down).toBeDefined();
+    expect(down).toContain("DOWN after 2 failure(s) (forward-http-502) → AUTONOMOUS");
+    expect(state.alive).toBe(false);
+  });
+
+  it("the wait is the LAST attempt's — a connect retry's pause is not part of it (#1673)", async () => {
+    const realConsoleLog = console.log;
+    const lines: string[] = [];
+    console.log = ((m: unknown) => {
+      lines.push(String(m));
+    }) as typeof console.log;
+    const HOLD_MS = 60;
+    let calls = 0;
+    let secondAttemptMs = 0;
+    try {
+      fetchImpl = async () => {
+        calls++;
+        if (calls === 1) throw new Error("ECONNREFUSED"); // then a 250 ms pause
+        const attemptStartedAt = performance.now();
+        await new Promise((r) => setTimeout(r, HOLD_MS));
+        secondAttemptMs = performance.now() - attemptStartedAt;
+        return new Response("upstream boom", {
+          status: 502,
+          headers: { "content-type": "application/json" },
+        });
+      };
+      await forwardToUpstream(mockForwardContext({}), { model: "m", stream: false }, deadState());
+    } finally {
+      console.log = realConsoleLog;
+    }
+    expect(calls).toBe(2);
+    const line = lines.find((l) => l.includes("hub HTTP 502") && l.includes("served LOCALLY"));
+    expect(line).toBeDefined();
+    const wait = / — headers after (\d+)ms$/.exec(line!);
+    expect(wait).not.toBeNull();
+    // The second attempt's own wait: no shorter than its hold, and no longer
+    // than that hold plus scheduling slack. A whole-forward reading would
+    // carry the retry's 250 ms pause on top of it.
+    expect(Number(wait![1])).toBeGreaterThanOrEqual(HOLD_MS - 10);
+    expect(Number(wait![1])).toBeLessThanOrEqual(Math.ceil(secondAttemptMs) + 100);
   });
 
   // ── #299 A: provider overload relayed by a live hub ────────────────────────
@@ -1422,6 +1568,486 @@ describe("#320 CLAUDISH_RELAY_HEADER_TIMEOUT_MS — configurable, empty-safe, bo
     expect(out).toContain("message_stop"); // finalized with the original death, not hung
     expect(dt).toBeLessThan(800); // the ONE deadline bounded the whole turn's header legs
   }, 20_000);
+});
+
+describe("CLAUDISH_RELAY_HEARTBEAT_TIMEOUT_MS — WAN-tunable liveness bound", () => {
+  // Why this exists (measured 2026-10-27, po-2027): the 4s default is a LAN
+  // calibration. On a WAN edge whose headers measured 3 897 ms / 18 118 ms,
+  // consecutive 4s timeouts flipped the node AUTONOMOUS every ~5-8 min for
+  // 2h36 and served 102 responses locally, off-hub. The deep probe — a much
+  // larger budget — answered every single time, so the edge was never down:
+  // the bound was.
+  const KEY = "CLAUDISH_RELAY_HEARTBEAT_TIMEOUT_MS";
+  let saved: string | undefined;
+
+  beforeEach(() => {
+    saved = process.env[KEY];
+    // The ceiling follows the resolved cadence (#1673): this block measures the
+    // timeout knob at the DEFAULT cadence, so the startup memo is cleared.
+    resetHeartbeatIntervalMsForTests();
+  });
+
+  afterEach(() => {
+    if (saved === undefined) delete process.env[KEY];
+    else process.env[KEY] = saved;
+    resetHeartbeatIntervalMsForTests();
+  });
+
+  it("unset yields the 4s LAN default", () => {
+    delete process.env[KEY];
+    expect(resolveHeartbeatTimeoutMs()).toBe(4_000);
+  });
+
+  it('"" yields the default — the Number("") === 0 trap (#310 review)', () => {
+    // Compose injects every listed name as ""; Number("") === 0 would make every
+    // unconfigured container's heartbeat time out instantly, flipping it
+    // AUTONOMOUS on the first tick.
+    //
+    // NOT a mutation pin, and the reviewer measured it (ai-01, 2026-10-27):
+    // dropping `raw.trim() === ""` leaves these tests GREEN, because 0 is
+    // already caught downstream by `n < MIN` (2000). The empty guard is a
+    // second belt over a case the range clamp covers — useful, not load-bearing.
+    // The load-bearing guard is the range clamp pinned below.
+    process.env[KEY] = "";
+    expect(resolveHeartbeatTimeoutMs()).toBe(4_000);
+  });
+
+  it("garbage yields the default, never NaN", () => {
+    process.env[KEY] = "9s"; // plausible hand-edit typo
+    expect(resolveHeartbeatTimeoutMs()).toBe(4_000);
+  });
+
+  it("the MAX stays below the 10s tick interval — a longer budget would stack ticks, not measure them", () => {
+    expect(MAX_RELAY_HEARTBEAT_TIMEOUT_MS).toBe(9_000); // cadence − 1 s, as the docs say
+    expect(MAX_RELAY_HEARTBEAT_TIMEOUT_MS).toBeLessThan(10_000);
+    process.env[KEY] = "9001";
+    expect(resolveHeartbeatTimeoutMs()).toBe(4_000);
+  });
+
+  it("below MIN yields the default — a tighter bound re-creates the false-positive class", () => {
+    process.env[KEY] = "1999";
+    expect(resolveHeartbeatTimeoutMs()).toBe(4_000);
+  });
+
+  it("a WAN-sized value in range is honored, floored, boundaries inclusive", () => {
+    // The boundaries are pinned as LITERALS: 2000..9000 is the range the compose
+    // comment, `.env.sidecar.example` and the docs state. Comparing the resolver
+    // to its own exported constants lets both drift together (a bench mutant
+    // moved MIN to 2001 and this file stayed green).
+    expect(MIN_RELAY_HEARTBEAT_TIMEOUT_MS).toBe(2_000);
+    process.env[KEY] = "9000";
+    expect(resolveHeartbeatTimeoutMs()).toBe(9_000);
+    process.env[KEY] = "6000.9";
+    expect(resolveHeartbeatTimeoutMs()).toBe(6_000);
+    process.env[KEY] = "2000";
+    expect(resolveHeartbeatTimeoutMs()).toBe(2_000);
+  });
+
+  it("the heartbeat arms the RESOLVED budget — the knob reaches the fetch, on every tick (#711)", async () => {
+    // The resolver pins above alone let this through: on THIS base the knob
+    // was promised by `.env.sidecar.example` while the heartbeat still armed
+    // the 4 s constant, so a seat that set it changed nothing. A stub that
+    // replaces what the real function replaces is the only honest one here:
+    // the budget is readable on the argument `AbortSignal.timeout` receives.
+    const armed: number[] = [];
+    const signalCtor = AbortSignal as unknown as { timeout: (ms: number) => AbortSignal };
+    const realTimeout = signalCtor.timeout;
+    signalCtor.timeout = (ms) => {
+      armed.push(ms);
+      return realTimeout.call(AbortSignal, 1_000_000);
+    };
+    try {
+      fetchImpl = async (url) =>
+        String(url).endsWith("/health")
+          ? new Response(JSON.stringify({ status: "ok", instanceId: "hub-abc" }), {
+              headers: { "content-type": "application/json" },
+            })
+          : sseResponse("");
+      process.env[KEY] = "9000";
+      expect(await heartbeat(createRelayState({ upstream: "http://hub:3000" }))).toBe(true);
+      // Read again on the next tick: the operator turns it mid-incident.
+      process.env[KEY] = "6000";
+      expect(await heartbeat(createRelayState({ upstream: "http://hub:3000" }))).toBe(true);
+      delete process.env[KEY];
+      expect(await heartbeat(createRelayState({ upstream: "http://hub:3000" }))).toBe(true);
+    } finally {
+      signalCtor.timeout = realTimeout;
+    }
+    expect(armed).toEqual([9_000, 6_000, 4_000]);
+  });
+});
+
+describe("CLAUDISH_RELAY_HEARTBEAT_INTERVAL_MS — the prober's cadence (#1673)", () => {
+  // Why this exists (measured 2026-12-12, po-2027, issue #1673): the hub's
+  // published port holds a NEW connection's answer for 2.4-7.4 s — up to 23.8 s
+  // through the models.myia.io gate — while an ESTABLISHED connection answers
+  // in ~112 ms. The seat's 9 s heartbeat budget sits inside that distribution:
+  // six AUTONOMOUS episodes in 4h20, every one of them a heartbeat timeout. The
+  // edge was never down — the bound was. The cadence carries the bound: the
+  // timeout's ceiling is DERIVED from it (interval − 1 s).
+  const KEY = "CLAUDISH_RELAY_HEARTBEAT_INTERVAL_MS";
+  const TIMEOUT_KEY = "CLAUDISH_RELAY_HEARTBEAT_TIMEOUT_MS";
+  let saved: string | undefined;
+  let savedTimeout: string | undefined;
+
+  beforeEach(() => {
+    saved = process.env[KEY];
+    savedTimeout = process.env[TIMEOUT_KEY];
+    resetHeartbeatIntervalMsForTests();
+  });
+
+  afterEach(() => {
+    if (saved === undefined) delete process.env[KEY];
+    else process.env[KEY] = saved;
+    if (savedTimeout === undefined) delete process.env[TIMEOUT_KEY];
+    else process.env[TIMEOUT_KEY] = savedTimeout;
+    resetHeartbeatIntervalMsForTests();
+  });
+
+  it("absent yields the 10s cadence — the current behaviour, unchanged", () => {
+    delete process.env[KEY];
+    expect(resolveHeartbeatIntervalMs()).toBe(10_000);
+    expect(getHeartbeatIntervalMs()).toBe(10_000);
+  });
+
+  it('"" yields the default — the Number("") === 0 trap (#310 review)', () => {
+    process.env[KEY] = "";
+    expect(resolveHeartbeatIntervalMs()).toBe(10_000);
+  });
+
+  it("garbage and out-of-range values yield the default, never NaN", () => {
+    process.env[KEY] = "25s"; // plausible hand-edit typo
+    expect(resolveHeartbeatIntervalMs()).toBe(10_000);
+    process.env[KEY] = "4999";
+    expect(resolveHeartbeatIntervalMs()).toBe(10_000);
+    process.env[KEY] = "60001";
+    expect(resolveHeartbeatIntervalMs()).toBe(10_000);
+  });
+
+  it("a value in range is honored, floored, boundaries inclusive", () => {
+    // LITERALS, as in the timeout block: 5000..60000 is the range the docs state.
+    expect(MIN_RELAY_HEARTBEAT_INTERVAL_MS).toBe(5_000);
+    expect(MAX_RELAY_HEARTBEAT_INTERVAL_MS).toBe(60_000);
+    process.env[KEY] = "25000";
+    expect(resolveHeartbeatIntervalMs()).toBe(25_000);
+    process.env[KEY] = "25000.9";
+    expect(resolveHeartbeatIntervalMs()).toBe(25_000); // a setInterval takes an integer
+    process.env[KEY] = "5000";
+    expect(resolveHeartbeatIntervalMs()).toBe(5_000);
+    process.env[KEY] = "60000";
+    expect(resolveHeartbeatIntervalMs()).toBe(60_000);
+  });
+
+  it("the timeout's ceiling follows the cadence — interval − 1 s, so a longer cadence can carry a longer budget", () => {
+    delete process.env[KEY];
+    resetHeartbeatIntervalMsForTests();
+    expect(resolveMaxHeartbeatTimeoutMs()).toBe(9_000);
+    process.env[KEY] = "25000";
+    resetHeartbeatIntervalMsForTests();
+    expect(resolveMaxHeartbeatTimeoutMs()).toBe(24_000);
+    process.env[TIMEOUT_KEY] = "24000";
+    expect(resolveHeartbeatTimeoutMs()).toBe(24_000);
+    process.env[TIMEOUT_KEY] = "24001"; // one ms above the ceiling
+    expect(resolveHeartbeatTimeoutMs()).toBe(4_000);
+  });
+
+  it("the cadence is read ONCE at startup — a mid-process change does not move it", () => {
+    process.env[KEY] = "25000";
+    expect(getHeartbeatIntervalMs()).toBe(25_000);
+    process.env[KEY] = "30000";
+    expect(getHeartbeatIntervalMs()).toBe(25_000); // still the startup value
+  });
+});
+
+describe("#1681 — the resolved cadence reaches the prober (the wiring, not the resolvers)", () => {
+  // Why this exists (myia-ai-01, mutation bench on #1678's head 75545a77): the
+  // pins above cover the RESOLVERS. None called `startUpstreamProber`, the one
+  // place the resolved cadence is applied, so three mutants of relay.ts survived
+  // a green relay.test.ts: the tick AND the boot line back on the 10 s constant
+  // (W1a), the boot line announcing the resolved cadence while the tick kept
+  // 10 s (W1b), and the boot line without `heartbeat_interval=` (W7). W1b is the
+  // one to care about: that boot line is the fleet's only evidence, after a
+  // recreate, that the cadence landed (#310: the env is fixed at create time).
+  const KEY = "CLAUDISH_RELAY_HEARTBEAT_INTERVAL_MS";
+  let saved: string | undefined;
+
+  beforeEach(() => {
+    saved = process.env[KEY];
+  });
+
+  afterEach(() => {
+    if (saved === undefined) delete process.env[KEY];
+    else process.env[KEY] = saved;
+    resetHeartbeatIntervalMsForTests();
+  });
+
+  /**
+   * `startUpstreamProber` with the timer and the console held: the delay it
+   * asked the timer for, what it printed, and which requests its boot-time tick
+   * sent. The hub is a healthy stub, so the boot tick ends on the nominal path.
+   * Everything the call does happens before it returns, so the globals are
+   * put back in the same synchronous turn — nothing is held across an await,
+   * where a leftover of another test could meet the stand-ins (#1076).
+   */
+  function boot(env: string | undefined): { delays: number[]; lines: string[]; urls: string[] } {
+    if (env === undefined) delete process.env[KEY];
+    else process.env[KEY] = env;
+    resetHeartbeatIntervalMsForTests();
+    fetchImpl = async (url) =>
+      String(url).endsWith("/health")
+        ? new Response(
+            JSON.stringify({ status: "ok", instanceId: "11111111-1111-4111-8111-111111111111" }),
+            {
+              headers: { "content-type": "application/json" },
+            }
+          )
+        : sseResponse("event: message_stop\ndata: {}\n\n");
+    const delays: number[] = [];
+    const lines: string[] = [];
+    const realConsoleLog = console.log;
+    const timers = globalThis as unknown as {
+      setInterval: typeof setInterval;
+      clearInterval: typeof clearInterval;
+    };
+    const realSetInterval = timers.setInterval;
+    const realClearInterval = timers.clearInterval;
+    const held: (fn: () => void, ms: number) => number = (_fn, ms) => {
+      delays.push(ms);
+      return 0;
+    };
+    console.log = ((m: unknown) => {
+      lines.push(String(m));
+    }) as typeof console.log;
+    timers.setInterval = held as unknown as typeof setInterval;
+    timers.clearInterval = (() => {}) as unknown as typeof clearInterval;
+    try {
+      const stop = startUpstreamProber(createRelayState({ upstream: "http://hub:3000" }));
+      // Both happen inside the call: the schedule, and the boot tick's one request.
+      const urls = fetchCalls.map((c) => c.url);
+      stop();
+      return { delays, lines, urls };
+    } finally {
+      timers.setInterval = realSetInterval;
+      timers.clearInterval = realClearInterval;
+      console.log = realConsoleLog;
+    }
+  }
+
+  function bootLines(lines: string[]): string[] {
+    return lines.filter((l) => l.includes("[Relay] sidecar mode:"));
+  }
+
+  it("at 25 s: the tick is scheduled at the resolved cadence, the boot line names it, and the boot tick fires at once", () => {
+    const { delays, lines, urls } = boot("25000");
+    expect(delays).toEqual([25_000]);
+    expect(bootLines(lines)).toHaveLength(1);
+    expect(bootLines(lines)[0]).toContain("heartbeat_interval=25000ms");
+    expect(urls).toEqual(["http://hub:3000/health"]);
+  });
+
+  it("absent: 10 s on the tick and in the boot line — the current behaviour", () => {
+    const { delays, lines } = boot(undefined);
+    expect(delays).toEqual([10_000]);
+    expect(bootLines(lines)).toHaveLength(1);
+    expect(bootLines(lines)[0]).toContain("heartbeat_interval=10000ms");
+  });
+});
+
+describe("the cadence's price — measured through the real prober tick (#1673)", () => {
+  // The two latencies the #1673 price sentence states, MEASURED rather than
+  // asserted by hand: the real `proberTick` is driven with a virtual clock
+  // (`Date.now` is the only time source the hysteresis reads — relay.ts
+  // `lastFlipAt` and the cooldown check) and a stubbed hub that either
+  // refuses the connection, answers nothing (the heartbeat's budget expires)
+  // or answers.
+  //
+  // Why a test and not a sentence: the price is what an operator decides
+  // against, and neither half of it is obvious. The flip is 1-2 failing
+  // cadences plus the failing heartbeat's own budget; the return is NOT its
+  // mirror — the 60 s cooldown dominates it and only a TICK can notice it
+  // has expired. A seat that raises the cadence to carry a bigger budget
+  // pays both.
+  const INTERVAL_KEY = "CLAUDISH_RELAY_HEARTBEAT_INTERVAL_MS";
+  const TIMEOUT_KEY = "CLAUDISH_RELAY_HEARTBEAT_TIMEOUT_MS";
+  let savedInterval: string | undefined;
+  let savedTimeout: string | undefined;
+  let realNow: () => number;
+  let fakeNow = 0;
+
+  beforeEach(() => {
+    savedInterval = process.env[INTERVAL_KEY];
+    savedTimeout = process.env[TIMEOUT_KEY];
+    realNow = Date.now;
+    fakeNow = 0;
+    (Date as unknown as { now: () => number }).now = () => fakeNow;
+  });
+
+  afterEach(() => {
+    (Date as unknown as { now: () => number }).now = realNow;
+    if (savedInterval === undefined) delete process.env[INTERVAL_KEY];
+    else process.env[INTERVAL_KEY] = savedInterval;
+    if (savedTimeout === undefined) delete process.env[TIMEOUT_KEY];
+    else process.env[TIMEOUT_KEY] = savedTimeout;
+    resetHeartbeatIntervalMsForTests();
+  });
+
+  /**
+   * One run: the hub dies 1 ms after a tick, then comes back
+   * `returnAfterFlipMs` after the flip. Returns the two latencies, measured
+   * from the hub's death and from the hub's return.
+   */
+  async function price(opts: {
+    intervalMs: number;
+    timeoutMs: number;
+    mute: boolean;
+    returnAfterFlipMs: number;
+  }): Promise<{ flipMs: number; returnMs: number }> {
+    process.env[INTERVAL_KEY] = String(opts.intervalMs);
+    process.env[TIMEOUT_KEY] = String(opts.timeoutMs);
+    resetHeartbeatIntervalMsForTests();
+    const budget = resolveHeartbeatTimeoutMs();
+    expect(budget).toBe(opts.timeoutMs); // the ceiling must allow it
+    let hubAlive = true;
+    fetchImpl = async (url: any) => {
+      if (String(url).endsWith("/health")) {
+        if (hubAlive) {
+          return new Response(
+            JSON.stringify({ status: "ok", instanceId: "11111111-1111-4111-8111-111111111111" }),
+            { headers: { "content-type": "application/json" } }
+          );
+        }
+        if (opts.mute) {
+          // The hub answers nothing: the heartbeat's own budget expires. In
+          // virtual time the budget is spent before the throw.
+          fakeNow += budget;
+          throw new Error("simulated mute (headers never came)");
+        }
+        throw new Error("simulated connection refused");
+      }
+      // The deep probe's POST → message_stop = liveness.
+      return sseResponse(RECOVERED_SSE);
+    };
+    const state = createRelayState({ upstream: "http://hub:3000" });
+    await proberTick(state); // tick 0: the hub is alive, the seat is NOMINAL
+    fakeNow += 1; // the hub dies 1 ms after that tick
+    hubAlive = false;
+
+    let flippedAt = -1;
+    let k = 1;
+    for (; k <= 100; k++) {
+      fakeNow = k * opts.intervalMs;
+      await proberTick(state);
+      if (!state.alive) {
+        flippedAt = fakeNow;
+        break;
+      }
+    }
+    expect(flippedAt).toBeGreaterThan(0);
+    const flipMs = flippedAt - 1; // from the hub's death
+
+    const returnedAt = flippedAt + opts.returnAfterFlipMs;
+    hubAlive = true;
+    let returned = -1;
+    for (let j = k + 1; j <= 200; j++) {
+      fakeNow = j * opts.intervalMs;
+      if (fakeNow < returnedAt) continue; // the hub is not back yet
+      await proberTick(state);
+      if (state.alive) {
+        returned = fakeNow;
+        break;
+      }
+    }
+    expect(returned).toBeGreaterThan(0);
+    return { flipMs, returnMs: returned - returnedAt };
+  }
+
+  it("the flip costs 1-2 failing cadences plus the failing heartbeat's budget", async () => {
+    const refused = await price({
+      intervalMs: 10_000,
+      timeoutMs: 4_000,
+      mute: false,
+      returnAfterFlipMs: 61_000,
+    });
+    expect(refused.flipMs).toBeGreaterThanOrEqual(10_000);
+    expect(refused.flipMs).toBeLessThanOrEqual(20_000);
+    const mute = await price({
+      intervalMs: 10_000,
+      timeoutMs: 4_000,
+      mute: true,
+      returnAfterFlipMs: 61_000,
+    });
+    expect(mute.flipMs).toBeGreaterThanOrEqual(14_000);
+    expect(mute.flipMs).toBeLessThanOrEqual(24_000);
+  });
+
+  it("at 25 s with a 24 s budget the flip costs 25-50 s, or 49-74 s when the hub answers nothing", async () => {
+    const refused = await price({
+      intervalMs: 25_000,
+      timeoutMs: 24_000,
+      mute: false,
+      returnAfterFlipMs: 61_000,
+    });
+    expect(refused.flipMs).toBeGreaterThanOrEqual(25_000);
+    expect(refused.flipMs).toBeLessThanOrEqual(50_000);
+    const mute = await price({
+      intervalMs: 25_000,
+      timeoutMs: 24_000,
+      mute: true,
+      returnAfterFlipMs: 61_000,
+    });
+    expect(mute.flipMs).toBeGreaterThanOrEqual(49_000);
+    expect(mute.flipMs).toBeLessThanOrEqual(74_000);
+  });
+
+  it("the return is NOT the mirror of the flip: the 60 s cooldown dominates it", async () => {
+    // The hub is back the instant the seat flipped: the recovery waits for the
+    // cooldown, and only a TICK can notice it has expired — 60 s at the 10 s
+    // cadence, 75-76 s at 25 s.
+    const refused10 = await price({
+      intervalMs: 10_000,
+      timeoutMs: 4_000,
+      mute: false,
+      returnAfterFlipMs: 1,
+    });
+    expect(refused10.returnMs).toBeGreaterThanOrEqual(59_000);
+    expect(refused10.returnMs).toBeLessThanOrEqual(61_000);
+    // A mute heartbeat's budget delayed the FLIP itself, off the tick grid.
+    const mute10 = await price({
+      intervalMs: 10_000,
+      timeoutMs: 4_000,
+      mute: true,
+      returnAfterFlipMs: 1,
+    });
+    expect(mute10.returnMs).toBeGreaterThanOrEqual(65_000);
+    expect(mute10.returnMs).toBeLessThanOrEqual(67_000);
+    const refused25 = await price({
+      intervalMs: 25_000,
+      timeoutMs: 24_000,
+      mute: false,
+      returnAfterFlipMs: 1,
+    });
+    expect(refused25.returnMs).toBeGreaterThanOrEqual(74_000);
+    expect(refused25.returnMs).toBeLessThanOrEqual(76_000);
+  });
+
+  it("a hub back AFTER the cooldown returns in 3 OK ticks — 20-30 s at 10 s, 50-75 s at 25 s", async () => {
+    const at10 = await price({
+      intervalMs: 10_000,
+      timeoutMs: 4_000,
+      mute: false,
+      returnAfterFlipMs: 61_000,
+    });
+    expect(at10.returnMs).toBeGreaterThanOrEqual(20_000);
+    expect(at10.returnMs).toBeLessThanOrEqual(31_000);
+    const at25 = await price({
+      intervalMs: 25_000,
+      timeoutMs: 24_000,
+      mute: false,
+      returnAfterFlipMs: 61_000,
+    });
+    expect(at25.returnMs).toBeGreaterThanOrEqual(50_000);
+    expect(at25.returnMs).toBeLessThanOrEqual(76_000);
+  });
 });
 
 describe("forwardToUpstream — streaming (never-hang delegation)", () => {

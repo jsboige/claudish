@@ -163,9 +163,25 @@ services:
       #   CLAUDISH_RELAY_COMPRESS — 1 on a WAN upstream only
       #   CLAUDISH_RELAY_HEADER_TIMEOUT_MS — relay header budget (#320); empty = the
       #     360s hub-contract default, NEVER 0 (Number("") trap, #310 review)
+      #   CLAUDISH_RELAY_HEARTBEAT_TIMEOUT_MS — /health liveness budget; empty = the
+      #     4s LAN default. Raise it on a WAN upstream (measured 2026-10-27: a 4s
+      #     bound flapped po-2027 every ~5-8 min against an edge answering in
+      #     1-18s and served 102 responses off-hub). Range 2s to (cadence - 1s):
+      #     the max must stay under the tick, or ticks stack. A recreate is
+      #     needed (#310): the env is fixed at create.
+      #   CLAUDISH_RELAY_HEARTBEAT_INTERVAL_MS — the prober's cadence (#1673); empty
+      #     = the 10s tick. The timeout's ceiling is DERIVED from it (interval
+      #     - 1s), so a slow edge that needs more than 9s sets BOTH: 25000 here,
+      #     24000 above. Range 5s-60s. Read once at startup — a recreate applies
+      #     it. Price (measured on this base, relay.test.ts): the flip takes 1-2
+      #     cadences plus the budget (10-24s at 10s/4s, 49-74s at 25s/24s), and
+      #     the return is NOT its mirror — it waits the 60s cooldown (60-66s at
+      #     10s, 75-76s at 25s) when the hub is back right after the flip.
       - CLAUDISH_RELAY_UPSTREAM=${CLAUDISH_RELAY_UPSTREAM:-}
       - CLAUDISH_RELAY_COMPRESS=${CLAUDISH_RELAY_COMPRESS:-}
       - CLAUDISH_RELAY_HEADER_TIMEOUT_MS=${CLAUDISH_RELAY_HEADER_TIMEOUT_MS:-}
+      - CLAUDISH_RELAY_HEARTBEAT_TIMEOUT_MS=${CLAUDISH_RELAY_HEARTBEAT_TIMEOUT_MS:-}
+      - CLAUDISH_RELAY_HEARTBEAT_INTERVAL_MS=${CLAUDISH_RELAY_HEARTBEAT_INTERVAL_MS:-}
       # Canonical fleet id (e.g. myia-po-2024), written into the sidecar .env by
       # `install-sidecar.ps1 -Machine`. Attached to THIS process's own liveness
       # probe (relay deepProbe) so hub attribution files it as the machine's
