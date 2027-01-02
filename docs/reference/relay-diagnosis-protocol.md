@@ -111,6 +111,20 @@ Get-CimInstance Win32_Process -Filter "Name='wsl.exe'" | ? CommandLine -match 'v
 
 **Apply.** Count only lines that **end** with `→ AUTONOMOUS`; read `[Relay] forward failed …` as served-locally, not a flip; never call a one-request episode a brief outage — it is the weakest signal there is. Before publishing a series, ask the owner of the observed system for its deploy and restart windows; "I flipped N times" is measured, "the hub went down N times" is not, until each episode meets one of those windows.
 
+### A cut is counted in the usage ledger — the container log dies with the container
+
+**Why.** On 2027-01-01 12:05:53Z a drained recreate on po-2027 **removed the old container and its log with it**. The `forward failed (hub HTTP 5xx)` lines of the 9th reading (29/12 17:15Z → 31/12 11:50Z) and the reason string of every cut after that now exist nowhere else: the log is a property of the container's life, and a recreate ends that life. The **usage ledger** is the durable instrument (`docs/reference/usage-ledger.md`): on a relay seat `relay: "local"` marks a forward that **fell through** to the local plane, `relay: "autonomous"` a request the seat served because the hub was unreachable. The ledger reproduced the 9th reading's 39 five-xx rows **one for one** — same `req_n`, same millisecond — and added **26 cuts the 5xx grep never counted** (a fall-through that was not a 5xx: connect failure, header timeout, client gone).
+
+**Apply.** Count cuts in the ledger, not in the log, and say which plane you count. A NOMINAL forward writes **no** local line (the hub logs it on its side), so on a NOMINAL seat the ledger holds exactly the seat's local serves. One line per request **plus one per non-final attempt** (`final: false`): count distinct `(instance, req_n)` for requests, not lines — the command below does. `local` also covers a **loop-back** serve (#2052), which is not a cut: say so before publishing a count from a seat whose upstream leads back to itself.
+
+```bash
+# cuts per UTC day on a relay seat. The ledger directory is CLAUDISH_USAGE_LEDGER_DIR,
+# else ${CLAUDISH_CAPTURE_DIR}/usage-ledger/ — else the ledger is OFF: no line, no reading.
+python -c "import json,glob,collections;R=[json.loads(l) for f in sorted(glob.glob(r'<ledger-dir>/usage-*.ndjson')) for l in open(f,encoding='utf-8') if l.strip()];print(sorted(collections.Counter({(r.get('instance'),r.get('req_n')):(r.get('ts_req') or r['ts'])[:10] for r in R if r.get('relay')=='local'}.values()).items()))"
+```
+
+**A missing line is not a missing cut.** The ledger is silent when `CLAUDISH_USAGE_LEDGER=0`, when the capture dir is empty (a sidecar's compose default) or before its first line; read `/health`'s `usageLedger.enabled` before reading a zero as a zero.
+
 ### An unexplained restart on a shared host — read the same-seat guard's journal BEFORE naming the actor
 
 **Why.** On 2026-11-19 the po-2023 relay restarted six times; local instruments (docker events rotated, watchdog log, drain-tick files, scheduled-task census) attributed only two. Four stayed "unknown actor" for two cycles — until the **vllm lane's cycle journal on the same seat** (`<vllm lane memory>/cycles-journal.md`) closed the census to the second. Each timestamp below names its event and its source: the relay container's deaths come from its own docker log, the guard's gestures from the guard's journal. F3: guard's Docker Desktop restart (mandate 18:39:22Z on engine mute, the 24/10 mandate), relay container dead 18:39:53Z. F4: guard's Docker Desktop restart 00:03:59Z, containers back 00:04:07Z — the relay's own restart 00:04:08Z, to the second. The two morning SIGTERMs sat inside their F1 engine-suffocation window (10:53→14:17Z, starting before the guard's first DEGRADED line at 10:58:14Z). A guard that restarts **Docker Desktop** takes every container on the host with it — a death with no SIGTERM line and a calm host is not a mystery class, it is a candidate neighbor's gesture.
@@ -134,6 +148,7 @@ Get-CimInstance Win32_Process -Filter "Name='wsl.exe'" | ? CommandLine -match 'v
 | A relayed request emits one `[ttft]` per forwarded stream (and, since #1566 g2, one `[ttft] relay … sync` per served buffered forward) and nothing else — that is the only local sight of forwarded volume (~100× undercount if you count `[Request]`), and `model=` there is the client's id; a line ending in ` sync` whose label is a parser (#1566) is a local serving, not forwarding | `docs/reference/traffic-analysis.md` §Traffic Analysis & Anthropic Policy |
 | An "ignored" header is not a stripped header — a transparent passthrough still sends it upstream (#282/#289); check the names at the exit with a fetch stub, never the logic that ignores them | `docs/reference/relay-internals.md` §Relay / Sidecar Mode — cluster key · `CLAUDE.md` §Relay / Sidecar Mode |
 | A role with no armed step does not degrade, it closes; arm the sidecars too | `docs/reference/budget-failover.md` §Failover targets on sidecars; armed state by value · `CLAUDE.md` §Budget Failover |
+| A cut is counted in the usage ledger (`relay: "local"`), never in the container log — a recreate destroys the log and the reason string with it | `docs/reference/usage-ledger.md` §7 Location · §8 The `relay` plane · §9 What writes NO line |
 
 ## Provenance
 
@@ -151,3 +166,4 @@ Get-CimInstance Win32_Process -Filter "Name='wsl.exe'" | ? CommandLine -match 'v
 | A configured route is not an exercised route | `vllm-route-configured-but-unexercised` | 2026-09-08 |
 | Two independent flap layers, and the relay's layer moves traffic onto a node that pays | `two-independent-flap-layers` | 2026-09-11 |
 | A capture trail records your decision and is a lower bound | `capture-trail-records-my-decision` | 2026-08-22 |
+| A cut is counted in the usage ledger | none — measured on po-2027, #1673 | 2027-01-02 |
