@@ -243,6 +243,16 @@ export function createAnthropicPassthroughStream(
    * #286 doctrine: what was forwarded is client-visible whatever it is).
    */
   let forwardedNonPingData = false;
+  /**
+   * #2183 (ported from `main`) — a `data:` line went out and its blank
+   * separator has not followed yet. In SSE the blank line is what ends an
+   * event: whatever the proxy writes of its own before it (the keepalive,
+   * `[DONE]`, the synthetic tail) is read as MORE LINES of the upstream's
+   * event, and the client joins two JSON documents into one it cannot parse.
+   * The labeled refusal relayed verbatim — the very thing #1578 B is about —
+   * is the case in service.
+   */
+  let frameOpen = false;
   /** Policy-refusal transparent retries spent (#65) — independent of the #170 counter. */
   let policyRetryAttempts = 0;
 
@@ -290,9 +300,24 @@ export function createAnthropicPassthroughStream(
     }
   };
 
+  /**
+   * #2183 (ported) — close the upstream's OPEN frame before the proxy writes
+   * of its own. A no-op when the upstream closed its own frame: the separator
+   * is never doubled.
+   */
+  const closeOpenFrame = (controller: any): void => {
+    if (frameOpen && !isClosed) {
+      frameOpen = false;
+      controller.enqueue(encoder.encode("\n"));
+    }
+  };
+
   /** Emit a held `event:` line. Call immediately before emitting its data line. */
   const flushPendingEvent = (controller: any): void => {
     if (pendingEventLine !== null && !isClosed) {
+      // The held header starts an event: it must not land INSIDE the upstream's
+      // open one (#2183).
+      closeOpenFrame(controller);
       controller.enqueue(encoder.encode(`${pendingEventLine}\n`));
     }
     pendingEventLine = null;
@@ -306,6 +331,10 @@ export function createAnthropicPassthroughStream(
   const emitDoneTail = (controller: { enqueue(chunk: Uint8Array): void }): void => {
     if (!isClosed && !sawDone) {
       sawDone = true;
+      // #2183 (ported) — the tail is an event of its own: the upstream's open
+      // frame is closed first, or the client reads the refusal and `[DONE]` as
+      // one JSON document.
+      closeOpenFrame(controller as any);
       controller.enqueue(encoder.encode("data: [DONE]\n\n"));
     }
   };
@@ -345,6 +374,8 @@ export function createAnthropicPassthroughStream(
     pendingEventLine = frame.eventLine;
     flushPendingEvent(controller);
     controller.enqueue(encoder.encode(`${frame.dataLine}\n`));
+    // #2183 (ported) — the frame is open until its blank separator follows.
+    frameOpen = true;
     forwardedAnyData = true;
     // #1098 — only `ping` is forwarded-but-not-content. An absent type (an
     // unparseable pass-through, a synthetic line) stays "content" — the
@@ -380,6 +411,9 @@ export function createAnthropicPassthroughStream(
     contentWasForwarded?: boolean
   ): void => {
     if (isClosed) return;
+    // #2183 (ported) — the synthetic tail is a set of events of its own: the
+    // upstream's open frame is closed first, on BOTH wires.
+    closeOpenFrame(controller);
     // #1578 B — no Anthropic frame on the OpenAI wire: the stream ends with
     // `data: [DONE]`, nothing else. This is the one finalizer every terminal
     // path of this parser goes through (in-stream error, read error, clean
@@ -489,6 +523,9 @@ export function createAnthropicPassthroughStream(
           }) as typeof controller.enqueue;
           const sendPing = () => {
             if (!isClosed) {
+              // #2183 (ported) — the keepalive is an event of its own: the
+              // upstream's open frame is closed first.
+              closeOpenFrame(controller);
               // #1578 B — an OpenAI client must never receive an Anthropic frame;
               // a bare SSE comment is the legal, client-invisible keepalive there.
               controller.enqueue(
@@ -914,6 +951,9 @@ export function createAnthropicPassthroughStream(
                     if (!isClosed) {
                       flushPendingEvent(controller);
                       controller.enqueue(encoder.encode(`${line}\n`));
+                      // #2183 (ported) — a data line written outside the
+                      // chokepoint opens a frame too.
+                      frameOpen = true;
                     }
                   }
                 } else {
@@ -995,6 +1035,9 @@ export function createAnthropicPassthroughStream(
                       // Unparseable data line — pass through
                       if (!isClosed) {
                         controller.enqueue(encoder.encode(`${line}\n`));
+                        // #2183 (ported) — a data line written outside the
+                        // chokepoint opens a frame too.
+                        frameOpen = true;
                       }
                     }
                   } else {
@@ -1027,6 +1070,10 @@ export function createAnthropicPassthroughStream(
                     } else if (line.trim() === "" && suppressedFrame) {
                       suppressedFrame = false; // swallow the dropped frame's separator
                     } else if (!isClosed) {
+                      // #2183 (ported) — the upstream's own blank separator ends
+                      // the event it opened; the proxy's own writes then start
+                      // a new one.
+                      if (line.trim() === "") frameOpen = false;
                       controller.enqueue(encoder.encode(`${line}\n`));
                     }
                   }
