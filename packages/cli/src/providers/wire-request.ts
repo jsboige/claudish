@@ -19,7 +19,7 @@ import type {
   WireReasoningWarning,
   WireValue,
 } from "./connection-wire.js";
-import type { OperatorThinking } from "./operator-thinking.js";
+import type { OperatorThinking, QwenOperatorThinking } from "./operator-thinking.js";
 
 /** Catalog effort names, lowest to highest. */
 export const WIRE_EFFORT_ORDER = [
@@ -69,8 +69,9 @@ export interface WireChoices {
   acceptServedModelChange?: boolean;
   /**
    * An operator's thinking switch standing in for the request's own ask
-   * (`CLAUDISH_QWEN_THINKING`, #641 D4). Set by the caller from the connection's
-   * vendor, per request; absent everywhere else, and nothing below reads it then.
+   * (`CLAUDISH_QWEN_THINKING`, `CLAUDISH_MINIMAX_THINKING`; #641 D4). Set by the
+   * caller from the connection's vendor, per request; absent everywhere else,
+   * and nothing below reads it then.
    */
   operatorThinking?: OperatorThinking;
 }
@@ -336,8 +337,16 @@ function applyReasoning(
       off = false;
       // The operator's off, on the vendor's own host, goes on to try the
       // vendor's switch (`applyOperatorThinking`). An enable or a least effort
-      // written here would contradict what is tried next.
-      if (choices.operatorThinking?.kind === "off" && choices.operatorThinking.vendorOwn) return;
+      // written here would contradict what is tried next. Not when the catalog
+      // says the model cannot be turned off (`not_applicable`): that is an
+      // answer, not a gap — nothing is tried against it, and the wire writes
+      // its own answer below (MiniMax M3.1-Flash, #585).
+      if (
+        choices.operatorThinking?.kind === "off" &&
+        choices.operatorThinking.vendorOwn &&
+        !cannotBeTurnedOff(reasoning)
+      )
+        return;
     }
   }
 
@@ -392,6 +401,19 @@ function applyReasoning(
 const INCLUDE_THOUGHTS_POINTER = "/generationConfig/thinkingConfig/includeThoughts";
 
 /**
+ * The catalog's answer that the model cannot be turned off on this connection:
+ * `disable` is published as `not_applicable`. A MODEL constraint carried as
+ * data (MiniMax M3.1-Flash, #585), where `main` reads the model's name.
+ */
+function cannotBeTurnedOff(reasoning: KnownWire["reasoning"]): boolean {
+  return (
+    reasoning.status === "supported" &&
+    !Array.isArray(reasoning.disable) &&
+    reasoning.disable.status === "not_applicable"
+  );
+}
+
+/**
  * The catalog effort name a legacy `thinking.budget_tokens` asks for — the only
  * use a budget ladder may still have on a wire; it never picks a wire field.
  */
@@ -407,10 +429,10 @@ export function effortNameForBudgetTokens(
 
 /**
  * An operator's thinking switch on the model's vendor (#641 D4,
- * `CLAUDISH_QWEN_THINKING`): the decision `operatorThinkingFor` built for this
- * request, spelled on the wire. It stands in for the request's own ask, which
- * `applyReasoning` has already read through `choices` (off, or on with no
- * effort beside the number).
+ * `CLAUDISH_QWEN_THINKING`, `CLAUDISH_MINIMAX_THINKING`): the decision
+ * `operatorThinkingFor` built for this request, spelled on the wire. It stands
+ * in for the request's own ask, which `applyReasoning` has already read
+ * through `choices` (off, or on with no effort beside the number).
  *
  * What the wire publishes is written by the wire, as for any request. Only what
  * the catalog leaves unpublished for this model is written HERE, and only on
@@ -423,6 +445,15 @@ export function effortNameForBudgetTokens(
  * native `thinking` object. On a gateway neither spelling is the gateway's, so
  * nothing is tried and the wire's answer stands — said in a note, never silent.
  *
+ * MiniMax's toggle is a published field on both its own APIs, so its `off`
+ * normally never gets here (`applyReasoning` wrote it). M3.1-Flash publishes
+ * no `disable` at all (`not_applicable`: it cannot think less than `adaptive`,
+ * #585) — an answer, not a gap, so nothing is tried there either. What the
+ * catalog leaves unpublished for a MiniMax model is the depth knob:
+ * `output_config.effort`, the Messages API's own field, which M3.1-Flash
+ * reads (`main`'s `MiniMaxModelDialect`); where the catalog publishes a
+ * ladder, the level went through it as any level does.
+ *
  * `borrow` is undefined where nothing may be borrowed.
  */
 function applyOperatorThinking(
@@ -433,7 +464,23 @@ function applyOperatorThinking(
 ): void {
   const op = choices.operatorThinking;
   if (!op) return;
-  const where = `CLAUDISH_QWEN_THINKING=${op.label}${op.why ? ` (${op.why})` : ""}`;
+  // The label carries "(unrecognized)" when the value was one (#2179's reader).
+  const where = `${op.switchName}=${op.label}${op.why ? ` (${op.why})` : ""}`;
+  if (op.kind === "none") {
+    // An unrecognized value was already said, first, by the caller.
+    if (op.unrecognized === null)
+      result.notes.push(`${where}: nothing is written for this request`);
+    return;
+  }
+  if (op.kind === "on") {
+    // The wire's own on switch is the whole spelling (MiniMax `forced`).
+    result.notes.push(
+      result.turnedOn
+        ? `${where}: reasoning on, by the wire's own switch`
+        : `${where}: reasoning on, but this wire publishes no on switch for the model: nothing is written`
+    );
+    return;
+  }
   if (choices.hasTools && wire.toolsWithReasoning === "requires-responses") {
     result.notes.push(
       `${where}: tools with reasoning require Responses on this connection: the switch is not sent`
@@ -444,6 +491,130 @@ function applyOperatorThinking(
     result.notes.push(`${where}: reasoning off`);
     return;
   }
+  if (op.kind === "off" && cannotBeTurnedOff(wire.reasoning)) {
+    // `applyReasoning` has already said it and wrote the wire's own answer.
+    result.notes.push(
+      `${where}: the catalog publishes no off for this model: the wire's answer stands, nothing is tried`
+    );
+    return;
+  }
+  // Each vendor spells its own switch: Qwen's two switches live on two APIs,
+  // MiniMax's toggle is one published field on its own two APIs.
+  if (op.vendor === "minimax") {
+    applyMiniMaxOperatorThinking(borrow, wire, op, where, choices, result);
+    return;
+  }
+  // A Qwen switch is an off or a budget (`operatorThinkingFor` produces nothing
+  // else; `none` returned above). The guard is a narrowing, not a branch.
+  if (op.kind !== "off" && op.kind !== "budget") {
+    result.notes.push(
+      `${where}: this switch has no spelling on this wire; the wire's answer stands`
+    );
+    return;
+  }
+  applyQwenOperatorThinking(borrow, wire, op, where, choices, result);
+}
+
+/**
+ * MiniMax's switch, spelled on the wire (#641 D4). Its toggle is a PUBLISHED
+ * field on both of its own APIs, so the off normally never gets here
+ * (`applyReasoning` wrote it); M3.1-Flash publishes no `disable` at all
+ * (`not_applicable`: it cannot think less than `adaptive`, #585) — an answer,
+ * not a gap, so nothing is tried there either. What the catalog leaves
+ * unpublished for a MiniMax model is the depth knob: `output_config.effort`,
+ * the Messages API's own field, which M3.1-Flash reads (`main`'s
+ * `MiniMaxModelDialect`); where the catalog publishes a ladder, the level went
+ * through it as any level does.
+ */
+function applyMiniMaxOperatorThinking(
+  borrow: ((path: string, value: unknown) => void) | undefined,
+  wire: KnownWire,
+  op: OperatorThinking,
+  where: string,
+  choices: WireChoices,
+  result: WireShapeResult
+): void {
+  if (op.kind === "effort") {
+    // A published ladder is the wire's own: `applyReasoning` wrote the level
+    // (or said that it could not) before this point. Nothing is tried beside
+    // it — the wire's decision and the operator's are the same field.
+    if (wire.reasoning.status === "supported" && "path" in wire.reasoning.effort) {
+      result.notes.push(
+        result.sentEffort
+          ? `${where}: effort ${result.sentEffort}, by the wire's published ladder`
+          : `${where}: the wire publishes a depth ladder for this model; the switch is not sent beside it`
+      );
+      return;
+    }
+    if (wire.api !== "anthropic-messages") {
+      result.notes.push(
+        `${where}: output_config.effort is a field of the Messages API: not sent on ${wire.api}`
+      );
+      return;
+    }
+    if (!borrow) {
+      result.notes.push(
+        `${where}: not the vendor's own API, so the depth knob is not tried; the wire's answer stands`
+      );
+      return;
+    }
+    // The leaf only: whatever else the request holds under `output_config` stays.
+    borrow("/output_config/effort", op.level);
+    result.notes.push(
+      `${where}: output_config.effort ${op.level} (tried: not published by this connection's catalog wire)`
+    );
+    return;
+  }
+  if (!borrow) {
+    result.notes.push(
+      op.kind === "off"
+        ? `${where}: not the vendor's own API, so its switch is not tried; the wire's answer stands`
+        : `${where}: not the vendor's own API, so its number is asked as effort ${choices.effort ?? "(the wire's default)"}`
+    );
+    return;
+  }
+
+  const tried = "(tried: not published by this connection's catalog wire)";
+  switch (wire.api) {
+    case "chat-completions":
+    case "responses":
+      // `main` does not rewrite the `thinking` object on an OpenAI-shaped
+      // routing (its dialect reads the switch on the Anthropic wire only).
+      // Here the published toggle was already written by `applyReasoning`
+      // when the catalog has one; where it has none, none is invented.
+      result.notes.push(
+        `${where}: this API does not read the vendor's switch; the wire's answer stands`
+      );
+      return;
+    case "anthropic-messages":
+      // Only `off` reaches here: `on` and `effort` returned above.
+      borrow("/thinking", { type: "disabled" });
+      result.notes.push(`${where}: thinking disabled ${tried}`);
+      return;
+    default:
+      result.notes.push(
+        `${where}: this API has no spelling of the switch; the wire's answer stands`
+      );
+  }
+}
+
+/**
+ * Qwen's switch, spelled on the wire (#641 D4, `CLAUDISH_QWEN_THINKING`): two
+ * switches on two APIs, each ignoring the other's (`main`'s
+ * `QwenModelDialect`; record `docs/reference/budget-failover.md`
+ * §`CLAUDISH_QWEN_THINKING`): DashScope's OpenAI-compatible and Responses APIs
+ * take `enable_thinking` + `thinking_budget`, its Anthropic-compatible one the
+ * native `thinking` object. On a gateway neither spelling is the gateway's, so
+ * nothing is tried and the wire's answer stands — said in a note, never silent.
+ */
+function applyQwenOperatorThinking(
+  borrow: ((path: string, value: unknown) => void) | undefined,
+  wire: KnownWire,
+  op: QwenOperatorThinking,
+  where: string,
+  choices: WireChoices,
+  result: WireShapeResult
+): void {
   if (!borrow) {
     result.notes.push(
       op.kind === "off"
@@ -605,7 +776,7 @@ export function shapeRequestFromWire(
   // An operator value nobody recognizes is said first, before what it decided.
   if (choices.operatorThinking?.unrecognized) {
     result.notes.push(
-      `CLAUDISH_QWEN_THINKING='${choices.operatorThinking.unrecognized}' is not a recognized value: using 'disabled'`
+      `${choices.operatorThinking.switchName}='${choices.operatorThinking.unrecognized}' is not a recognized value: using '${choices.operatorThinking.unrecognizedMeans}'`
     );
   }
   if (typeof wire.tokenParam === "string") {

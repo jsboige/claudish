@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { credentials } from "./auth/credentials/authority.js";
 import { resetFailoverForTests } from "./fork/failover.js";
 import { createProxyServer } from "./proxy-server.js";
 import { sandboxedHomePath } from "./test-support/sandboxed-home-path.js";
@@ -218,6 +219,12 @@ afterEach(async () => {
   }
   if (backup === null) rmSync(configPath, { force: true });
   else writeFileSync(configPath, backup, "utf-8");
+  // #1370, for a second provider: row S3 sets OPENAI_CODEX_API_KEY, and the
+  // credential authority MEMOIZES the key — the memo survives the env scrub
+  // and the next file's Codex row then looks credentialed (the wire's 400
+  // where it expects the local 503). Released HERE, where the key is
+  // introduced.
+  credentials.invalidate("openai-codex");
 });
 describe("#2010: system text on each upstream wire", () => {
   test("S1 OpenAI-shaped", async () => {

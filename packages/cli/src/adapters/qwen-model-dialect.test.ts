@@ -29,7 +29,7 @@
  * module for both readers: `providers/qwen-thinking-policy.ts`.
  */
 
-import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
+import { type Mock, afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import * as logger from "../logger.js";
@@ -47,15 +47,21 @@ function setPolicy(value: string | undefined): void {
 /** Every line the dialect logs during one test. */
 let logs: string[];
 
+/** The logger spy — restored in afterEach, or the next file inherits it. */
+let logSpy: Mock<typeof logger.log>;
+
 beforeEach(() => {
   setPolicy(undefined);
   logs = [];
-  spyOn(logger, "log").mockImplementation((message: string) => {
+  logSpy = spyOn(logger, "log").mockImplementation((message: string) => {
     logs.push(message);
   });
 });
 
 afterEach(() => {
+  // A spy left armed swallows the next file's log lines: the mark the next
+  // file's capture marker looks for never reaches the log file.
+  logSpy.mockRestore();
   setPolicy(ORIGINAL_POLICY);
 });
 

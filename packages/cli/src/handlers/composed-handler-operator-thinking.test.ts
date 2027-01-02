@@ -14,7 +14,7 @@
  * depth ladder and leaves the toggle unknown.
  */
 
-import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
+import { type Mock, afterEach, beforeEach, expect, spyOn, test } from "bun:test";
 import { Hono } from "hono";
 import * as logger from "../logger.js";
 import { resolveConnection } from "../providers/connection-resolver.js";
@@ -39,15 +39,21 @@ function setPolicy(value: string | undefined): void {
 let logs: string[];
 const handlers: ModelHandler[] = [];
 
+/** The logger spy — restored in afterEach, or the next file inherits it. */
+let logSpy: Mock<typeof logger.log>;
+
 beforeEach(() => {
   setPolicy(undefined);
   logs = [];
-  spyOn(logger, "log").mockImplementation((message: string) => {
+  logSpy = spyOn(logger, "log").mockImplementation((message: string) => {
     logs.push(message);
   });
 });
 
 afterEach(async () => {
+  // A spy left armed swallows the next file's log lines: the mark the next
+  // file's capture marker looks for never reaches the log file.
+  logSpy.mockRestore();
   globalThis.fetch = realFetch;
   setPolicy(ORIGINAL_POLICY);
   for (const handler of handlers.splice(0)) await handler.shutdown();

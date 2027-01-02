@@ -60,9 +60,11 @@ describe("the value, on the vendor's own host", () => {
   test("unset and empty mean off", () => {
     const expected: OperatorThinking = {
       vendor: "qwen",
+      switchName: "CLAUDISH_QWEN_THINKING",
       label: "disabled",
       why: undefined,
       unrecognized: null,
+      unrecognizedMeans: "disabled",
       vendorOwn: true,
       kind: "off",
     };
@@ -95,9 +97,11 @@ describe("the value, on the vendor's own host", () => {
     for (const limit of [4097, 4096, 512]) {
       expect(operatorThinkingFor(TOKEN_PLAN, limit, env("budget:4096")), String(limit)).toEqual({
         vendor: "qwen",
+        switchName: "CLAUDISH_QWEN_THINKING",
         label: "budget:4096",
         why: `max_tokens ${limit} leaves no room for budget 4096`,
         unrecognized: null,
+        unrecognizedMeans: "disabled",
         vendorOwn: true,
         kind: "off",
       });
@@ -107,9 +111,11 @@ describe("the value, on the vendor's own host", () => {
   test("an unrecognized value is off, and is reported as written", () => {
     expect(operatorThinkingFor(TOKEN_PLAN, 32000, env("budget:4096.5"))).toEqual({
       vendor: "qwen",
+      switchName: "CLAUDISH_QWEN_THINKING",
       label: "budget:4096.5 (unrecognized)",
       why: undefined,
       unrecognized: "budget:4096.5",
+      unrecognizedMeans: "disabled",
       vendorOwn: true,
       kind: "off",
     });
@@ -118,7 +124,13 @@ describe("the value, on the vendor's own host", () => {
   test("read on every call: one connection, the switch flipped in between", () => {
     const shape = (value: string | undefined) => {
       const op = operatorThinkingFor(TOKEN_PLAN, 32000, env(value));
-      return op === undefined ? "passthrough" : op.kind === "off" ? "off" : `budget ${op.budget}`;
+      return op === undefined
+        ? "passthrough"
+        : op.kind === "off"
+          ? "off"
+          : op.kind === "budget"
+            ? `budget ${op.budget}`
+            : op.kind;
     };
     expect(shape("budget:4096")).toBe("budget 4096");
     expect(shape("disabled")).toBe("off");

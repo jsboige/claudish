@@ -15,10 +15,9 @@ import {
   stripWireDecisions,
   wireChoicesFromClaudeRequest,
 } from "./wire-request.js";
-const cachePath = new URL(
-  "../test-fixtures/catalog-v3/wire-g-20261012101007285-7770c36e.json",
-  import.meta.url
-).pathname;
+const cachePath = Bun.fileURLToPath(
+  new URL("../test-fixtures/catalog-v3/wire-g-20261012101007285-7770c36e.json", import.meta.url)
+);
 function connection(provider = "openai", model = "gpt-6.1-sol", path = cachePath) {
   const r = resolveConnection(provider, model, path);
   if (!r.ok || r.connection.wire.status !== "known") throw new Error("missing fixture wire");

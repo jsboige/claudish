@@ -290,6 +290,12 @@ beforeEach(() => {
   // api.anthropic.com. Dropped at the START too — the premise "no Anthropic
   // credential" is re-established per row, never inherited.
   credentials.invalidate("native-anthropic");
+  // #1370, for a SECOND provider: the memo is keyed by credential name, and
+  // a Codex key memoized by an earlier file (a row that sets
+  // OPENAI_CODEX_API_KEY) survives the env scrub the same way. The Codex
+  // provider then looks credentialed, and the row gets the wire's 400 where it
+  // expects the local 503. Dropped at the START, like the Anthropic one.
+  credentials.invalidate("openai-codex");
   // #921 — the CI suite runs every file in ONE process, and the catalog's
   // warm slot is module-level single-flight state: without this reset, a warm
   // started by an earlier file (real network fetch, 8s abort budget) can
