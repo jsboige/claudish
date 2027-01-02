@@ -165,8 +165,26 @@ export function createAnthropicPassthroughStream(
           cap.tap(chunk);
           return _origEnqueue(chunk);
         }) as typeof controller.enqueue;
+        /**
+         * A `data:` line went out and its blank separator has not followed yet.
+         * In SSE the blank line is what ends an event: whatever this proxy
+         * writes of its own before it (the terminal tail, `[DONE]`, a keepalive)
+         * is read as MORE LINES of the upstream's event, and the client joins
+         * two JSON documents into one it cannot parse. Two ways in: the
+         * in-stream error chunk of the OpenAI wire, forwarded then closed in the
+         * same breath (#1578 B), and an upstream that dies between a data line
+         * and its separator, on either wire.
+         */
+        let frameOpen = false;
+        const closeOpenFrame = () => {
+          if (frameOpen && !isClosed) {
+            frameOpen = false;
+            controller.enqueue(encoder.encode("\n"));
+          }
+        };
         const sendPing = () => {
           if (!isClosed) {
+            closeOpenFrame();
             // #1578 B — an OpenAI client must never receive an Anthropic frame;
             // a bare SSE comment is the legal, client-invisible keepalive there.
             controller.enqueue(
@@ -184,6 +202,7 @@ export function createAnthropicPassthroughStream(
         const emitDoneTail = () => {
           if (!isClosed && !sawDone) {
             sawDone = true;
+            closeOpenFrame();
             controller.enqueue(encoder.encode("data: [DONE]\n\n"));
           }
         };
@@ -266,6 +285,7 @@ export function createAnthropicPassthroughStream(
           flushPendingEvent();
           if (!isClosed) {
             controller.enqueue(encoder.encode(frame.dataLine + "\n"));
+            frameOpen = true;
             // #286 — one choke point for every data-line emission (both filter
             // branches, the remap layer, the unparseable pass-through): what was
             // FORWARDED is client-visible whatever its schema. See the flag's
@@ -440,6 +460,7 @@ export function createAnthropicPassthroughStream(
           // this is the last-resort safety net for whatever still slips through.
           const finalizeWithError = (errMsg: string, path: string, noticeOverride?: string) => {
             if (!isClosed) {
+              closeOpenFrame();
               // #1578 B — no Anthropic frame on the OpenAI wire: the stream ends
               // with [DONE], nothing else. The hub is the translator and has
               // already spoken; a truncated answer, cleanly terminated, is the
@@ -1195,6 +1216,7 @@ export function createAnthropicPassthroughStream(
                     continue;
                   }
                   if (!isClosed) {
+                    if (line.trim() === "") frameOpen = false;
                     controller.enqueue(encoder.encode(line + "\n"));
                   }
                 }
@@ -1275,6 +1297,7 @@ export function createAnthropicPassthroughStream(
           if (!isClosed && openAiFraming) {
             emitDoneTail();
           } else if (!isClosed && !sawMessageStop) {
+            closeOpenFrame();
             log(`[AnthropicSSE] Stream ended without message_stop (stopReason=${stopReason}) — emitting synthetic finalization`);
             // A socket that dies without its trailing content_block_stop leaves
             // the last block OPEN: the client holds an unterminated tool_use
