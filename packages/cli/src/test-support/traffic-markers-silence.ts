@@ -21,10 +21,16 @@
  * The whitelist is deliberately narrow: any OTHER stdout byte — a stray
  * [Recovery] line, a banner, a future ungated marker — still reaches the
  * consumer, so a real leak still fails the test that owns the contract.
+ *
+ * `[ResponsesSSE] REASONING` (#1208, once per Responses turn) joined the list
+ * the day it was introduced: measured first — the advisor-panel child, a real
+ * Codex handler against a captured turn, failed `JSON.parse(stdout)` with
+ * `Unexpected identifier "ResponsesSSE"`. A new ungated stdout marker joins
+ * HERE, with its pin in the test beside this file.
  */
 
 const TRAFFIC_MARKER_RE =
-  /^(\[claudish\] \[Request\] | {2}\[(ttft|resp)\] | {2}\[(system|msg:\d+)\] )/;
+  /^(\[claudish\] \[Request\] | {2}\[(ttft|resp)\] | {2}\[ResponsesSSE\] REASONING | {2}\[(system|msg:\d+)\] )/;
 
 export function silenceTrafficMarkers(): void {
   type WriteChunk = Parameters<typeof process.stdout.write>[0];

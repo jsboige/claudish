@@ -45,6 +45,80 @@ export function normalizeCodexModel(modelId: string): string {
   return model;
 }
 
+/**
+ * #2144 (v15 port of main's #2151) — whether this request replays the cached
+ * reasoning at all. `CLAUDISH_CODEX_REASONING_REPLAY=0` (`false`, `off`) turns
+ * the replay off; unset or empty = ON. Read per build, never cached: the
+ * fleet flips it during a budget crunch. `docker-compose.yml` passes the
+ * name, so a seat that sets it must be obeyed.
+ */
+export function codexReasoningReplayEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
+  const v = (env.CLAUDISH_CODEX_REASONING_REPLAY ?? "").trim().toLowerCase();
+  return !(v === "0" || v === "false" || v === "off");
+}
+
+/**
+ * ONE predicate for the counter and the stripper: what one counts is exactly
+ * what the other removes. A `reasoning` item carrying `encrypted_content` —
+ * on this base, one the converter took from the cache (`reasoningForCall`).
+ * A plaintext item (DeepSeek and DashScope reason in the open, and DeepSeek
+ * refuses a tool-call continuation that does not pass it back) carries none,
+ * so it is neither counted nor removed.
+ */
+function isReplayedReasoningItem(item: unknown): boolean {
+  if (!item || typeof item !== "object") return false;
+  const candidate = item as { type?: unknown; encrypted_content?: unknown };
+  return (
+    candidate.type === "reasoning" &&
+    typeof candidate.encrypted_content === "string" &&
+    candidate.encrypted_content.length > 0
+  );
+}
+
+/** How many `reasoning` items with their `encrypted_content` the payload replays. */
+export function countReplayedReasoningItems(payload: unknown): number {
+  const record = payload as { input?: unknown } | null | undefined;
+  const input = record?.input;
+  if (!Array.isArray(input)) return 0;
+  let count = 0;
+  for (const item of input) {
+    if (isReplayedReasoningItem(item)) count++;
+  }
+  return count;
+}
+
+/**
+ * #2144 — the same Responses payload WITHOUT the `reasoning` items it replays
+ * with their `encrypted_content`: the body the hub measured as served (five
+ * sessions refused with the replay, three attempts out of three each, served
+ * without it, five out of five).
+ *
+ * On this base the strip is applied to the BUILT body, not by building it a
+ * second time: steps 5–5w of `ComposedHandler.handle` shape the payload after
+ * the build and cannot be re-run for a re-issue. The filter removes exactly
+ * what the converter's cache replay put in `input` — its only source of such
+ * items (pinned in reasoning-cache.test.ts: for an encrypted cached item, a
+ * built body, stripped, is the body built with the replay off).
+ *
+ * A shallow copy on `input` — the caller's payload is never mutated, since it
+ * is the body its first attempt sent and what its error paths still describe.
+ * Nothing else moves: a reasoning item is removed whole, so none is left an
+ * orphan, and every item it preceded stays in place. `removed` is what
+ * `countReplayedReasoningItems` counted; at 0 the SAME payload comes back.
+ */
+export function stripReplayedReasoningItems(payload: unknown): {
+  payload: unknown;
+  removed: number;
+} {
+  const record = payload as { input?: unknown } | null | undefined;
+  const input = record?.input;
+  if (!Array.isArray(input)) return { payload, removed: 0 };
+  const kept = input.filter((item) => !isReplayedReasoningItem(item));
+  const removed = input.length - kept.length;
+  if (removed === 0) return { payload, removed: 0 };
+  return { payload: { ...record, input: kept }, removed };
+}
+
 export class CodexAPIFormat extends BaseAPIFormat {
   /**
    * `false` builds the GENERIC Responses body every Responses connection
@@ -179,6 +253,8 @@ export class CodexAPIFormat extends BaseAPIFormat {
    */
   private convertMessagesToResponsesAPI(messages: any[]): any[] {
     const result: any[] = [];
+    // #2144 — read once per build: whether this request replays at all.
+    const replayEnabled = codexReasoningReplayEnabled();
 
     for (const msg of messages) {
       if (msg.role === "system") continue; // Goes to instructions field
@@ -211,7 +287,8 @@ export class CodexAPIFormat extends BaseAPIFormat {
             // function outputs so the model continues its chain of thought
             // instead of re-deriving it (see reasoning-cache.ts for the measured
             // ~6x reduction in reasoning tokens).
-            const reasoning = reasoningForCall(toolCall.id);
+            // `CLAUDISH_CODEX_REASONING_REPLAY=0` skips the cache (#2144).
+            const reasoning = replayEnabled ? reasoningForCall(toolCall.id) : undefined;
             if (reasoning?.length) result.push(...reasoning);
 
             result.push({

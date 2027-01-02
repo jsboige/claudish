@@ -103,3 +103,41 @@ export function wallMarkerLine(
 ): string {
   return `Error [${providerDisplayName}]: HTTP ${status} reqN=${reqNumber}. ${hint}`;
 }
+
+/**
+ * #1208: the Responses lane's reasoning tally — emitted once per TURN at close
+ * (`  [ResponsesSSE] REASONING model=<model> reqN=<n> items=<k> encrypted=<e> encChars=<c> summary=<s> replayed=<r>`).
+ *
+ * Answers a question the `resp-*.sse` capture CANNOT: that file is the parser's
+ * OUTPUT (Anthropic frames), so a reasoning item — and any `encrypted_content`
+ * a backend puts on it — never reaches it. This line counts the RAW upstream
+ * events while they are in hand: `items` reasoning items observed (deduped by
+ * id when the wire states one), `encrypted` how many carried a non-empty
+ * `encrypted_content`, `encChars` their total length, `summary` the
+ * reasoning_summary deltas seen.
+ *
+ * Same family and indentation as `[ResponsesSSE] CONTEXT-OVERFLOW`: NOT a
+ * `[resp]` line, so traffic-live's /\[resp\]/ count is unchanged.
+ *
+ * `replayed=<r>` (#1208) closes the round trip the other fields open: those
+ * count what the backend GAVE on this turn, this counts the `reasoning` items
+ * the REQUEST of this turn sent back with their `encrypted_content`
+ * (`countReplayedReasoningItems`). Before the fix every line read `replayed=0`;
+ * a first turn of a conversation still does. Read together on a tool loop, the
+ * two say whether the reasoning of turn N reached turn N+1. `0` once a
+ * remembered session or a served stripped re-issue (#2144) removed them.
+ *
+ * v15: once per TURN, over every leg of it — on this base one downstream
+ * message is built from every leg, and each leg is its own upstream request.
+ */
+export function responsesReasoningMarkerLine(
+  model: string,
+  reqNumber: number,
+  items: number,
+  encrypted: number,
+  encChars: number,
+  summary: number,
+  replayed: number
+): string {
+  return `  [ResponsesSSE] REASONING model=${model} reqN=${reqNumber} items=${items} encrypted=${encrypted} encChars=${encChars} summary=${summary} replayed=${replayed}\n`;
+}

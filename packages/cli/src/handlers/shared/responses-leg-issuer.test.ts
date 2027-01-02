@@ -154,6 +154,26 @@ describe("REQ-16 retry leg authentication and errors", () => {
     expect(f.forced()).toBe(0);
   });
 
+  test("#2144 a non-200 leg carries its raw status and body beside the message; a transport throw carries neither", async () => {
+    // The turn driver reads a re-issue's refusal from these two fields
+    // (`responses-turn.ts`, #2144) — it never parses its own log text.
+    const refused = JSON.stringify({
+      error: { code: "invalid_prompt", message: "Invalid prompt: flagged" },
+    });
+    const f = fixture({ responses: [new Response(refused, { status: 400 })] });
+    const result = await f.issue(undefined, new AbortController().signal);
+    if (result.kind !== "error") throw new Error("Expected a 400 leg error");
+    expect(result.status).toBe(400);
+    expect(result.body).toBe(refused);
+
+    // A transport failure is no HTTP verdict: no status, no body.
+    const t = fixture({ throws: true });
+    const thrown = await t.issue(undefined, new AbortController().signal);
+    if (thrown.kind !== "error") throw new Error("Expected a transport leg error");
+    expect(thrown.status).toBeUndefined();
+    expect(thrown.body).toBeUndefined();
+  });
+
   test("REQ-16 TEST-22 a transport throw becomes an error result rather than a fabricated HTTP verdict", async () => {
     const f = fixture({ throws: true });
     const result = await f.issue(undefined, new AbortController().signal);

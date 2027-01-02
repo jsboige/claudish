@@ -33,6 +33,10 @@ import {
   DefaultAPIFormat,
   type EffortLevel,
 } from "../adapters/base-api-format.js";
+import {
+  countReplayedReasoningItems,
+  stripReplayedReasoningItems,
+} from "../adapters/codex-api-format.js";
 import { MiniMaxModelDialect } from "../adapters/minimax-model-dialect.js";
 import { allowanceHintOf, getAllowanceService } from "../auth/accounts/allowance-service.js";
 import type { PlanClass, ResponseOutcome, TokenCounts } from "../auth/accounts/allowance/types.js";
@@ -185,6 +189,14 @@ import {
 // #1209 (2/2) — the marked answer to a client that closed its connection.
 import { buildClientGoneResponse } from "./shared/client-gone.js";
 import { clientRequestedThinking } from "./shared/client-thinking.js";
+// #2144 (v15 port) — the sessions whose replayed reasoning the backend refused.
+import {
+  codexReplayStripEnabled,
+  isCodexReplaySuspended,
+  logCodexReplayStrip,
+  session8Of,
+  suspendCodexReplay,
+} from "./shared/codex-replay-strip.js";
 import {
   type CodexUsageLimit,
   parseCodexUsageLimit,
@@ -330,6 +342,7 @@ import { createGeminiSseStream } from "./shared/stream-parsers/gemini-sse.js";
 import { createOllamaJsonlStream } from "./shared/stream-parsers/ollama-jsonl.js";
 import {
   type CodeModeTurnHooks,
+  type ResponsesReplayStrip,
   type ResponsesRetryOptions,
   type TurnBilledUsage,
   createResponsesStreamHandler,
@@ -383,6 +396,14 @@ interface ResponsesTurnWiring {
   onTurnSummary: (s: { legs: number; legRetries: number }) => void;
   /** Code mode for this turn (`openai-codex`, decided at 5d). */
   codeMode?: CodeModeTurnHooks;
+  /**
+   * #2144 — the one stripped re-issue an in-stream policy refusal of a body
+   * that replayed reasoning is answered with. Absent for a body that replays
+   * nothing (and for a code-mode body).
+   */
+  replayStrip?: ResponsesReplayStrip;
+  /** #1208 — how many `reasoning` items with their `encrypted_content` the body of this turn replays. */
+  replayedReasoning: number;
 }
 
 /**
@@ -3108,6 +3129,43 @@ export class ComposedHandler implements ModelHandler {
       }
     }
 
+    // #2144 (v15 port) — a session whose replayed reasoning the backend refused
+    // for good leaves WITHOUT the replay from its first attempt. Only a classic
+    // body that replays something is touched — on this base the converter's
+    // cache read at step 4 is the only source of `reasoning` items carrying an
+    // `encrypted_content` — and only a session a served stripped re-issue
+    // remembered (`codex-replay-strip.ts`); every other request is the same
+    // object it was. A code-mode body (5d) is built from the turn records, not
+    // from that cache: it is left alone. Before 6a, so the bytes, the
+    // transport's `request` value and every later re-issue (the Responses legs
+    // included) are the stripped body's.
+    const replaySessionKey = extractSessionKey(claudeRequest);
+    const replaySession8 = session8Of(claudeRequest);
+    const classicBody = codeModeShape === undefined;
+    if (
+      classicBody &&
+      codexReplayStripEnabled() &&
+      isCodexReplaySuspended(replaySessionKey) &&
+      countReplayedReasoningItems(requestPayload) > 0
+    ) {
+      try {
+        const stripped = stripReplayedReasoningItems(requestPayload);
+        if (stripped.removed > 0) {
+          requestPayload = stripped.payload;
+          logCodexReplayStrip({
+            session: replaySession8,
+            dropped: stripped.removed,
+            served: null,
+            where: "memory",
+            model: this.bareModelName,
+            provider: this.provider.name,
+          });
+        }
+      } catch {
+        // A saving that failed is a request served as before.
+      }
+    }
+
     // (Raw providerRequest hooks ran at step 3b, before buildPayload — see the
     // note there for why they cannot run at this point.)
 
@@ -4011,19 +4069,100 @@ export class ComposedHandler implements ModelHandler {
               : format.includes("responses")
                 ? "responses"
                 : "openai";
-            // The identical body, through the same `attempt` as every other
-            // re-issue: the CURRENT artifact's endpoint and headers.
-            const retried = await preStreamPolicyRetry(() => attempt(), {
-              lane,
-              model: this.bareModelName,
-              provider: this.provider.name,
-              // #1209 (2/2) — a caller that left gets no retry of the identical
-              // body: the ledger (#41/#60 count these lines per provider/model)
-              // stays about refusals, never about departures. Two stop conditions,
-              // two answers below: the CALL's abort signal (an internal call's
-              // deadline) and the CLIENT's departure (`syncClientAbortSignal`).
-              shouldStop: () => callSignal?.aborted === true || clientGone?.aborted === true,
-            });
+            // #2144 (v15 port) — a body that replays reasoning is not re-issued
+            // identically: that body was just refused, and a session the backend
+            // refuses this way is refused on every shot (five sessions without
+            // an answer for up to 32 h, from 29/12; the same five served without
+            // the replay). ONE re-issue without the replayed items, in place of
+            // the identical-body retries — no backoff, the refusal is about the
+            // body, not the moment. Refused again → the labeled turn below;
+            // nothing else is re-issued. A body that replays nothing keeps #65.
+            const replayed = classicBody ? countReplayedReasoningItems(requestPayload) : 0;
+            let retried: { response: Response | null; attempts: number };
+            if (replayed > 0 && codexReplayStripEnabled()) {
+              if (callSignal?.aborted === true || clientGone?.aborted === true) {
+                // #1209 (2/2) — a caller that left gets no re-issue and no
+                // `action=retry` line: nothing was issued.
+                retried = { response: null, attempts: 0 };
+              } else {
+                logPolicyRefusal({
+                  lane,
+                  model: this.bareModelName,
+                  provider: this.provider.name,
+                  attempt: 1,
+                  action: "retry",
+                });
+                let next: Response | null = null;
+                let served: 0 | 1 = 0;
+                // A non-ok that is no longer a refusal (a quota wall, say)
+                // belongs to the branches below, as after an identical retry.
+                let foreign = false;
+                let dropped = 0;
+                try {
+                  const stripped = stripReplayedReasoningItems(requestPayload);
+                  dropped = stripped.removed;
+                  // The replacement parameter recovery performs, so every later
+                  // re-issue (a 401 re-sign, the Responses legs) carries the
+                  // stripped body: the one the backend accepted, once it did.
+                  requestPayload = stripped.payload;
+                  if (!this.provider.transformPayload) transportRequest = requestPayload;
+                  serialized = serialize();
+                  addSigningSecrets(c, transportSecrets(binding));
+                  // Through the same `attempt` as every other re-issue: the
+                  // CURRENT artifact's endpoint and headers, its own compression
+                  // of the shorter body, the gate and the client-gone chokepoint.
+                  next = await attempt();
+                } catch {
+                  // Not issued, or the transport failed on the way: the refusal
+                  // below stands on its own diagnosis.
+                  next = null;
+                }
+                if (next?.ok) {
+                  served = 1;
+                } else if (next) {
+                  let strippedText = "";
+                  try {
+                    strippedText = await next.clone().text();
+                  } catch {
+                    // body read is best-effort — read as a refusal
+                  }
+                  foreign = !preStreamPolicyRefusal(next.status, strippedText);
+                  if (!foreign) {
+                    await next.body?.cancel().catch(() => {});
+                    next = null;
+                  }
+                }
+                logCodexReplayStrip({
+                  session: replaySession8,
+                  dropped,
+                  served,
+                  where: "prestream",
+                  model: this.bareModelName,
+                  provider: this.provider.name,
+                });
+                if (served) {
+                  // The session is remembered: its next requests leave without
+                  // the replay from the first attempt. The body that serves
+                  // carried none, and the turn's marker says so.
+                  suspendCodexReplay(replaySessionKey);
+                }
+                retried = { response: next, attempts: 1 };
+              }
+            } else {
+              // The identical body, through the same `attempt` as every other
+              // re-issue: the CURRENT artifact's endpoint and headers.
+              retried = await preStreamPolicyRetry(() => attempt(), {
+                lane,
+                model: this.bareModelName,
+                provider: this.provider.name,
+                // #1209 (2/2) — a caller that left gets no retry of the identical
+                // body: the ledger (#41/#60 count these lines per provider/model)
+                // stays about refusals, never about departures. Two stop conditions,
+                // two answers below: the CALL's abort signal (an internal call's
+                // deadline) and the CLIENT's departure (`syncClientAbortSignal`).
+                shouldStop: () => callSignal?.aborted === true || clientGone?.aborted === true,
+              });
+            }
             // #1209 (2/2) — and it gets no labeled refusal either: the refusal
             // was real, but this answer belongs to nobody.
             if (callAborted(c)) {
@@ -5373,6 +5512,21 @@ export class ComposedHandler implements ModelHandler {
         },
         legDeadlineAt: () => recoveryClock().now() + resolveTier1DeadlineMs(),
       });
+      // #2144 (v15 port) — the in-stream half: a policy refusal arriving INSIDE
+      // the 200 of a body that replayed reasoning is answered by ONE re-issue
+      // without them (responses-turn.ts), only while no content block was
+      // started. A body that replays nothing — a first turn, a remembered
+      // session, a request whose stripped re-issue was just served — keeps
+      // today's handling, and neither half exists for a code-mode body.
+      const replayedNow = classicBody ? countReplayedReasoningItems(requestPayload) : 0;
+      const replayStrip: ResponsesReplayStrip | undefined =
+        replayedNow > 0 && codexReplayStripEnabled()
+          ? {
+              session: replaySession8,
+              provider: this.provider.name,
+              onServed: () => suspendCodexReplay(replaySessionKey),
+            }
+          : undefined;
       responsesTurn = {
         retry: {
           // A leg composes its turn signal with an internal call's deadline,
@@ -5392,6 +5546,8 @@ export class ComposedHandler implements ModelHandler {
           // A code-mode continuation leg appends to the body that was accepted.
           primaryBody: () => requestPayload,
         },
+        replayStrip,
+        replayedReasoning: replayedNow,
         onTurnSummary: (s) => {
           legRetries = s.legRetries;
         },
@@ -6057,6 +6213,10 @@ export class ComposedHandler implements ModelHandler {
           onTurnSummary: responsesTurn?.onTurnSummary,
           onTurnBilled: onBilled,
           codeMode: responsesTurn?.codeMode,
+          // #2144 (v15 port) — the in-stream stripped re-issue, and how many
+          // `reasoning` items the body of this turn replays (#1208 marker).
+          replayStrip: responsesTurn?.replayStrip,
+          replayedReasoning: responsesTurn?.replayedReasoning,
           // Dispatch → headers latency (capture pipeline, #641 blocker-2 port) —
           // feeds the [ttft] marker's `headers=` field.
           headerLatencyMs,

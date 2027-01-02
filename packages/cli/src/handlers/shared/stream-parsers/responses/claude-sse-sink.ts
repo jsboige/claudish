@@ -85,6 +85,16 @@ export class ClaudeSseSink {
     return false;
   }
 
+  /**
+   * At least one content block of this message was started (text, thinking or
+   * tool_use), across every leg of the turn. False ⇒ nothing client-visible
+   * exists yet beyond `message_start` and pings — the state in which a leg may
+   * still be replaced by another upstream request (#2144's in-stream re-issue).
+   */
+  get hasStartedBlock(): boolean {
+    return this.curIdx > 0;
+  }
+
   send(event: string, data: unknown): void {
     if (this.closed) return;
     this.controller.enqueue(
