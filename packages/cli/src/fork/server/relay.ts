@@ -124,6 +124,127 @@ const RECOVERY_COOLDOWN_MS = 60_000; // min time autonomous before returning to 
 const HEARTBEAT_INTERVAL_MS = 10_000;
 const HEARTBEAT_TIMEOUT_MS = 4_000;
 /**
+ * Legal range for CLAUDISH_RELAY_HEARTBEAT_TIMEOUT_MS. The MIN keeps a hand-edit
+ * from turning the prober into a coin flip on ordinary latency. MAX stays BELOW
+ * HEARTBEAT_INTERVAL_MS on purpose: the prober ticks every 10s, so a budget at
+ * or above the interval would let each tick launch another stalled heartbeat and
+ * stack waits instead of measuring them.
+ *
+ * Why the knob exists (measured 2026-10-27, first WAN-upstream sidecar, po-2027):
+ * the 4s default is calibrated against a LAN hub. Over the `models.myia.io` edge
+ * the same seat measured header latencies of 3 897 ms and 18 118 ms, while the
+ * deep probe — a far larger budget — answered message_stop in 1.0-1.4s EVERY
+ * time. Consecutive 4s timeouts therefore flipped the node AUTONOMOUS every
+ * ~5-8 min for 2h36 (20 windows, 07:00:37Z-09:41:37Z), and each flip served the
+ * in-flight requests LOCALLY: 102 glm-5.3-flash responses off-hub, on a
+ * credential the hub never sees or audits. A liveness bound that is too tight
+ * does not detect an outage — it manufactures one.
+ */
+export const MIN_RELAY_HEARTBEAT_TIMEOUT_MS = 2_000;
+/**
+ * The ceiling at the DEFAULT cadence. The EFFECTIVE ceiling follows the
+ * resolved cadence (#1673): a seat that sets CLAUDISH_RELAY_HEARTBEAT_INTERVAL_MS
+ * to 25 s can carry a 24 s budget — which is what a slow edge needs.
+ */
+export const MAX_RELAY_HEARTBEAT_TIMEOUT_MS = HEARTBEAT_INTERVAL_MS - 1_000;
+/**
+ * Per-tick read of CLAUDISH_RELAY_HEARTBEAT_TIMEOUT_MS (never cached — same
+ * rationale as resolveForwardHeadersTimeoutMs: an operator turns this mid-incident).
+ * Empty/unset mean the default: compose injects every listed name as ""
+ * (#310 review) and Number("") === 0, so a naive parse would turn every
+ * unconfigured container into a zero-timeout heartbeat. Garbage and out-of-range
+ * values also fall back to the default rather than silently disarming the prober.
+ */
+export function resolveHeartbeatTimeoutMs(): number {
+  const raw = process.env.CLAUDISH_RELAY_HEARTBEAT_TIMEOUT_MS;
+  if (raw === undefined || raw.trim() === "") return HEARTBEAT_TIMEOUT_MS;
+  const n = Number(raw);
+  if (
+    !Number.isFinite(n) ||
+    n < MIN_RELAY_HEARTBEAT_TIMEOUT_MS ||
+    n > resolveMaxHeartbeatTimeoutMs()
+  ) {
+    return HEARTBEAT_TIMEOUT_MS;
+  }
+  return Math.floor(n);
+}
+/**
+ * #1673 — the prober's CADENCE, per seat: CLAUDISH_RELAY_HEARTBEAT_INTERVAL_MS.
+ *
+ * Why (measured 2026-12-12, myia-po-2027, issue #1673): the hub's published
+ * port holds a NEW connection's answer for 2.4-7.4 s (the coordinator's
+ * three-path probe, 900 samples per path from po-2025) — and up to 23.8 s
+ * through the `models.myia.io` gate — while an ESTABLISHED connection
+ * answers in ~112 ms. The seat's 9 s heartbeat budget sits INSIDE that
+ * distribution: six AUTONOMOUS episodes in 4h20 on 12/12, every one of them
+ * a heartbeat timeout, 9.9 % of the time in AUTONOMOUS. The edge was
+ * never down — the bound was (the same lesson as 2026-10-27, above).
+ *
+ * The cadence is what CARRIES that bound: the timeout's ceiling is DERIVED
+ * from it (interval − 1 s), so a seat that cannot raise the timeout alone
+ * needs a longer interval. The price is latency on BOTH sides, and not the
+ * same on each (#1681). On THIS base FAIL_THRESHOLD is 2, so the flip waits
+ * 1-2 failing cadences plus the failing heartbeat's own budget: at the 10 s
+ * cadence with the 4 s budget, 10-20 s when the hub refuses the connection
+ * and 14-24 s when it answers nothing; at 25 s with a 24 s budget, 25-50 s
+ * and 49-74 s. The return waits OK_THRESHOLD OK ticks AND the
+ * RECOVERY_COOLDOWN_MS cooldown since the flip, then the deep probe — it is
+ * NOT the flip's mirror: a hub back right after the flip returns at 60 s at
+ * the 10 s cadence (66 s when a mute heartbeat's budget pushed the flip off
+ * the tick grid) and at 75-76 s at 25 s, because only a tick can notice the
+ * cooldown has expired; a hub back AFTER the cooldown returns in 3 OK ticks,
+ * 20-30 s after its return at 10 s and 50-75 s at 25 s. Measured 2027-01-02
+ * on THIS base by driving the real `proberTick` with a virtual clock (the
+ * price tests in relay.test.ts); the 10 s floor itself is main's measurement
+ * (relay-internals.md, #867), not re-measured here.
+ *
+ * READ ONCE AT STARTUP: the cadence is a setInterval, so a mid-process change
+ * could not take effect anyway, and the timeout's ceiling is derived from the
+ * SAME value — the two must never disagree. A seat changes it by recreating
+ * its container; the compose file is the only place that can carry it.
+ *
+ * Absent, empty, garbage or out of range = the 10 s default: the current
+ * behaviour, unchanged.
+ */
+export const MIN_RELAY_HEARTBEAT_INTERVAL_MS = 5_000;
+export const MAX_RELAY_HEARTBEAT_INTERVAL_MS = 60_000;
+
+/** The ceiling the timeout's range is clamped to, at the resolved cadence. */
+export function resolveMaxHeartbeatTimeoutMs(): number {
+  return getHeartbeatIntervalMs() - 1_000;
+}
+
+/** The raw env read: the legal range, the empty guard, the default. */
+export function resolveHeartbeatIntervalMs(): number {
+  const raw = process.env.CLAUDISH_RELAY_HEARTBEAT_INTERVAL_MS;
+  if (raw === undefined || raw.trim() === "") return HEARTBEAT_INTERVAL_MS;
+  const n = Number(raw);
+  if (
+    !Number.isFinite(n) ||
+    n < MIN_RELAY_HEARTBEAT_INTERVAL_MS ||
+    n > MAX_RELAY_HEARTBEAT_INTERVAL_MS
+  ) {
+    return HEARTBEAT_INTERVAL_MS;
+  }
+  return Math.floor(n);
+}
+
+/**
+ * The STARTUP read (#1673: "read at startup"). Memoized on first use: the
+ * cadence is a setInterval, and the timeout's ceiling is derived from this
+ * same value — a mid-process change would let the two disagree.
+ */
+let heartbeatIntervalMs: number | null = null;
+export function getHeartbeatIntervalMs(): number {
+  if (heartbeatIntervalMs === null) heartbeatIntervalMs = resolveHeartbeatIntervalMs();
+  return heartbeatIntervalMs;
+}
+
+/** Test-only: the memo above is a startup read by design (#1673). */
+export function resetHeartbeatIntervalMsForTests(): void {
+  heartbeatIntervalMs = null;
+}
+/**
  * Pre-stream deadline (the body stream itself is unbounded). This is NOT a liveness
  * detector — the heartbeat prober owns that (10s interval, 2 failures → AUTONOMOUS).
  * Its only job is to stop a black-holed connection from hanging a request forever,
@@ -429,11 +550,23 @@ function markFail(state: RelayState, reason: string): void {
  * machine, a native target is rerouted to the budget model. Silent degradation of
  * that kind is the one thing a relay must never do.
  * Not called from the prober — heartbeat failures would spam one line per 10s tick.
+ *
+ * #1673 — `waitedMs` is the forward's own wait, appended as a trailing suffix.
+ * This line is the request's FIRST one (the relay branch returns before
+ * `logRequest`, and `reqN` is taken after it), so without the wait it carries
+ * the instant the failure came back and nothing about when the forward began:
+ * the seat could not state the start of its own request, and the front's log
+ * could not be joined to it. The connect and header-timeout fall-throughs
+ * already carry their wait inside `reason`; the heartbeat's is on its own
+ * line. The pinned prefix (`… served LOCALLY [n/<FAIL_THRESHOLD> before AUTONOMOUS]`)
+ * is unchanged byte for byte — every reader keys on it — and the suffix is
+ * omitted, never guessed, when no wait was measured.
  */
-function logFallthrough(state: RelayState, reason: string): void {
+function logFallthrough(state: RelayState, reason: string, waitedMs?: number): void {
+  const wait = waitedMs === undefined ? "" : ` — headers after ${waitedMs}ms`;
   log(
     `[Relay] forward failed (${reason}) → this request served LOCALLY ` +
-      `[${state.consecutiveFail}/${FAIL_THRESHOLD} before AUTONOMOUS]`,
+      `[${state.consecutiveFail}/${FAIL_THRESHOLD} before AUTONOMOUS]${wait}`,
     true
   );
 }
@@ -876,6 +1009,10 @@ export async function forwardToUpstream(
     return null;
   }
   if (!res) return null; // unreachable: loop exits with res set or lastErr set
+  // The instant the hub's status line came back. With `fetchStartedAt`, which
+  // each attempt resets, it is the LAST attempt's wait — a connect retry's
+  // pause is not part of it (#1673).
+  const headersAtMs = performance.now();
 
   // #318 — a 503 the hub marked as its OWN drain admission freeze is
   // deliberate and temporary (the hub is about to restart; Retry-After: 15).
@@ -907,7 +1044,10 @@ export async function forwardToUpstream(
     // (500/502/504 and an UNMARKED 503 keep this behavior — those CAN be the
     // hub's own failure.)
     markFail(state, `forward-http-${res.status}`);
-    logFallthrough(state, `hub HTTP ${res.status}`);
+    // #1673 — the wait this forward spent before the hub's status line came
+    // back, the same `headers` a `[ttft]` line reports: the request's start is
+    // this line's time minus that number.
+    logFallthrough(state, `hub HTTP ${res.status}`, Math.round(headersAtMs - fetchStartedAt));
     return null;
   }
 
@@ -1129,7 +1269,9 @@ export async function heartbeat(state: RelayState): Promise<boolean> {
   try {
     const res = await fetch(`${state.upstream}/health`, {
       method: "GET",
-      signal: AbortSignal.timeout(HEARTBEAT_TIMEOUT_MS),
+      // Per-tick resolve: a WAN edge needs a larger budget than the 4s LAN
+      // default, and the operator turns it mid-incident (#711).
+      signal: AbortSignal.timeout(resolveHeartbeatTimeoutMs()),
     });
     if (!res.ok) return false;
     // Body-read failure is a fetch failure (false), NOT "not detected" — an
@@ -1607,10 +1749,12 @@ export function startUpstreamProber(state: RelayState): () => void {
     }
   };
 
-  const interval = setInterval(() => void tick(), HEARTBEAT_INTERVAL_MS);
+  // #1673 — the cadence is the RESOLVED one (read at startup, default 10 s).
+  const cadenceMs = getHeartbeatIntervalMs();
+  const interval = setInterval(() => void tick(), cadenceMs);
   void tick(); // correct boot-time state fast
   log(
-    `[Relay] sidecar mode: upstream=${redactUpstreamForLog(state.upstream)} compress=${state.compress}`,
+    `[Relay] sidecar mode: upstream=${redactUpstreamForLog(state.upstream)} compress=${state.compress} heartbeat_interval=${cadenceMs}ms`,
     true
   );
 
